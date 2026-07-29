@@ -5,12 +5,14 @@
  */
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import { getRuntimeConfig } from "../config/config.js";
 import {
   buildCronExecOperationBinding,
   consumeCronStandingGrant,
   validateCronStandingGrant,
 } from "../gateway/operator-approval-standing-grants.js";
 import { emitAgentEvent } from "../infra/agent-events.js";
+import { resolveApprovalCommandAuthorization } from "../infra/channel-approval-auth.js";
 import { describeInterpreterInlineEval } from "../infra/command-analysis/inline-eval.js";
 import { detectPolicyInlineEval } from "../infra/command-analysis/policy.js";
 import { lookupCronRunExecSource } from "../infra/cron-run-exec-source.js";
@@ -404,6 +406,8 @@ function buildGatewayExecApprovalFollowupSummary(params: {
 
 function shouldAwaitGatewayApprovalInline(params: {
   turnSourceChannel?: string;
+  turnSourceAccountId?: string;
+  turnSourceTo?: string;
   approvalFollowupMode?: "agent" | "direct";
   trigger?: string;
 }): boolean {
@@ -425,7 +429,25 @@ function shouldAwaitGatewayApprovalInline(params: {
   // mirrors the webchat path that PR #85239 fixed; without it the agent run
   // terminates on the "approval-pending" tool result and the operator must
   // send a follow-up chat message to recover the turn (issue #93918).
-  return isNativeApprovalChannel(normalizeMessageChannel(params.turnSourceChannel));
+  if (!isNativeApprovalChannel(normalizeMessageChannel(params.turnSourceChannel))) {
+    return false;
+  }
+  // The channel being approval-capable is not enough: the turn's own sender
+  // must be the one who can resolve it. A counterpart conversation (the agent
+  // serving someone other than an approver) can still have approvers
+  // configured for the channel/account as a whole -- delivery just routes the
+  // prompt to a different person's DM. Waiting inline there blocks this turn
+  // on a decision nobody watching it can make, past this turn's own liveness
+  // watchdog, long before the approval timeout elapses. Fall through to the
+  // async pending/follow-up path instead, exactly as already happens when the
+  // channel has no native approval UI at all.
+  return resolveApprovalCommandAuthorization({
+    cfg: getRuntimeConfig(),
+    channel: params.turnSourceChannel,
+    accountId: params.turnSourceAccountId,
+    senderId: params.turnSourceTo,
+    kind: "exec",
+  }).authorized;
 }
 
 function buildGatewayExecApprovalDeniedToolResult(params: {
