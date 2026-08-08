@@ -13,7 +13,10 @@ import { resolveDefaultAgentId } from "../../agents/agent-scope-config.js";
 import { resolveBootstrapWarningSignaturesSeen } from "../../agents/bootstrap-budget.js";
 import { resolveCliBackendConfig } from "../../agents/cli-backends.js";
 import { estimateMessagesTokens } from "../../agents/compaction.js";
-import { isBenignCompactionSkipResult } from "../../agents/embedded-agent-runner/compact-reasons.js";
+import {
+  isBenignCompactionSkipResult,
+  isCodexOwnedAutomaticCompactionSkip,
+} from "../../agents/embedded-agent-runner/compact-reasons.js";
 import { runEmbeddedAgentEntry } from "../../agents/embedded-agent-runner/run-entry.js";
 import { createToolResultPromptProjectionState } from "../../agents/embedded-agent-runner/session-prompt-state.js";
 import { isCliRuntimeAliasForProvider } from "../../agents/model-runtime-aliases.js";
@@ -1017,6 +1020,17 @@ export async function runPreflightCompactionIfNeeded(params: {
     if (!result.compacted) {
       const reason = normalizeOptionalString(result.reason) ?? "not_compacted";
       if (isBenignCompactionSkipResult(result)) {
+        await notifyTerminalCompaction("skipped");
+        logVerbose(`preflightCompaction skipped: sessionKey=${params.sessionKey} reason=${reason}`);
+        return entry ?? params.sessionEntry;
+      }
+      if (isCodexOwnedAutomaticCompactionSkip(result)) {
+        // Codex owns automatic thread compaction: codex-rs auto-compacts the bound
+        // thread inline on its own OAuth during the next turn (run_turn ->
+        // run_auto_compact). Failing the required preflight here would drop the turn
+        // (#119971), and a context-engine fallback would fail an OAuth-only Codex
+        // session with "No API key found". So defer and let the turn continue.
+        // Mirrors the sibling caller at cli-compaction.ts.
         await notifyTerminalCompaction("skipped");
         logVerbose(`preflightCompaction skipped: sessionKey=${params.sessionKey} reason=${reason}`);
         return entry ?? params.sessionEntry;
