@@ -50,8 +50,18 @@ describe("channel contextVisibility contract", () => {
     (channelId) => {
       const schema = schemaFor(channelId);
       expect(schema).toBeDefined();
+      // rejectsKey() answers false for a missing or open schema, so asserting on
+      // it directly would pass without proving the account form accepts the key.
+      // Require the envelope, its value schema, and a closed value schema first.
       const accounts = asSchema(schema?.properties?.accounts);
-      expect(rejectsKey(asSchema(accounts?.additionalProperties), "contextVisibility")).toBe(false);
+      expect(accounts, `${channelId} publishes no accounts envelope`).toBeDefined();
+      const accountEntry = asSchema(accounts?.additionalProperties);
+      expect(accountEntry, `${channelId} accounts envelope has no value schema`).toBeDefined();
+      expect(
+        accountEntry?.additionalProperties,
+        `${channelId} account schema is open, so the key assertion proves nothing`,
+      ).toBe(false);
+      expect(rejectsKey(accountEntry, "contextVisibility")).toBe(false);
     },
   );
 });
