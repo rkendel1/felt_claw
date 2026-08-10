@@ -60,6 +60,49 @@ describe("getHistoryLimitFromSessionKey", () => {
     expect(getHistoryLimitFromSessionKey("telegram:dm:123:thread:999", config)).toBe(7);
   });
 
+  it("resolves account-scoped direct session keys", () => {
+    // session.dmScope "per-account-channel-peer" builds
+    // agent:<agent>:<channel>:<account>:direct:<peer>, so the account segment sits
+    // where the kind normally does.
+    const config = {
+      channels: {
+        telegram: {
+          dmHistoryLimit: 4,
+          accounts: { work: { dmHistoryLimit: 11, dms: { "123": { historyLimit: 22 } } } },
+        },
+      },
+    } as unknown as OpenClawConfig;
+
+    expect(getHistoryLimitFromSessionKey("agent:main:telegram:work:direct:456", config)).toBe(11);
+    expect(getHistoryLimitFromSessionKey("agent:main:telegram:work:direct:123", config)).toBe(22);
+    // A key without the account segment still resolves the root value.
+    expect(getHistoryLimitFromSessionKey("agent:main:telegram:direct:456", config)).toBe(4);
+  });
+
+  it("lets an account dms map replace the root map instead of merging per entry", () => {
+    // The account merge contract replaces the whole map, so a root peer that the
+    // account map omits must fall through to the account default, not the root entry.
+    const config = {
+      channels: {
+        telegram: {
+          dmHistoryLimit: 4,
+          dms: { "123": { historyLimit: 99 }, "456": { historyLimit: 98 } },
+          accounts: { work: { dmHistoryLimit: 11, dms: { "123": { historyLimit: 22 } } } },
+        },
+      },
+    } as unknown as OpenClawConfig;
+
+    expect(getHistoryLimitFromSessionKey("agent:main:telegram:direct:123", config, "work")).toBe(
+      22,
+    );
+    // 456 exists only in the root map, so the account default wins over it.
+    expect(getHistoryLimitFromSessionKey("agent:main:telegram:direct:456", config, "work")).toBe(
+      11,
+    );
+    // With no account, the root map still applies.
+    expect(getHistoryLimitFromSessionKey("agent:main:telegram:direct:456", config)).toBe(98);
+  });
+
   it("keeps non-numeric thread markers in direct message ids", () => {
     const config = {
       channels: {

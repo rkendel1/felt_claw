@@ -6,6 +6,7 @@ import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/s
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { normalizeAccountId } from "../../routing/account-id.js";
 import { resolveNormalizedAccountEntry } from "../../routing/account-lookup.js";
+import { parseSessionDeliveryRoute } from "../../sessions/session-key-utils.js";
 import type { AgentMessage } from "../runtime/index.js";
 
 const THREAD_SUFFIX_REGEX = /^(.*)(?::(?:thread|topic):\d+)$/i;
@@ -114,17 +115,29 @@ export function getHistoryLimitFromSessionKey(
     return undefined;
   }
 
+  // Canonical agent-scoped keys go through the shared route parser, which is the
+  // only place that knows the per-account direct shape
+  // `agent:<agent>:<channel>:<account>:direct:<peer>` (session.dmScope
+  // "per-account-channel-peer"). Hand-splitting read that account segment as the
+  // kind and matched no branch, so account keys silently got no limit. Bare
+  // `<channel>:<kind>:<peer>` keys never had the `agent:` prefix the shared parser
+  // requires, so they keep the local split.
+  const route = parseSessionDeliveryRoute(sessionKey);
   const parts = sessionKey.split(":").filter(Boolean);
   const providerParts = parts.length >= 3 && parts[0] === "agent" ? parts.slice(2) : parts;
 
-  const provider = normalizeProviderId(providerParts[0] ?? "");
+  const provider = normalizeProviderId(route?.channel ?? providerParts[0] ?? "");
   if (!provider) {
     return undefined;
   }
 
-  const kind = normalizeOptionalLowercaseString(providerParts[1]);
-  const userIdRaw = providerParts.slice(2).join(":");
-  const userId = stripThreadSuffix(userIdRaw);
+  // Only the account segment is taken from the shared parser. Peer ids stay on
+  // the local split because the shared parser strips any `:thread:<id>` suffix,
+  // while `dms` keys may legitimately contain a non-numeric one (`user:thread:abc`).
+  const accountSegments = route?.accountId ? 1 : 0;
+  const kind = normalizeOptionalLowercaseString(providerParts[1 + accountSegments]);
+  const userId = stripThreadSuffix(providerParts.slice(2 + accountSegments).join(":"));
+  const routedAccountId = accountId ?? route?.accountId;
 
   const resolveProviderConfig = (
     cfg: OpenClawConfig | undefined,
@@ -158,7 +171,7 @@ export function getHistoryLimitFromSessionKey(
   // ignored. The routed account id is canonical, while config keys are operator
   // text, so both sides normalize before matching (`accounts["Work Team"]` must
   // match the routed `work-team`).
-  const trimmedAccountId = accountId?.trim();
+  const trimmedAccountId = routedAccountId?.trim();
   const accountConfig = trimmedAccountId
     ? resolveNormalizedAccountEntry(
         providerConfig.accounts,
@@ -171,8 +184,11 @@ export function getHistoryLimitFromSessionKey(
   // Accept both "direct" (new) and "dm" (legacy) for backward compat.
   if (kind === "dm" || kind === "direct") {
     if (userId) {
-      const perDmLimit =
-        accountConfig?.dms?.[userId]?.historyLimit ?? providerConfig.dms?.[userId]?.historyLimit;
+      // An explicit account `dms` map replaces the root map under the account
+      // merge contract, so pick the owning map before indexing. Falling back per
+      // entry would leak root per-peer overrides into that account.
+      const dms = accountConfig?.dms ?? providerConfig.dms;
+      const perDmLimit = dms?.[userId]?.historyLimit;
       if (perDmLimit !== undefined) {
         return perDmLimit;
       }
