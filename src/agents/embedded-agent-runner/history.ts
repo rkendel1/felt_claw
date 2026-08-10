@@ -6,7 +6,6 @@ import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/s
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { normalizeAccountId } from "../../routing/account-id.js";
 import { resolveNormalizedAccountEntry } from "../../routing/account-lookup.js";
-import { parseSessionDeliveryRoute } from "../../sessions/session-key-utils.js";
 import type { AgentMessage } from "../runtime/index.js";
 
 const THREAD_SUFFIX_REGEX = /^(.*)(?::(?:thread|topic):\d+)$/i;
@@ -100,6 +99,9 @@ type HistoryLimitChannelConfig = {
   accounts?: Record<string, HistoryLimitChannelConfig | undefined>;
 };
 
+/** Session-key segments that name a conversation kind rather than an account. */
+const SESSION_KIND_SEGMENTS = new Set(["dm", "direct", "channel", "group"]);
+
 /**
  * Extract provider + user ID from a session key and look up dmHistoryLimit.
  * Supports per-DM overrides and provider defaults.
@@ -115,29 +117,29 @@ export function getHistoryLimitFromSessionKey(
     return undefined;
   }
 
-  // Canonical agent-scoped keys go through the shared route parser, which is the
-  // only place that knows the per-account direct shape
-  // `agent:<agent>:<channel>:<account>:direct:<peer>` (session.dmScope
-  // "per-account-channel-peer"). Hand-splitting read that account segment as the
-  // kind and matched no branch, so account keys silently got no limit. Bare
-  // `<channel>:<kind>:<peer>` keys never had the `agent:` prefix the shared parser
-  // requires, so they keep the local split.
-  const route = parseSessionDeliveryRoute(sessionKey);
   const parts = sessionKey.split(":").filter(Boolean);
   const providerParts = parts.length >= 3 && parts[0] === "agent" ? parts.slice(2) : parts;
 
-  const provider = normalizeProviderId(route?.channel ?? providerParts[0] ?? "");
+  const provider = normalizeProviderId(providerParts[0] ?? "");
   if (!provider) {
     return undefined;
   }
 
-  // Only the account segment is taken from the shared parser. Peer ids stay on
-  // the local split because the shared parser strips any `:thread:<id>` suffix,
-  // while `dms` keys may legitimately contain a non-numeric one (`user:thread:abc`).
-  const accountSegments = route?.accountId ? 1 : 0;
+  // session.dmScope "per-account-channel-peer" adds an account segment:
+  // `<channel>:<account>:<direct|dm>:<peer>` instead of `<channel>:<kind>:<peer>`.
+  // Only treat segment 1 as an account when it is not itself a kind token,
+  // otherwise a root key whose peer id begins with `direct:` reads as
+  // account-scoped and the wrong `dms` entry is selected. Peer ids keep the raw
+  // split because `dms` keys may contain colons (`user:thread:abc`).
+  const accountCandidate = normalizeOptionalLowercaseString(providerParts[1]) ?? "";
+  const kindCandidate = normalizeOptionalLowercaseString(providerParts[2]) ?? "";
+  const hasAccountSegment =
+    !SESSION_KIND_SEGMENTS.has(accountCandidate) &&
+    (kindCandidate === "direct" || kindCandidate === "dm");
+  const accountSegments = hasAccountSegment ? 1 : 0;
   const kind = normalizeOptionalLowercaseString(providerParts[1 + accountSegments]);
   const userId = stripThreadSuffix(providerParts.slice(2 + accountSegments).join(":"));
-  const routedAccountId = accountId ?? route?.accountId;
+  const routedAccountId = accountId ?? (hasAccountSegment ? providerParts[1] : undefined);
 
   const resolveProviderConfig = (
     cfg: OpenClawConfig | undefined,

@@ -79,6 +79,25 @@ describe("getHistoryLimitFromSessionKey", () => {
     expect(getHistoryLimitFromSessionKey("agent:main:telegram:direct:456", config)).toBe(4);
   });
 
+  it("does not read a root peer id beginning with direct as an account segment", () => {
+    // A root key whose peer id starts with "direct:" has the same segment shape as
+    // the account form, so inferring account scope from segment 2 alone would look
+    // up dms["peer"] and silently ignore the configured dms["direct:peer"].
+    const config = {
+      channels: {
+        telegram: {
+          dmHistoryLimit: 4,
+          dms: { "direct:peer": { historyLimit: 31 }, peer: { historyLimit: 32 } },
+        },
+      },
+    } as unknown as OpenClawConfig;
+
+    expect(getHistoryLimitFromSessionKey("agent:main:telegram:direct:direct:peer", config)).toBe(
+      31,
+    );
+    expect(getHistoryLimitFromSessionKey("agent:main:telegram:dm:dm:peer", config)).toBe(4);
+  });
+
   it("lets an account dms map replace the root map instead of merging per entry", () => {
     // The account merge contract replaces the whole map, so a root peer that the
     // account map omits must fall through to the account default, not the root entry.
