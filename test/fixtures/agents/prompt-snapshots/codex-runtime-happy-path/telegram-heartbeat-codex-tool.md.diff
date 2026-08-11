@@ -1,5 +1,5 @@
---- telegram-direct-codex-message-tool.md	sha256=b0de445838f6401181bbddf3584aeac126d1409ef8fc1c36071e3b86a4b3359d
-+++ telegram-heartbeat-codex-tool.md	sha256=fa5e5537eb8a980ce83c654e95469eed2afbcdf86d52bf606723688d222bb4ee
+--- telegram-direct-codex-message-tool.md	sha256=a4f113832dff02eb7734f2ad2348a04295f812b3f94c90228ea589926ce8ea9d
++++ telegram-heartbeat-codex-tool.md	sha256=7dbcd50964ce6c4e1d7883a6ade53cca1b3fcb8b562a7bd21b8aecaba26a1c12
 @@ -1,1 +1,1 @@
 -# Telegram Direct Codex Message Tool Turn
 +# Telegram Direct Codex Heartbeat Tool Turn
@@ -32,20 +32,20 @@
 -    "dynamicToolsFrom": "codex-dynamic-tools.telegram-direct.json",
 +    "dynamicToolsFrom": "codex-dynamic-tools.heartbeat-turn.json",
 @@ -235,2 +230,2 @@
--    "chars": 54985,
--    "roughTokens": 13747
-+    "chars": 56478,
-+    "roughTokens": 14120
+-    "chars": 55116,
+-    "roughTokens": 13779
++    "chars": 56609,
++    "roughTokens": 14153
 @@ -243,2 +238,2 @@
 -    "chars": 27336,
 -    "roughTokens": 6834
 +    "chars": 27678,
 +    "roughTokens": 6920
 @@ -247,2 +242,2 @@
--    "chars": 82323,
--    "roughTokens": 20581
-+    "chars": 84158,
-+    "roughTokens": 21040
+-    "chars": 82454,
+-    "roughTokens": 20614
++    "chars": 84289,
++    "roughTokens": 21073
 @@ -251,2 +246,2 @@
 -    "chars": 863,
 -    "roughTokens": 216
@@ -62,7 +62,7 @@
 +Full tool overrides: `codex-dynamic-tools.heartbeat-turn.json` (base: `codex-dynamic-tools.telegram-direct.json`)
 @@ -552,0 +548,1 @@
 +  "heartbeat_respond",
-@@ -699,0 +696,39 @@
+@@ -700,0 +697,39 @@
 +  },
 +  {
 +    "description": "Accept heartbeat result for post-turn handling. `notify=false` no visible send. `notify=true` needs concise notificationText. Scratch is monitor prose only.",
