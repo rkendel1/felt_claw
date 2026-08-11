@@ -99,7 +99,16 @@ type HistoryLimitChannelConfig = {
   accounts?: Record<string, HistoryLimitChannelConfig | undefined>;
 };
 
-/** Session-key segments that name a conversation kind rather than an account. */
+/**
+ * Session-key segments that name a conversation kind rather than an account.
+ *
+ * Accepted tradeoff: `<channel>:<account>:<direct|dm>:<peer>` and
+ * `<channel>:<kind>:<peer>` are indistinguishable when the account id is itself
+ * one of these tokens, so an account literally named `direct` keeps the root
+ * reading. That matches the behavior before account scope existed, and making it
+ * unambiguous needs either reserved account ids or a key-format migration, both
+ * owner-level decisions rather than resolver logic.
+ */
 const SESSION_KIND_SEGMENTS = new Set(["dm", "direct", "channel", "group"]);
 
 /**
