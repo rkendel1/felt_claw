@@ -317,6 +317,10 @@ export const handleCompactCommand: CommandHandler = async (params) => {
     workspaceDir: params.workspaceDir,
     agentDir: sessionAgentDir,
     config: params.cfg,
+    // Group session keys carry no account identity, so without this manual
+    // /compact resolves the root history limit while prompt preparation used the
+    // account limit.
+    agentAccountId: params.ctx.AccountId,
     skillsSnapshot: targetSessionEntry.skillsSnapshot,
     provider: params.provider,
     model: params.model,
