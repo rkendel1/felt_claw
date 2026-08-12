@@ -102,12 +102,10 @@ type HistoryLimitChannelConfig = {
 /**
  * Session-key segments that name a conversation kind rather than an account.
  *
- * Accepted tradeoff: `<channel>:<account>:<direct|dm>:<peer>` and
- * `<channel>:<kind>:<peer>` are indistinguishable when the account id is itself
- * one of these tokens, so an account literally named `direct` keeps the root
- * reading. That matches the behavior before account scope existed, and making it
- * unambiguous needs either reserved account ids or a key-format migration, both
- * owner-level decisions rather than resolver logic.
+ * Only consulted when the caller passes no routed account. `<channel>:<account>:<direct|dm>:<peer>`
+ * and `<channel>:<kind>:<peer>` are indistinguishable when the account id is
+ * itself one of these tokens, so without a routed account such a key keeps the
+ * root reading, matching the behavior before account scope existed.
  */
 const SESSION_KIND_SEGMENTS = new Set(["dm", "direct", "channel", "group"]);
 
@@ -142,9 +140,17 @@ export function getHistoryLimitFromSessionKey(
   // split because `dms` keys may contain colons (`user:thread:abc`).
   const accountCandidate = normalizeOptionalLowercaseString(providerParts[1]) ?? "";
   const kindCandidate = normalizeOptionalLowercaseString(providerParts[2]) ?? "";
+  const isDirectKind = kindCandidate === "direct" || kindCandidate === "dm";
+  // The routed account is authoritative when the caller has one: it lets an
+  // account legitimately named `direct` or `dm` resolve its own entries, which
+  // the kind-token guard alone cannot do. The guard stays for callers that pass
+  // no account, where the key really is ambiguous.
+  const routedMatchesSegment =
+    Boolean(accountId?.trim()) &&
+    accountCandidate.length > 0 &&
+    normalizeAccountId(accountCandidate) === normalizeAccountId(accountId as string);
   const hasAccountSegment =
-    !SESSION_KIND_SEGMENTS.has(accountCandidate) &&
-    (kindCandidate === "direct" || kindCandidate === "dm");
+    isDirectKind && (routedMatchesSegment || !SESSION_KIND_SEGMENTS.has(accountCandidate));
   const accountSegments = hasAccountSegment ? 1 : 0;
   const kind = normalizeOptionalLowercaseString(providerParts[1 + accountSegments]);
   const userId = stripThreadSuffix(providerParts.slice(2 + accountSegments).join(":"));

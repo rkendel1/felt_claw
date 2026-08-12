@@ -117,10 +117,12 @@ export async function runGatewaySessionCompaction(
     config: params.cfg,
     // Group session keys carry no account identity, so read it back from the
     // persisted external delivery route; otherwise this path resolves the root
-    // history limit while prompt preparation used the account limit.
+    // history limit while prompt preparation used the account limit. `context` is
+    // rewritten from the current route on every delivery update, while `origin`
+    // retains historical identity, so only `context` is safe here.
     agentAccountId:
       params.entry.delivery?.kind === "external"
-        ? params.entry.delivery.origin?.accountId
+        ? params.entry.delivery.context?.accountId
         : undefined,
     provider: resolvedModel.provider,
     model: resolvedModel.model,

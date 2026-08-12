@@ -79,6 +79,29 @@ describe("getHistoryLimitFromSessionKey", () => {
     expect(getHistoryLimitFromSessionKey("agent:main:telegram:direct:456", config)).toBe(4);
   });
 
+  it("resolves an account literally named direct when routing supplies it", () => {
+    // Account ids are unconstrained, so `direct` is a legal account. With the
+    // routed account in hand the key is no longer ambiguous, and that account's
+    // own dms entry has to win over the root reading.
+    const config = {
+      channels: {
+        telegram: {
+          dmHistoryLimit: 4,
+          dms: { "direct:peer": { historyLimit: 31 } },
+          accounts: { direct: { dmHistoryLimit: 12, dms: { peer: { historyLimit: 41 } } } },
+        },
+      },
+    } as unknown as OpenClawConfig;
+
+    expect(
+      getHistoryLimitFromSessionKey("agent:main:telegram:direct:direct:peer", config, "direct"),
+    ).toBe(41);
+    // Without a routed account the key stays ambiguous and keeps the root reading.
+    expect(getHistoryLimitFromSessionKey("agent:main:telegram:direct:direct:peer", config)).toBe(
+      31,
+    );
+  });
+
   it("does not read a root peer id beginning with direct as an account segment", () => {
     // A root key whose peer id starts with "direct:" has the same segment shape as
     // the account form, so inferring account scope from segment 2 alone would look
