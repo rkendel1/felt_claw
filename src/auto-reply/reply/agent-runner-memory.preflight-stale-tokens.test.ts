@@ -181,8 +181,7 @@ describe("runPreflightCompactionIfNeeded stale totalTokens gating", () => {
     const sessionFile = path.join(rootDir, "session.jsonl");
     const sessionEntry: SessionEntry = {
       sessionId: "session",
-      sessionKey: "agent:main:main",
-      storePath: path.join(rootDir, "sessions.json"),
+      sessionFile,
       updatedAt: Date.now(),
       totalTokens: 200_000,
       totalTokensFresh: true,
