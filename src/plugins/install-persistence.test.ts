@@ -928,6 +928,57 @@ describe("persistPluginInstall", () => {
     });
   });
 
+  it("rejects install with a malformed manifest schema instead of installing disabled as missing config", async () => {
+    // A structurally invalid schema (unresolved $ref) fails validation no matter what
+    // config value is supplied, so no config exists that would ever unblock this plugin.
+    // Regression for classifying that as "missing config" (installs silently disabled with
+    // a "configure it" hint that can never be satisfied) instead of the "invalid" state.
+    const { persistPluginInstall } = await import("./install-persistence.js");
+    const baseConfig = {
+      plugins: {
+        allow: ["memory-core"],
+        deny: ["broken-schema"],
+        entries: {},
+      },
+    } as OpenClawConfig;
+    loadPluginManifestRegistryMock.mockReturnValue({
+      plugins: [
+        recordPluginManifestInstallOwner(
+          {
+            id: "broken-schema",
+            manifestPath: "/tmp/broken-schema/openclaw.plugin.json",
+            configSchema: {
+              type: "object",
+              properties: { mode: { $ref: "#/$defs/Mode" } },
+            },
+          },
+          "broken-schema",
+        ),
+      ],
+      diagnostics: [],
+    });
+
+    await expect(
+      persistPluginInstall({
+        snapshot: {
+          config: baseConfig,
+          baseHash: "config-1",
+          writeOptions: installWriteOptions,
+        },
+        pluginId: "broken-schema",
+        install: {
+          source: "npm",
+          spec: "broken-schema@1.0.0",
+          installPath: "/tmp/broken-schema",
+        },
+      }),
+    ).rejects.toThrow("has invalid configured settings");
+
+    expect(enablePluginInConfigMock).not.toHaveBeenCalled();
+    expect(writePersistedInstalledPluginIndexInstallRecordsWithLeaseMock).not.toHaveBeenCalled();
+    expect(configWriteMock).not.toHaveBeenCalled();
+  });
+
   it("rejects invalid authored plugin config even for a disabled install", async () => {
     const { persistPluginInstall } = await import("./install-persistence.js");
     let committed = false;
