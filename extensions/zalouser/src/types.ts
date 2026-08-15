@@ -100,6 +100,8 @@ export type ZalouserGroupConfig = {
 };
 
 type ZalouserSharedConfig = {
+  /** Megabyte cap for media this channel accepts and delivers. */
+  mediaMaxMb?: number;
   enabled?: boolean;
   name?: string;
   profile?: string;
