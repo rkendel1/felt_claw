@@ -31,6 +31,8 @@ export type TwitchRole = "moderator" | "owner" | "vip" | "subscriber" | "all";
  * Account configuration for a Twitch channel
  */
 export interface TwitchAccountConfig {
+  /** Megabyte cap for media this channel accepts and delivers. */
+  mediaMaxMb?: number;
   /** Twitch username */
   username: string;
   /** Twitch OAuth access token (requires chat:read and chat:write scopes) */
