@@ -21,7 +21,6 @@ const RawBuzzConfigSchema = z
     name: z.string().optional(),
     enabled: z.boolean().optional(),
     configWrites: z.boolean().optional(),
-    mediaMaxMb: z.number().positive().optional(),
     responsePrefix: z.string().optional(),
     markdown: MarkdownConfigSchema,
     relayUrl: z

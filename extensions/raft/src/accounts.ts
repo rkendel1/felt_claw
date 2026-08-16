@@ -7,8 +7,6 @@ import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runti
 export const RAFT_CHANNEL_ID = "raft" as const;
 
 type RaftAccountConfig = {
-  /** Megabyte cap for media this channel accepts and delivers. */
-  mediaMaxMb?: number;
   name?: string;
   enabled?: boolean;
   profile?: string;
