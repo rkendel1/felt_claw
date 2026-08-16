@@ -60,48 +60,46 @@ function schemaFor(channelId: string): JsonSchemaLike | undefined {
  * resolveChannelAccountMediaMaxMb reads channels.<id>.mediaMaxMb and the
  * per-account form straight off raw channel config, so a channel that offers
  * the cap at one scope but rejects it at the other breaks a documented setting
- * the outbound path already consults. Channels that cannot deliver media do not
- * offer the key at all, so the set is derived from the schemas rather than a
- * hand-kept channel list.
+ * the outbound path already consults.
+ *
+ * The expected set is anchored to media capability, not to the field itself: a
+ * set derived from "schemas that accept mediaMaxMb" would let a supported
+ * channel silently drop the key and disappear from the table instead of failing.
+ * These four cannot deliver media (Nostr and Reef declare `media: false`; Buzz
+ * and Raft ship no `sendMedia`), so they intentionally do not offer the cap.
  */
+const NON_MEDIA_CHANNELS = new Set(["buzz", "nostr", "raft", "reef"]);
+
 const mediaChannels = GENERATED_BUNDLED_CHANNEL_CONFIG_METADATA.map(
   (entry) => entry.channelId,
-).filter((channelId) => !rejectsKey(schemaFor(channelId), "mediaMaxMb"));
-
-// Some media-capable channels are single-account and expose no accounts
-// envelope, so there is no per-account scope to get wrong for them.
-const accountScopedMediaChannels = mediaChannels.filter(
-  (channelId) => accountSchemasOf(schemaFor(channelId)).length > 0,
-);
+).filter((channelId) => !NON_MEDIA_CHANNELS.has(channelId));
 
 describe("channel mediaMaxMb contract", () => {
   it("covers the media-capable bundled channels", () => {
     expect(mediaChannels.length).toBeGreaterThan(0);
-    expect(accountScopedMediaChannels.length).toBeGreaterThan(0);
   });
 
-  it("asserts against at least one closed account schema", () => {
-    // rejectsKey answers false for an open schema too, so the suite is only
-    // meaningful if some asserted account schema is actually closed.
-    const closed = accountScopedMediaChannels.flatMap((channelId) =>
-      accountSchemasOf(schemaFor(channelId)).filter(
-        (account) => account.additionalProperties === false,
-      ),
-    );
-    expect(closed.length).toBeGreaterThan(0);
+  it.each(mediaChannels)("%s accepts channels.<id>.mediaMaxMb", (channelId) => {
+    expect(rejectsKey(schemaFor(channelId), "mediaMaxMb")).toBe(false);
   });
 
-  it.each(accountScopedMediaChannels)(
-    "%s accepts channels.<id>.accounts.<account>.mediaMaxMb",
-    (channelId) => {
-      for (const account of accountSchemasOf(schemaFor(channelId))) {
-        // An intentionally open account schema (matrix) already accepts the
-        // key; only a closed one has to declare it.
-        if (account.additionalProperties !== false) {
-          continue;
-        }
-        expect(rejectsKey(account, "mediaMaxMb")).toBe(false);
+  it.each(mediaChannels)("%s accepts channels.<id>.accounts.<account>.mediaMaxMb", (channelId) => {
+    for (const account of accountSchemasOf(schemaFor(channelId))) {
+      // rejectsKey answers false for an open schema too, so acceptance only
+      // proves something once the account schema is closed. Matrix keeps its
+      // account schema open on purpose and already accepts the key.
+      if (account.additionalProperties !== false) {
+        continue;
       }
-    },
-  );
+      expect(rejectsKey(account, "mediaMaxMb")).toBe(false);
+    }
+  });
+
+  it.each([...NON_MEDIA_CHANNELS])("%s does not offer a cap it cannot apply", (channelId) => {
+    const schema = schemaFor(channelId);
+    // An open root would accept the key without declaring it, so the rejection
+    // below only means anything once the root is closed.
+    expect(schema?.additionalProperties).toBe(false);
+    expect(rejectsKey(schema, "mediaMaxMb")).toBe(true);
+  });
 });
