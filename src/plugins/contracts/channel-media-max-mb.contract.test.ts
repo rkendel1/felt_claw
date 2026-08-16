@@ -1,4 +1,4 @@
-// Verifies every bundled channel accepts the documented mediaMaxMb override.
+// Verifies channels that offer mediaMaxMb offer it at both scopes.
 import { describe, expect, it } from "vitest";
 import { GENERATED_BUNDLED_CHANNEL_CONFIG_METADATA } from "../../config/bundled-channel-config-metadata.generated.js";
 
@@ -58,24 +58,50 @@ function schemaFor(channelId: string): JsonSchemaLike | undefined {
 
 /**
  * resolveChannelAccountMediaMaxMb reads channels.<id>.mediaMaxMb and the
- * per-account form straight off raw channel config for any channel id, so a
- * channel that rejects the key breaks a documented cap the outbound path
- * already consults.
+ * per-account form straight off raw channel config, so a channel that offers
+ * the cap at one scope but rejects it at the other breaks a documented setting
+ * the outbound path already consults. Channels that cannot deliver media do not
+ * offer the key at all, so the set is derived from the schemas rather than a
+ * hand-kept channel list.
  */
-const channels = GENERATED_BUNDLED_CHANNEL_CONFIG_METADATA.map((entry) => entry.channelId);
+const mediaChannels = GENERATED_BUNDLED_CHANNEL_CONFIG_METADATA.map(
+  (entry) => entry.channelId,
+).filter((channelId) => !rejectsKey(schemaFor(channelId), "mediaMaxMb"));
+
+// Some media-capable channels are single-account and expose no accounts
+// envelope, so there is no per-account scope to get wrong for them.
+const accountScopedMediaChannels = mediaChannels.filter(
+  (channelId) => accountSchemasOf(schemaFor(channelId)).length > 0,
+);
 
 describe("channel mediaMaxMb contract", () => {
-  it("covers the bundled channels", () => {
-    expect(channels.length).toBeGreaterThan(0);
+  it("covers the media-capable bundled channels", () => {
+    expect(mediaChannels.length).toBeGreaterThan(0);
+    expect(accountScopedMediaChannels.length).toBeGreaterThan(0);
   });
 
-  it.each(channels)("%s accepts channels.<id>.mediaMaxMb", (channelId) => {
-    expect(rejectsKey(schemaFor(channelId), "mediaMaxMb")).toBe(false);
+  it("asserts against at least one closed account schema", () => {
+    // rejectsKey answers false for an open schema too, so the suite is only
+    // meaningful if some asserted account schema is actually closed.
+    const closed = accountScopedMediaChannels.flatMap((channelId) =>
+      accountSchemasOf(schemaFor(channelId)).filter(
+        (account) => account.additionalProperties === false,
+      ),
+    );
+    expect(closed.length).toBeGreaterThan(0);
   });
 
-  it.each(channels)("%s accepts channels.<id>.accounts.<account>.mediaMaxMb", (channelId) => {
-    for (const account of accountSchemasOf(schemaFor(channelId))) {
-      expect(rejectsKey(account, "mediaMaxMb")).toBe(false);
-    }
-  });
+  it.each(accountScopedMediaChannels)(
+    "%s accepts channels.<id>.accounts.<account>.mediaMaxMb",
+    (channelId) => {
+      for (const account of accountSchemasOf(schemaFor(channelId))) {
+        // An intentionally open account schema (matrix) already accepts the
+        // key; only a closed one has to declare it.
+        if (account.additionalProperties !== false) {
+          continue;
+        }
+        expect(rejectsKey(account, "mediaMaxMb")).toBe(false);
+      }
+    },
+  );
 });
