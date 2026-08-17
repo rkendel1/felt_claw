@@ -1,4 +1,4 @@
-import { supportsWorkerExecutionContextLaunch } from "./admission.js";
+import { supportsCurrentWorkerLaunch } from "./admission.js";
 import {
   isCurrentActiveWorkerEnvironment,
   isUnavailableEnvironment,
@@ -140,7 +140,7 @@ export function createPlacementRecoveryActions(deps: PlacementRecoveryDeps) {
       environment &&
       expectedBundle &&
       environment.bootstrapReceipt?.bundleHash === expectedBundle &&
-      supportsWorkerExecutionContextLaunch(environment.bootstrapReceipt) &&
+      supportsCurrentWorkerLaunch(environment.bootstrapReceipt) &&
       hasSyncedWorkspace;
     if (!canResume) {
       const error = new Error("Interrupted worker dispatch cannot safely resume");
