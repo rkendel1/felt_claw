@@ -46,6 +46,7 @@ import {
   assertScriptPayloadSupport,
   assertStreamScheduleSupport,
   assertSupportedJobSpec,
+  assertPrecheckSupport,
   assertTriggerSupport,
   hasConcreteFailureDestination,
 } from "./jobs-validation.js";
@@ -168,11 +169,18 @@ function validateFullJob(
     context.kind !== "patch" ||
     context.patch.enabled === true ||
     context.patch.schedule?.kind === "stream";
+  const precheckTouched =
+    context.kind === "create"
+      ? Boolean(job.precheck?.command)
+      : context.kind === "patch"
+        ? "precheck" in context.patch && context.patch.precheck != null
+        : Boolean(context.input.precheck?.command);
   const validateCapabilities = () => {
     assertTriggerSupport(job, {
       cronConfig,
       validateAuthoredTrigger: triggerTouched,
     });
+    assertPrecheckSupport(job, { cronConfig, requireEnabled: precheckTouched });
     assertScriptPayloadSupport(job, {
       cronConfig,
       requireEnabled: scriptTouched,
@@ -518,6 +526,13 @@ export function applyDeclarativeJobSpec(
     job.trigger = structuredClone(input.trigger);
   } else {
     delete job.trigger;
+  }
+  // Converge host-shell precheck with the declaration (add/change/clear), same
+  // ownership model as trigger — omitting precheck clears a prior gate.
+  if (input.precheck) {
+    job.precheck = structuredClone(input.precheck);
+  } else {
+    delete job.precheck;
   }
   if (cronJobUsesToolRuntime(job) && job.payload.toolsAllow === undefined) {
     if (previousToolsAllow !== undefined) {
