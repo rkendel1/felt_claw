@@ -145,10 +145,12 @@ export function getHistoryLimitFromSessionKey(
   // account legitimately named `direct` or `dm` resolve its own entries, which
   // the kind-token guard alone cannot do. The guard stays for callers that pass
   // no account, where the key really is ambiguous.
-  const routedMatchesSegment =
-    Boolean(accountId?.trim()) &&
+  const routedAccountCandidate = accountId?.trim();
+  const routedMatchesSegment = Boolean(
+    routedAccountCandidate &&
     accountCandidate.length > 0 &&
-    normalizeAccountId(accountCandidate) === normalizeAccountId(accountId as string);
+    normalizeAccountId(accountCandidate) === normalizeAccountId(routedAccountCandidate),
+  );
   const hasAccountSegment =
     isDirectKind && (routedMatchesSegment || !SESSION_KIND_SEGMENTS.has(accountCandidate));
   const accountSegments = hasAccountSegment ? 1 : 0;
