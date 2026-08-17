@@ -36,20 +36,8 @@ import {
   reconcileToolsAllowProvenance,
   stampScheduledToolPolicy,
 } from "./jobs-tool-policy.js";
-import {
-  assertAnnounceDeliveryChannelSupport,
-  assertTimeScheduleSatisfiable,
-  assertDeliverySupport,
-  assertFailureDestinationSupport,
-  assertMainSessionAgentId,
-  assertPacingSupport,
-  assertScriptPayloadSupport,
-  assertStreamScheduleSupport,
-  assertSupportedJobSpec,
-  assertPrecheckSupport,
-  assertTriggerSupport,
-  hasConcreteFailureDestination,
-} from "./jobs-validation.js";
+import { hasConcreteFailureDestination } from "./jobs-validation.js";
+import { validateFullJob } from "./jobs-validate-full.js";
 import { normalizeOptionalAgentId, normalizeRequiredName } from "./normalize.js";
 import { mergeCronPayload } from "./payload-merge.js";
 import type { CronServiceState } from "./state.js";
@@ -130,88 +118,7 @@ function normalizeDeclarativeLabel(
   return normalized;
 }
 
-type JobValidationContext =
-  | { kind: "create"; cronConfig?: CronConfig; defaultAgentId?: string; nowMs: number }
-  | {
-      kind: "patch";
-      patch: CronJobPatch;
-      defaultAgentId?: string;
-      nowMs?: number;
-      cronConfig?: CronConfig;
-    }
-  | {
-      kind: "declarative";
-      input: CronJobCreate;
-      defaultAgentId?: string;
-      nowMs: number;
-      cronConfig?: CronConfig;
-    };
 
-function validateFullJob(
-  job: CronStoredJob,
-  context: JobValidationContext,
-  configuredChannels?: readonly string[],
-) {
-  const cronConfig = context.cronConfig;
-  const triggerTouched =
-    context.kind === "create"
-      ? job.trigger !== undefined
-      : context.kind === "patch"
-        ? context.patch.trigger != null
-        : context.input.trigger !== undefined;
-  const scriptTouched =
-    context.kind === "create"
-      ? job.payload.kind === "script"
-      : context.kind === "patch"
-        ? context.patch.payload?.kind === "script"
-        : context.input.payload.kind === "script";
-  const streamTouched =
-    context.kind !== "patch" ||
-    context.patch.enabled === true ||
-    context.patch.schedule?.kind === "stream";
-  const precheckTouched =
-    context.kind === "create"
-      ? Boolean(job.precheck?.command)
-      : context.kind === "patch"
-        ? "precheck" in context.patch && context.patch.precheck != null
-        : Boolean(context.input.precheck?.command);
-  const validateCapabilities = () => {
-    assertTriggerSupport(job, {
-      cronConfig,
-      validateAuthoredTrigger: triggerTouched,
-    });
-    assertPrecheckSupport(job, { cronConfig, requireEnabled: precheckTouched });
-    assertScriptPayloadSupport(job, {
-      cronConfig,
-      requireEnabled: scriptTouched,
-      ...(context.kind === "patch" ? { validateSyntax: context.patch.payload !== undefined } : {}),
-    });
-    assertStreamScheduleSupport(job, { cronConfig, requireEnabled: streamTouched });
-  };
-  if (context.kind === "declarative") {
-    validateCapabilities();
-  }
-  assertSupportedJobSpec(job);
-  assertPacingSupport(job);
-  if (context.kind !== "declarative") {
-    validateCapabilities();
-  }
-  assertMainSessionAgentId(job, context.defaultAgentId);
-  assertDeliverySupport(job);
-  assertAnnounceDeliveryChannelSupport(
-    job,
-    configuredChannels,
-    context.kind === "patch" ? context.patch : undefined,
-  );
-  assertFailureDestinationSupport(job);
-  const scheduleTouched =
-    context.kind !== "patch" ||
-    context.patch.schedule !== undefined ||
-    context.patch.enabled === true;
-  if (context.nowMs !== undefined && scheduleTouched) {
-    assertTimeScheduleSatisfiable(job, context.nowMs, computeJobNextRunAtMs);
-  }
-}
 /** Creates a normalized cron job row from public add input and computes its initial schedule. */
 export function createJob(
   state: CronServiceState,
