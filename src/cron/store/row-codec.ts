@@ -375,8 +375,14 @@ function rowToCronJob(row: CronJobRow, jobJson: Record<string, unknown>): CronSt
     ...(() => {
       const cfg = tryParseJsonObject(row.job_json) ?? {};
       // SAFETY: tryParseJsonObject returns a plain object map; precheck is validated next.
-      const precheck = normalizeCronJobPrecheck((cfg as Record<string, unknown>).precheck);
-      return precheck ? { precheck } : {};
+      // Malformed persisted prechecks must not abort sibling row reconstruction —
+      // drop the field (quarantine) rather than throw through the decoder.
+      try {
+        const precheck = normalizeCronJobPrecheck((cfg as Record<string, unknown>).precheck);
+        return precheck ? { precheck } : {};
+      } catch {
+        return {};
+      }
     })(),
     state: stateFromRow(row),
   };
