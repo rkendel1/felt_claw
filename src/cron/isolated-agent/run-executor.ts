@@ -705,6 +705,7 @@ function createCronPromptExecutor(params: {
           scheduledRuntimeAuthorityRecoveryRequired:
             params.job.runtimeAuthorityRecoveryRequired === true,
           scheduledToolPolicy,
+          execSession: params.cronSession.sessionEntry,
           execOverrides: params.suppressExecNotifyOnExit
             ? {
                 notifyOnExit: false,
