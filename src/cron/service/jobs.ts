@@ -36,8 +36,8 @@ import {
   reconcileToolsAllowProvenance,
   stampScheduledToolPolicy,
 } from "./jobs-tool-policy.js";
-import { hasConcreteFailureDestination } from "./jobs-validation.js";
 import { validateFullJob } from "./jobs-validate-full.js";
+import { hasConcreteFailureDestination } from "./jobs-validation.js";
 import { normalizeOptionalAgentId, normalizeRequiredName } from "./normalize.js";
 import { mergeCronPayload } from "./payload-merge.js";
 import type { CronServiceState } from "./state.js";
