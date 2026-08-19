@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { resolveCronJobConfigRevision } from "../cron/config-revision.js";
 import {
   loadCronRows,
@@ -2894,6 +2895,9 @@ EOF`,
       const result = await runGatewayAllowlist({
         command: "find . -maxdepth 1",
         turnSourceChannel,
+        // A real chat turn always carries the sender who issued the command;
+        // only a senderless cron/subagent turn falls back to the async path.
+        turnSourceSenderId: "approver-1",
       });
 
       expect(result.pendingResult).toBeUndefined();
@@ -2928,6 +2932,9 @@ EOF`,
       const result = await runGatewayAllowlist({
         command: "find . -maxdepth 1",
         turnSourceChannel,
+        // A real chat turn always carries the sender who issued the command;
+        // only a senderless cron/subagent turn falls back to the async path.
+        turnSourceSenderId: "approver-1",
       });
 
       expect(result.pendingResult).toBeUndefined();
@@ -3077,6 +3084,34 @@ EOF`,
     await vi.waitFor(() => {
       expect(sendExecApprovalFollowupResultMock).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("threads the turn's own selected exec runtime config into the inline-wait authorization gate instead of the ambient getRuntimeConfig() snapshot", async () => {
+    resolveApprovalCommandAuthorizationMock.mockReturnValue({ authorized: true, explicit: false });
+    resolveApprovalDecisionOrUndefinedMock.mockResolvedValue("allow-once");
+    createExecApprovalDecisionStateMock.mockReturnValue({
+      baseDecision: { timedOut: false },
+      approvedByAsk: true,
+      deniedReason: null,
+    });
+
+    // A distinct object identity from whatever `getRuntimeConfig()` (mocked
+    // to `{}` for this file) would return -- proves the gate reads the
+    // turn's account-scoped config, not a process-global snapshot that
+    // could pick the wrong inline-vs-follow-up branch for that account.
+    const turnConfig = { agents: { accountScoped: true } } as unknown as OpenClawConfig;
+
+    await runGatewayAllowlist({
+      command: "find . -maxdepth 1",
+      turnSourceChannel: "discord",
+      turnSourceAccountId: "bot-account",
+      turnSourceSenderId: "sender-1",
+      config: turnConfig,
+    });
+
+    expect(resolveApprovalCommandAuthorizationMock).toHaveBeenCalledWith(
+      expect.objectContaining({ cfg: turnConfig }),
+    );
   });
 
   it("waits inline against the real approval-auth gate on a 1:1 DM channel with no approvers configured", async () => {
