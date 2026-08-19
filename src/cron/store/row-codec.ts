@@ -375,13 +375,18 @@ function rowToCronJob(row: CronJobRow, jobJson: Record<string, unknown>): CronSt
     ...(() => {
       const cfg = tryParseJsonObject(row.job_json) ?? {};
       // SAFETY: tryParseJsonObject returns a plain object map; precheck is validated next.
-      // Malformed persisted prechecks must not abort sibling row reconstruction —
-      // drop the field (quarantine) rather than throw through the decoder.
+      // Present-but-invalid precheck must fail the whole row so loadedCronStoreFromRows
+      // quarantines it (invalid-precheck) instead of fail-open payload execution.
+      const rawPrecheck = (cfg as Record<string, unknown>).precheck;
+      if (rawPrecheck === undefined || rawPrecheck === null) {
+        return {};
+      }
       try {
-        const precheck = normalizeCronJobPrecheck((cfg as Record<string, unknown>).precheck);
+        const precheck = normalizeCronJobPrecheck(rawPrecheck);
         return precheck ? { precheck } : {};
       } catch {
-        return {};
+        // Signal invalid row to caller via throw — caught by loadedCronStoreFromRows.
+        throw new Error("invalid-precheck");
       }
     })(),
     state: stateFromRow(row),
@@ -611,7 +616,17 @@ export function loadedCronStoreFromRows(rows: CronJobRow[]): LoadedCronStore {
   for (const [index, row] of rows.entries()) {
     const parsedJobJson = asOptionalObjectRecord(safeParseJson(row.job_json));
     const jobJson = parsedJobJson ?? {};
-    const job = rowToCronJob(row, jobJson);
+    let job: CronStoredJob | null = null;
+    let precheckInvalid = false;
+    try {
+      job = rowToCronJob(row, jobJson);
+    } catch (err) {
+      if (err instanceof Error && err.message === "invalid-precheck") {
+        precheckInvalid = true;
+      } else {
+        throw err;
+      }
+    }
     const configJob = mergeFailureDestinationProjection(
       parsedJobJson ?? (job ? stripJobRuntimeFields(job) : {}),
       job,
@@ -625,9 +640,10 @@ export function loadedCronStoreFromRows(rows: CronJobRow[]): LoadedCronStore {
     if (!job) {
       invalidConfigRows.push({
         sourceIndex: index,
-        reason:
-          getInvalidPersistedCronJobReason(configJob) ??
-          (scheduleFromRow(row, jobJson) ? "invalid-payload" : "invalid-schedule"),
+        reason: precheckInvalid
+          ? "invalid-precheck"
+          : (getInvalidPersistedCronJobReason(configJob) ??
+            (scheduleFromRow(row, jobJson) ? "invalid-payload" : "invalid-schedule")),
         job: configJob,
         ...(runtimeEntry.state ? { state: runtimeEntry.state } : {}),
         ...(runtimeEntry.updatedAtMs !== undefined
