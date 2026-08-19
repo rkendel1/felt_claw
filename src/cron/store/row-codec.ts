@@ -383,7 +383,13 @@ function rowToCronJob(row: CronJobRow, jobJson: Record<string, unknown>): CronSt
       }
       try {
         const precheck = normalizeCronJobPrecheck(rawPrecheck);
-        return precheck ? { precheck } : {};
+        // Absent/null is the only no-gate state. Present values that normalize to
+        // undefined (e.g. {}, blank command, scalar, unsupported kind) must quarantine
+        // — not fail-open by dropping the gate (ClawSweeper P1).
+        if (!precheck) {
+          throw new Error("invalid-precheck");
+        }
+        return { precheck };
       } catch {
         // Signal invalid row to caller via throw — caught by loadedCronStoreFromRows.
         throw new Error("invalid-precheck");
