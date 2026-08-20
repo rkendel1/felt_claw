@@ -67,6 +67,8 @@ vi.mock("../utils/message-channel.js", () => {
       return Boolean(channel && channel !== INTERNAL_MESSAGE_CHANNEL && channel !== "tui");
     },
     isGatewayMessageChannel,
+    isInternalMessageChannel: (value?: string | null) =>
+      normalizeMessageChannel(value) === INTERNAL_MESSAGE_CHANNEL,
     normalizeMessageChannel,
     resolveGatewayMessageChannel: normalizeMessageChannel,
     resolveMessageChannel: (primary?: string | null, fallback?: string | null) =>
@@ -1174,6 +1176,9 @@ describe("exec approvals", () => {
       currentChannelId: "123",
       accountId: "default",
       currentThreadTs: "456",
+      // A real Discord inbound turn always carries the per-message sender; the
+      // inline wait is gated on it, so the fixture has to supply one.
+      senderId: "discord-sender-1",
     });
 
     let settled = false;
