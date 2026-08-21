@@ -40,9 +40,10 @@ import {
   resolveFreshSessionTotalTokens,
   resolveSessionStorePathCore,
   SESSION_TOTAL_TOKENS_VERSION,
-  type SessionEntry,
+  type InternalSessionEntry as SessionEntry,
 } from "../../config/sessions.js";
 import {
+  loadSessionEntry,
   readRecentSessionTranscriptActiveEvents,
   readSessionTranscriptActiveStats,
   updateSessionEntry,
@@ -55,6 +56,7 @@ import { logVerbose } from "../../globals.js";
 import { isAbortError } from "../../infra/abort-signal.js";
 import { clearAgentRunContext, registerAgentRunContext } from "../../infra/agent-run-registry.js";
 import { formatErrorMessage } from "../../infra/errors.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { resolveMemoryFlushPlan, type MemoryFlushPlan } from "../../plugins/memory-state.js";
 import { CommandLane } from "../../process/lanes.js";
 import { isIncognitoSessionKey, isUnscopedSessionKeySentinel } from "../../routing/session-key.js";
@@ -99,6 +101,7 @@ type UpdateSessionEntryParams = {
 const MAX_VISIBLE_MEMORY_FLUSH_ERROR_CHARS = 600;
 const MAX_FLUSH_FAILURES = 3;
 const MAX_FLUSH_ERROR_LENGTH = 200;
+const preflightCompactionLog = createSubsystemLogger("auto-reply/preflight-compaction");
 
 const embeddedAgentRuntimeLoader = createLazyImportLoader<EmbeddedAgentRuntime>(
   () => import("../../agents/embedded-agent.js"),
@@ -180,6 +183,43 @@ const memoryDeps = {
   randomUUID: () => crypto.randomUUID(),
   now: () => Date.now(),
 };
+
+function hasMatchingTranscriptByteCompactionLatch(
+  entry: SessionEntry,
+  activeBytes: number,
+  maxBytes: number,
+): boolean {
+  const latch = entry.transcriptByteCompactionLatch;
+  return (
+    latch?.sessionId === entry.sessionId &&
+    latch.maxBytes === maxBytes &&
+    activeBytes >= latch.activeBytes &&
+    activeBytes - latch.activeBytes < maxBytes
+  );
+}
+
+async function persistTranscriptByteCompactionLatch(params: {
+  entry: SessionEntry;
+  latch?: NonNullable<SessionEntry["transcriptByteCompactionLatch"]>;
+  sessionKey: string;
+  sessionStore?: Record<string, SessionEntry>;
+  storePath: string;
+}): Promise<SessionEntry | undefined> {
+  const updatedEntry = await memoryDeps.updateSessionEntry({
+    storePath: params.storePath,
+    sessionKey: params.sessionKey,
+    skipMaintenance: true,
+    takeCacheOwnership: true,
+    update: (current) =>
+      current.sessionId === params.entry.sessionId
+        ? { transcriptByteCompactionLatch: params.latch }
+        : null,
+  });
+  if (updatedEntry && params.sessionStore) {
+    params.sessionStore[params.sessionKey] = updatedEntry;
+  }
+  return updatedEntry ?? undefined;
+}
 
 /** Overrides memory helper dependencies for tests. */
 function setAgentRunnerMemoryTestDeps(overrides?: Partial<typeof memoryDeps>): void {
@@ -839,10 +879,35 @@ export async function runPreflightCompactionIfNeeded(params: {
       : undefined;
   const activeTranscriptBytes =
     transcriptUsageTokens?.transcriptByteSize ?? transcriptSizeSnapshot?.byteSize;
-  const shouldCompactByTranscriptBytes =
+  const exceedsTranscriptByteThreshold =
     typeof activeTranscriptBytes === "number" &&
     typeof maxActiveTranscriptBytes === "number" &&
     activeTranscriptBytes >= maxActiveTranscriptBytes;
+  let transcriptByteCompactionLatched =
+    exceedsTranscriptByteThreshold &&
+    hasMatchingTranscriptByteCompactionLatch(
+      entry,
+      activeTranscriptBytes,
+      maxActiveTranscriptBytes,
+    );
+  if (entry.transcriptByteCompactionLatch !== undefined && !transcriptByteCompactionLatched) {
+    entry =
+      (await persistTranscriptByteCompactionLatch({
+        entry,
+        sessionKey: compactionSessionKey,
+        sessionStore: params.sessionStore,
+        storePath: compactionStorePath,
+      })) ?? entry;
+    transcriptByteCompactionLatched =
+      exceedsTranscriptByteThreshold &&
+      hasMatchingTranscriptByteCompactionLatch(
+        entry,
+        activeTranscriptBytes,
+        maxActiveTranscriptBytes,
+      );
+  }
+  const shouldCompactByTranscriptBytes =
+    exceedsTranscriptByteThreshold && !transcriptByteCompactionLatched;
   if (isCodexRuntime && !shouldCompactByTranscriptBytes) {
     // Codex owns native-thread token pressure; OpenClaw owns the host transcript byte fuse
     // that bounds fresh-thread bootstrap seeds.
@@ -896,7 +961,8 @@ export async function runPreflightCompactionIfNeeded(params: {
       `promptTokensEst=${promptTokenEstimate ?? "undefined"} ` +
       `activeTranscriptBytes=${activeTranscriptBytes ?? "undefined"} ` +
       `maxActiveTranscriptBytes=${maxActiveTranscriptBytes ?? "undefined"} ` +
-      `sizeTrigger=${shouldCompactByTranscriptBytes}`,
+      `sizeTrigger=${shouldCompactByTranscriptBytes} ` +
+      `sizeTriggerLatched=${transcriptByteCompactionLatched}`,
   );
 
   const shouldCompactByTokens = shouldRunPreflightCompaction({
@@ -1037,6 +1103,55 @@ export async function runPreflightCompactionIfNeeded(params: {
       newSessionId: result.result?.sessionId,
       compactionKind: result.compactionKind,
     });
+    entry =
+      params.sessionStore?.[compactionSessionKey] ??
+      loadSessionEntry({
+        agentId: compactionAgentId,
+        sessionKey: compactionSessionKey,
+        storePath: compactionStorePath,
+      }) ??
+      entry;
+    if (
+      compactionTrigger === "transcript_bytes" &&
+      typeof maxActiveTranscriptBytes === "number" &&
+      entry
+    ) {
+      const postCompactionBytes = readSessionLogSnapshot({
+        agentId: compactionAgentId,
+        sessionId: entry.sessionId,
+        sessionKey: compactionSessionKey,
+        storePath: compactionStorePath,
+        includeByteSize: true,
+        includeUsage: false,
+      }).byteSize;
+      if (
+        typeof postCompactionBytes === "number" &&
+        postCompactionBytes >= maxActiveTranscriptBytes
+      ) {
+        const latchedEntry = await persistTranscriptByteCompactionLatch({
+          entry,
+          latch: {
+            activeBytes: postCompactionBytes,
+            sessionId: entry.sessionId,
+            maxBytes: maxActiveTranscriptBytes,
+          },
+          sessionKey: compactionSessionKey,
+          sessionStore: params.sessionStore,
+          storePath: compactionStorePath,
+        });
+        if (latchedEntry) {
+          entry = latchedEntry;
+          preflightCompactionLog.warn(
+            "byte-triggered compaction left the active transcript above its limit; suppressing repeats until it grows by another threshold",
+            {
+              sessionKey: compactionSessionKey,
+              activeTranscriptBytes: postCompactionBytes,
+              maxActiveTranscriptBytes,
+            },
+          );
+        }
+      }
+    }
     await appendPostCompactionRefreshPrompt({
       cfg: params.cfg,
       followupRun: params.followupRun,

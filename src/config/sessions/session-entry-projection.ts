@@ -13,6 +13,7 @@ export const SESSION_ENTRY_PRIVATE_CLEAR_PATCH = {
   mainRestartRecovery: undefined,
   pendingProjectGitUrl: undefined,
   sessionDiffBaselineCapture: undefined,
+  transcriptByteCompactionLatch: undefined,
 } satisfies Partial<InternalSessionEntry>;
 
 const PRIVATE_SESSION_ENTRY_KEYS = [
@@ -22,6 +23,7 @@ const PRIVATE_SESSION_ENTRY_KEYS = [
   "mainRestartRecovery",
   "pendingProjectGitUrl",
   "sessionDiffBaselineCapture",
+  "transcriptByteCompactionLatch",
 ] as const satisfies readonly (keyof InternalSessionEntry)[];
 
 function projectPublicModelFallback(
