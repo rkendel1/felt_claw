@@ -31,6 +31,7 @@ function canonicalizeMessageToolIdempotencyValue(value: unknown): unknown {
   if (!value || typeof value !== "object") {
     return value;
   }
+  // SAFETY: the guard above returns for null and non-objects, and arrays are handled earlier, so value is a plain keyed object here.
   const record = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(record).toSorted()) {
