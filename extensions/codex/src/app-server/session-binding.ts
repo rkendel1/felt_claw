@@ -210,8 +210,9 @@ const threadBindingSchema = z
     connectionScope: z.literal("supervision").optional(),
     supervisionSourceThreadId: z.string().trim().min(1).optional(),
     authProfileId: optionalStringSchema,
-    // Freeze OpenClaw-carried AGENTS.md at thread creation; bootstrap refreshes
-    // must not mutate the inherited policy of a resumed native session.
+    // Freeze agent-workspace AGENTS.md at thread creation; the capture marker
+    // distinguishes a current empty snapshot from a binding that predates this state.
+    agentWorkspaceDeveloperInstructionsCaptured: z.literal(true).optional(),
     agentWorkspaceDeveloperInstructions: optionalNonBlankStringSchema,
     model: optionalStringSchema,
     // Codex App Server owns selection for supervised and adopted threads. Keep

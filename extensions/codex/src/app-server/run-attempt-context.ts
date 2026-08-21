@@ -157,9 +157,11 @@ export async function prepareCodexAttemptContext(
   });
   // A thread keeps the bounded agent-workspace snapshot captured at creation.
   // Workspace edits take effect only in the next session.
+  const startupBinding = connection.mutable.startupBinding;
   const agentWorkspaceDeveloperInstructions = workspaceBootstrapContext.threadDeveloperInstructions
-    ? (connection.mutable.startupBinding?.agentWorkspaceDeveloperInstructions ??
-      workspaceBootstrapContext.threadDeveloperInstructions)
+    ? startupBinding?.agentWorkspaceDeveloperInstructionsCaptured
+      ? startupBinding.agentWorkspaceDeveloperInstructions
+      : workspaceBootstrapContext.threadDeveloperInstructions
     : undefined;
   const baseDeveloperInstructions = joinPresentSections(
     buildDeveloperInstructions(runtimeParams, {

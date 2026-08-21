@@ -118,11 +118,13 @@ describe("Codex app-server attempt context", () => {
     expect(report.tools.schemaChars).toBe(message?.schemaChars);
   });
 
-  it("keeps MEMORY.md injected when sandbox effective workspace differs", async () => {
+  it("remaps same-workspace bootstrap files into the sandbox workspace", async () => {
     const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-memory-workspace-"));
     const sandboxWorkspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-memory-sandbox-"));
     const memorySummary = "Sandboxed turns need bounded memory fallback.";
+    const agentsGuidance = "Sandboxed turns still follow the agent operating framework.";
     await fs.writeFile(path.join(workspaceDir, "MEMORY.md"), memorySummary);
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), agentsGuidance);
 
     const context = await buildCodexWorkspaceBootstrapContext({
       params: {
@@ -146,6 +148,7 @@ describe("Codex app-server attempt context", () => {
 
     expect(context.memoryReferenceFiles).toEqual([]);
     expect(context.promptContext).toContain(memorySummary);
+    expect(context.threadDeveloperInstructions).toContain(agentsGuidance);
     expect(context.memoryToolRouted).toBe(false);
   });
 
@@ -195,6 +198,37 @@ describe("Codex app-server attempt context", () => {
       expect(context.memoryCollaborationInstructions).toContain(
         "agent=marketing-agent session=agent:marketing-agent:session-1",
       );
+    } finally {
+      await fs.rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
+  it("promotes same-workspace root AGENTS.md to developer instructions", async () => {
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-agent-instructions-"));
+    const agentsGuidance = "Canonical agent operating instructions";
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), agentsGuidance);
+
+    try {
+      const context = await buildCodexWorkspaceBootstrapContext({
+        params: {
+          sessionId: "session-1",
+          sessionKey: "agent:main:session-1",
+          config: { agents: { defaults: { workspace: workspaceDir } } },
+        } as EmbeddedRunAttemptParams,
+        resolvedWorkspace: workspaceDir,
+        executionWorkspace: workspaceDir,
+        effectiveWorkspace: workspaceDir,
+        sessionKey: "agent:main:session-1",
+        sessionAgentId: "main",
+        memoryToolNames: [],
+      });
+
+      expect(context.inheritsAgentWorkspace).toBe(false);
+      expect(context.threadDeveloperInstructions).toContain(
+        "OpenClaw Agent Workspace Instructions",
+      );
+      expect(context.threadDeveloperInstructions).toContain(agentsGuidance);
+      expect(context.promptContext).toBeUndefined();
     } finally {
       await fs.rm(workspaceDir, { recursive: true, force: true });
     }

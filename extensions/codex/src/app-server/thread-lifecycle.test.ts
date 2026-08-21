@@ -3378,6 +3378,118 @@ describe("Codex app-server adopted thread lifecycle", () => {
   });
 });
 
+describe("Codex agent workspace instruction binding", () => {
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-agent-instructions-"));
+    resetCodexTestBindingStore();
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    { kind: "ordinary", supervised: false, expectedMethods: ["thread/resume"] },
+    {
+      kind: "supervised",
+      supervised: true,
+      expectedMethods: ["thread/read", "thread/resume"],
+    },
+  ])(
+    "upgrades a legacy $kind binding with agent workspace instructions on resume",
+    async ({ supervised, expectedMethods }) => {
+      const threadId = supervised ? "thread-supervised" : "thread-ordinary";
+      const sourceThreadId = "thread-source";
+      const workspaceDir = path.join(tempDir, "workspace");
+      const params = createThreadLifecycleParams(path.join(tempDir, "session.jsonl"), workspaceDir);
+      const appServer = createThreadLifecycleAppServerOptions();
+      const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+        if (method === "thread/start") {
+          return threadStartResult(threadId);
+        }
+        if (method === "thread/read") {
+          return { thread: sourceThread({ threadId }) };
+        }
+        if (method === "thread/resume") {
+          return supervised
+            ? nativeThreadResult(threadId, "native-effective", "native-provider")
+            : threadStartResult(threadId);
+        }
+        throw new Error(`unexpected method: ${method}`);
+      });
+      const common = {
+        client: { request } as never,
+        params,
+        cwd: workspaceDir,
+        dynamicTools: [],
+        appServer,
+        appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+      };
+
+      await startOrResumeThread(common);
+      const identity = sessionBindingIdentity({
+        sessionId: params.sessionId,
+        sessionKey: params.sessionKey,
+        agentId: params.agentId,
+        config: params.config,
+      });
+      await expect(
+        testCodexAppServerBindingStore.mutate(identity, {
+          kind: "patch",
+          threadId,
+          patch: {
+            agentWorkspaceDeveloperInstructionsCaptured: undefined,
+            ...(supervised
+              ? {
+                  connectionScope: "supervision",
+                  supervisionSourceThreadId: sourceThreadId,
+                  preserveNativeModel: true,
+                  model: "native-effective",
+                  modelProvider: "native-provider",
+                  conversationSourceTransferComplete: true,
+                }
+              : {}),
+          },
+        }),
+      ).resolves.toBe(true);
+      request.mockClear();
+      const agentWorkspaceDeveloperInstructions = "Follow the agent workspace AGENTS guidance.";
+
+      const resumed = await startOrResumeThread({
+        ...common,
+        developerInstructions: agentWorkspaceDeveloperInstructions,
+        agentWorkspaceDeveloperInstructions,
+      });
+
+      expect(request.mock.calls.map(([method]) => method)).toEqual(expectedMethods);
+      expect(request.mock.calls.find(([method]) => method === "thread/resume")?.[1]).toMatchObject({
+        developerInstructions: agentWorkspaceDeveloperInstructions,
+      });
+      const supervisionBinding = supervised
+        ? {
+            connectionScope: "supervision",
+            supervisionSourceThreadId: sourceThreadId,
+            preserveNativeModel: true,
+          }
+        : {};
+      expect(resumed).toMatchObject({
+        threadId,
+        ...supervisionBinding,
+        agentWorkspaceDeveloperInstructionsCaptured: true,
+        agentWorkspaceDeveloperInstructions,
+        lifecycle: { action: "resumed" },
+      });
+      await expect(testCodexAppServerBindingStore.read(identity)).resolves.toMatchObject({
+        threadId,
+        ...supervisionBinding,
+        agentWorkspaceDeveloperInstructionsCaptured: true,
+        agentWorkspaceDeveloperInstructions,
+      });
+    },
+  );
+});
+
 describe("Codex app-server supervised branch lifecycle", () => {
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-supervision-"));

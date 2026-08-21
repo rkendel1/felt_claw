@@ -181,8 +181,7 @@ export async function resumeExistingCodexThread(
         configPatch: params.finalConfigPatch,
         nativeHookRelayGeneration: params.nativeHookRelayGeneration,
       };
-    // Codex rebuilds effective config on thread/resume, so replay the app
-    // allowlist persisted at thread/start or plugin tools disappear after one turn.
+    // Replay the persisted app allowlist because Codex rebuilds config on thread/resume.
     const pluginAppsConfigPatch =
       context.prebuiltPluginThreadConfig?.configPatch ??
       (params.pluginThreadConfig?.enabled && resumeBinding.pluginAppPolicyContext
@@ -223,8 +222,7 @@ export async function resumeExistingCodexThread(
       typeof resumeParams.modelProvider === "string" && resumeParams.modelProvider.trim()
         ? resumeParams.modelProvider
         : undefined;
-    // Keep ownership accounting atomic with the resume request: a
-    // pre-aborted request retains no subscription, so it must not reserve.
+    // A pre-aborted resume retains no subscription, so it must not reserve ownership.
     throwIfAborted();
     if (resumeBinding.preserveNativeModel === true) {
       const current = await lifecycleTiming.measure("thread-read-adoption-status", () =>
@@ -243,8 +241,7 @@ export async function resumeExistingCodexThread(
     const response = await lifecycleTiming.measure("thread-resume-request", () =>
       resumeCodexAppServerThread({
         client: params.client,
-        // Retiring the exact client keeps an indeterminate resume
-        // subscription from ever re-entering the shared pool.
+        // Retire the exact client so an indeterminate subscription cannot reenter the pool.
         abandonClient:
           params.abandonClient ?? (() => closeCodexStartupClientBestEffort(params.client)),
         request: resumeParams,
@@ -277,12 +274,15 @@ export async function resumeExistingCodexThread(
         ? params.mcpServersFingerprint
         : resumeBinding.mcpServersFingerprint;
     const resumePatch = {
-      // Resume moves native subscription ownership to this physical client.
-      // Keeping its previous client id disables warm reuse after every restart.
+      // Resume transfers native subscription ownership to this physical client.
       clientId: resolveCodexAppServerClientInstanceId(params.client),
       cwd: params.cwd,
       rolloutPath: resolveCodexThreadRolloutPath(response.thread) ?? resumeBinding.rolloutPath,
       authProfileId: boundAuthProfileId,
+      agentWorkspaceDeveloperInstructionsCaptured: true,
+      agentWorkspaceDeveloperInstructions:
+        params.agentWorkspaceDeveloperInstructions ??
+        resumeBinding.agentWorkspaceDeveloperInstructions,
       model: response.model ?? resumeParams.model ?? params.params.modelId,
       preserveNativeModel: resumeBinding.preserveNativeModel === true ? true : undefined,
       modelProvider: normalizeBindingModelProvider(
@@ -388,13 +388,11 @@ export async function resumeExistingCodexThread(
       throw error;
     }
     if (error instanceof CodexAdoptedThreadActiveError) {
-      // The passive preflight does not subscribe, so cleanup would target
-      // another runner's ownership and can turn a clear conflict into rotation.
+      // Passive preflight does not subscribe; cleanup would target another runner's ownership.
       throw error;
     }
     if (isCodexAppServerUnsafeSubscriptionError(error)) {
-      // The resume client is already retired; a fresh start here would
-      // race the possibly-live subscription on the abandoned process.
+      // A fresh start could race the abandoned process's possibly-live subscription.
       throw error;
     }
     // A structured RPC rejection proves Codex never subscribed the
@@ -605,6 +603,7 @@ export async function startFreshCodexThread(
       cwd: params.cwd,
       ...(rolloutPath ? { rolloutPath } : {}),
       authProfileId: params.params.authProfileId,
+      agentWorkspaceDeveloperInstructionsCaptured: true,
       agentWorkspaceDeveloperInstructions: params.agentWorkspaceDeveloperInstructions,
       model: response.model ?? startParams.model ?? params.params.modelId,
       modelProvider: bindingModelProvider,

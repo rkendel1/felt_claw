@@ -187,8 +187,10 @@ describe("happy path prompt snapshots", () => {
     expect(telegram).toContain("<IDENTITY.md contents will be here>");
     expect(telegram).toContain("<USER.md contents will be here>");
     expect(telegram).toContain("<MEMORY.md contents will be here>");
+    expect(telegram).toContain("<AGENTS.md contents will be here>");
     expect(telegram).not.toContain("<HEARTBEAT.md contents will be here>");
-    expect(telegram).toContain("Codex loads AGENTS.md natively");
+    expect(telegram).toContain("frozen thread-level developer instructions");
+    expect(telegram).toContain("Codex also loads the applicable project AGENTS.md hierarchy");
     expect(telegram).toContain("### Tools: Dynamic Tool Catalog");
   });
 
