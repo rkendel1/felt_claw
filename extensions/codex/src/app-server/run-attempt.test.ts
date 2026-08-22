@@ -4117,6 +4117,43 @@ describe("runCodexAppServerAttempt", () => {
     ).not.toContain(lateGuidance);
   });
 
+  it.each(["removed", "blanked"] as const)(
+    "keeps a nonempty agent instruction snapshot after AGENTS.md is %s",
+    async (change) => {
+      const { sessionFile, workspaceDir } = createRunPaths();
+      const agentsPath = path.join(workspaceDir, "AGENTS.md");
+      const capturedGuidance = "This guidance stays frozen for the existing session.";
+      await fs.mkdir(workspaceDir, { recursive: true });
+      await fs.writeFile(agentsPath, capturedGuidance);
+
+      const firstHarness = createStartedThreadHarness();
+      const firstRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+      await firstHarness.waitForMethod("turn/start");
+      await firstHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+      await firstRun;
+
+      if (change === "removed") {
+        await fs.rm(agentsPath);
+      } else {
+        await fs.writeFile(agentsPath, "\n");
+      }
+
+      const resumeHarness = createResumeHarness();
+      const resumedRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+      await resumeHarness.waitForMethod("turn/start");
+      await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-2" });
+      await resumedRun;
+
+      const threadResume = resumeHarness.requests.find(
+        (request) => request.method === "thread/resume",
+      );
+      expect(
+        (threadResume?.params as { developerInstructions?: string } | undefined)
+          ?.developerInstructions,
+      ).toContain(capturedGuidance);
+    },
+  );
+
   it("injects bounded MEMORY.md when memory tools are unavailable", async () => {
     const { sessionFile, workspaceDir } = createRunPaths();
     const memorySummary = "Memory summary goes here.";
