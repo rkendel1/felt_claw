@@ -13,6 +13,12 @@ export type ChannelIngressDispatchLifecycle = {
    */
   onDeferred: () => void;
   /**
+   * The deferred owner re-checked and still holds this event (queued behind an
+   * active turn). Re-arms the pre-adoption window: waiting for a busy session is
+   * healthy queueing, not a stalled handler, and must never cost the message.
+   */
+  onDeferredHeartbeat: () => void;
+  /**
    * Durable adoption finalization is in progress (e.g. settlement hold while
    * committing dedupe). Clears the pre-adoption stall watchdog so a timeout
    * settlement cannot race and dead-letter an about-to-complete claim.
@@ -36,6 +42,7 @@ export function bindIngressLifecycleToReplyOptions(lifecycle: ChannelIngressDisp
     admission: "exclusive";
     onAdopted: () => void | Promise<void>;
     onDeferred: () => void;
+    onDeferredHeartbeat: () => void;
     onAbandoned: () => void | Promise<void>;
     abortSignal: AbortSignal;
   };
@@ -45,6 +52,7 @@ export function bindIngressLifecycleToReplyOptions(lifecycle: ChannelIngressDisp
       admission: "exclusive",
       onAdopted: lifecycle.onAdopted,
       onDeferred: lifecycle.onDeferred,
+      onDeferredHeartbeat: lifecycle.onDeferredHeartbeat,
       onAbandoned: lifecycle.onAbandoned,
       abortSignal: lifecycle.abortSignal,
     },

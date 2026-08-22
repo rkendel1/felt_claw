@@ -130,6 +130,50 @@ describe("admitFollowupTurn", () => {
     expect(state.admitLifecycle).not.toHaveBeenCalled();
   });
 
+  // Durable ingress reads this as liveness. Without it a long turn ages every
+  // queued message out of its claim and the sender's message is dropped.
+  it("reports a still-queued run to its durable owner on every deferral", async () => {
+    state.admitReply.mockResolvedValue({ status: "skipped", reason: "active-run" });
+    const onDeferredHeartbeat = vi.fn();
+    const queued = createRun({
+      turnAdoptionLifecycle: {
+        admission: "exclusive",
+        onAdopted: async () => {},
+        onDeferredHeartbeat,
+      },
+    });
+
+    await expect(admitFollowupTurn({ queued, defaults: createDefaults() })).resolves.toEqual({
+      kind: "deferred",
+      reason: "active-run",
+    });
+    expect(onDeferredHeartbeat).toHaveBeenCalledTimes(1);
+
+    await expect(admitFollowupTurn({ queued, defaults: createDefaults() })).resolves.toEqual({
+      kind: "deferred",
+      reason: "active-run",
+    });
+    expect(onDeferredHeartbeat).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not report liveness when the deferral is not an active run", async () => {
+    state.admitReply.mockResolvedValue({ status: "skipped", reason: "aborted" });
+    const onDeferredHeartbeat = vi.fn();
+    const queued = createRun({
+      turnAdoptionLifecycle: {
+        admission: "exclusive",
+        onAdopted: async () => {},
+        onDeferredHeartbeat,
+      },
+    });
+
+    await expect(admitFollowupTurn({ queued, defaults: createDefaults() })).resolves.toEqual({
+      kind: "skipped",
+      reason: "aborted",
+    });
+    expect(onDeferredHeartbeat).not.toHaveBeenCalled();
+  });
+
   it("stops after asynchronous source adoption aborts the aggregate owner", async () => {
     const controller = new AbortController();
     const operation = createOperation();

@@ -34,9 +34,45 @@ export type ActiveHandlerState<TPayload, TMetadata> = {
   guillotined: boolean;
   /** Closed code: pre-adoption supersede has claimed settle ownership. */
   superseded: boolean;
+  /** Deferred-wait age at the last emitted wait log; throttles the visible signal. */
+  deferredWaitLoggedAtMs?: number;
   /** Single settle owner for complete / fail / release / supersede / guillotine. */
   settleOnce: (fn: () => Promise<void>) => Promise<void>;
 };
+
+/** Canonical retry owner applied when a pre-adoption stall is guillotined. */
+export type IngressDrainStallDisposition<TPayload, TMetadata> = (
+  claim: ChannelIngressQueueClaim<TPayload, TMetadata>,
+  error: unknown,
+) => Promise<void>;
+
+/**
+ * Deferred owner reported liveness. Re-arms the pre-adoption window and reports
+ * whether this wait is due a visible log line, throttled to one per window so a
+ * long queue stays explainable without flooding.
+ */
+export function admitDeferredHeartbeat<TPayload, TMetadata>(params: {
+  state: ActiveHandlerState<TPayload, TMetadata>;
+  waitedMs: number;
+  windowMs: number;
+  rearm: () => void;
+}): boolean {
+  const { state } = params;
+  if (state.phase !== "deferred" || state.guillotined || state.superseded) {
+    return false;
+  }
+  params.rearm();
+  if (params.waitedMs - (state.deferredWaitLoggedAtMs ?? 0) < params.windowMs) {
+    return false;
+  }
+  state.deferredWaitLoggedAtMs = params.waitedMs;
+  return true;
+}
+
+/** Strips enqueue-time zero padding so logged ids match channel-side ids. */
+export function displayIngressEventId(eventId: string): string {
+  return eventId.replace(/^0+(?=\d)/, "") || eventId;
+}
 
 export function activeClaimKey<TPayload, TMetadata>(
   claim: ChannelIngressQueueClaim<TPayload, TMetadata>,
