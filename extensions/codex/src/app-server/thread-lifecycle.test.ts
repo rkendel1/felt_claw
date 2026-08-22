@@ -28,7 +28,7 @@ import {
   resetCodexTestBindingStore,
   testCodexAppServerBindingStore,
 } from "./session-binding.test-helpers.js";
-import { createCodexTestModel } from "./test-support.js";
+import { createCodexTestModel, useAutoCleanupTempDirTracker } from "./test-support.js";
 import {
   buildDeveloperInstructions,
   buildTurnCollaborationMode,
@@ -50,6 +50,7 @@ type CodexThreadLifecycleTimingLogger = NonNullable<
 
 const PROGRESS_CARD_SYSTEM_PROMPT =
   "During multi-step work, keep your progress card current with the progress_card tool; the user follows it instead of reading the transcript.";
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 describe("Codex incognito thread persistence", () => {
   it("marks only incognito-shaped harness sessions ephemeral", () => {
@@ -3380,7 +3381,7 @@ describe("Codex app-server adopted thread lifecycle", () => {
 
 describe("Codex agent workspace instruction binding", () => {
   beforeEach(async () => {
-    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-agent-instructions-"));
+    tempDir = tempDirs.make("openclaw-codex-agent-instructions-");
     resetCodexTestBindingStore();
   });
 
@@ -3496,7 +3497,7 @@ describe("Codex agent workspace instruction binding", () => {
     params.bootstrapContextMode = "lightweight";
     params.bootstrapContextRunKind = "cron";
     const appServer = createThreadLifecycleAppServerOptions();
-    const request = vi.fn(async (method: string) => {
+    const request = vi.fn(async (method: string, _requestParams?: unknown) => {
       if (method === "thread/start" || method === "thread/resume") {
         return threadStartResult(threadId);
       }

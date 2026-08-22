@@ -22,6 +22,9 @@ import {
 } from "./attempt-context.js";
 import type { CodexDynamicToolSpec } from "./protocol.js";
 import type { CodexAppServerContextEngineBinding } from "./session-binding.js";
+import { useAutoCleanupTempDirTracker } from "./test-support.js";
+
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -204,7 +207,7 @@ describe("Codex app-server attempt context", () => {
   });
 
   it("promotes same-workspace root AGENTS.md to developer instructions", async () => {
-    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-agent-instructions-"));
+    const workspaceDir = tempDirs.make("codex-agent-instructions-");
     const agentsGuidance = "Canonical agent operating instructions";
     await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), agentsGuidance);
 
@@ -221,6 +224,7 @@ describe("Codex app-server attempt context", () => {
         sessionKey: "agent:main:session-1",
         sessionAgentId: "main",
         memoryToolNames: [],
+        ringZeroActive: false,
       });
 
       expect(context.inheritsAgentWorkspace).toBe(false);
