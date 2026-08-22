@@ -6,6 +6,7 @@ import type {
   CodexAppServerThreadLifecycleBinding,
   CodexStartOrResumeThreadParams,
 } from "./thread-lifecycle-types.js";
+import { buildCodexAgentWorkspaceInstructionBinding } from "./workspace-instruction-capture.js";
 
 type StartedThreadContext = {
   contextEngineBinding?: CodexAppServerContextEngineBinding;
@@ -43,8 +44,10 @@ export function buildStartedCodexThreadBinding(input: {
     cwd: params.cwd,
     ...(input.rolloutPath ? { rolloutPath: input.rolloutPath } : {}),
     authProfileId: params.params.authProfileId,
-    agentWorkspaceDeveloperInstructionsCaptured: true,
-    agentWorkspaceDeveloperInstructions: params.agentWorkspaceDeveloperInstructions,
+    ...buildCodexAgentWorkspaceInstructionBinding(
+      params.params,
+      params.agentWorkspaceDeveloperInstructions,
+    ),
     model: response.model ?? startParams.model ?? params.params.modelId,
     modelProvider: response.modelProvider ?? input.startModelProvider ?? input.modelProvider,
     dynamicToolsFingerprint: context.dynamicToolsFingerprint,

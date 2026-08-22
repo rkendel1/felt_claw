@@ -3488,6 +3488,65 @@ describe("Codex agent workspace instruction binding", () => {
       });
     },
   );
+
+  it("leaves lightweight cron uncaptured so a later ordinary resume can freeze instructions", async () => {
+    const threadId = "thread-lightweight-cron";
+    const workspaceDir = path.join(tempDir, "workspace-lightweight-cron");
+    const params = createThreadLifecycleParams(path.join(tempDir, "session.jsonl"), workspaceDir);
+    params.bootstrapContextMode = "lightweight";
+    params.bootstrapContextRunKind = "cron";
+    const appServer = createThreadLifecycleAppServerOptions();
+    const request = vi.fn(async (method: string) => {
+      if (method === "thread/start" || method === "thread/resume") {
+        return threadStartResult(threadId);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+    const common = {
+      client: { request } as never,
+      params,
+      cwd: workspaceDir,
+      dynamicTools: [],
+      appServer,
+      appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+    };
+
+    const lightweight = await startOrResumeThread(common);
+    const identity = sessionBindingIdentity({
+      sessionId: params.sessionId,
+      sessionKey: params.sessionKey,
+      agentId: params.agentId,
+      config: params.config,
+    });
+    expect(lightweight).not.toHaveProperty("agentWorkspaceDeveloperInstructionsCaptured");
+    const lightweightBinding = await testCodexAppServerBindingStore.read(identity);
+    expect(lightweightBinding).toMatchObject({ threadId });
+    expect(lightweightBinding).not.toHaveProperty("agentWorkspaceDeveloperInstructionsCaptured");
+
+    delete params.bootstrapContextMode;
+    delete params.bootstrapContextRunKind;
+    request.mockClear();
+    const instructions = "Follow the workspace instructions captured by the ordinary turn.";
+    const resumed = await startOrResumeThread({
+      ...common,
+      developerInstructions: instructions,
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
+
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/resume"]);
+    expect(request.mock.calls[0]?.[1]).toMatchObject({ developerInstructions: instructions });
+    expect(resumed).toMatchObject({
+      threadId,
+      agentWorkspaceDeveloperInstructionsCaptured: true,
+      agentWorkspaceDeveloperInstructions: instructions,
+      lifecycle: { action: "resumed" },
+    });
+    await expect(testCodexAppServerBindingStore.read(identity)).resolves.toMatchObject({
+      threadId,
+      agentWorkspaceDeveloperInstructionsCaptured: true,
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
+  });
 });
 
 describe("Codex app-server supervised branch lifecycle", () => {
@@ -3655,6 +3714,7 @@ describe("Codex app-server supervised branch lifecycle", () => {
       model: "native-effective",
       modelProvider: "native-provider",
       preserveNativeModel: true,
+      agentWorkspaceDeveloperInstructionsCaptured: true,
       agentWorkspaceDeveloperInstructions,
       conversationSourceTransferComplete: true,
       lifecycle: { action: "forked" },
@@ -3666,6 +3726,7 @@ describe("Codex app-server supervised branch lifecycle", () => {
       model: "native-effective",
       modelProvider: "native-provider",
       preserveNativeModel: true,
+      agentWorkspaceDeveloperInstructionsCaptured: true,
       agentWorkspaceDeveloperInstructions,
       conversationSourceTransferComplete: true,
       appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(commonParams.appServer),
@@ -3687,6 +3748,7 @@ describe("Codex app-server supervised branch lifecycle", () => {
     expect(resumed).toMatchObject({
       threadId: finalThreadId,
       preserveNativeModel: true,
+      agentWorkspaceDeveloperInstructionsCaptured: true,
       conversationSourceTransferComplete: true,
       lifecycle: { action: "resumed" },
     });

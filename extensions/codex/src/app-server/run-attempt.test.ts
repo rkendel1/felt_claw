@@ -4476,6 +4476,18 @@ describe("runCodexAppServerAttempt", () => {
     expect(turnStartParams.input?.[0]?.text).toBe(exactCommand);
     expect(result.systemPromptReport?.skills).toMatchObject({ promptChars: 0, entries: [] });
     expect(result.systemPromptReport?.skills.hash).toMatch(/^[a-f0-9]{64}$/u);
+    const resumeHarness = createResumeHarness();
+    const resumedRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await resumeHarness.waitForMethod("turn/start");
+    await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-2" });
+    await resumedRun;
+    const threadResume = resumeHarness.requests.find(
+      (request) => request.method === "thread/resume",
+    );
+    expect(
+      (threadResume?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).toContain("Follow AGENTS guidance.");
   });
 
   it("keeps lightweight cron delivery hints byte-for-byte without OpenClaw prompt context", async () => {

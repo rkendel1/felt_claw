@@ -65,6 +65,7 @@ import {
   buildThreadStartParams,
 } from "./thread-requests.js";
 import { resumeCodexAppServerThread } from "./thread-resume.js";
+import { buildCodexAgentWorkspaceInstructionBinding } from "./workspace-instruction-capture.js";
 
 type ThreadRequestContext = {
   bindingIdentity: CodexAppServerBindingIdentity;
@@ -279,10 +280,11 @@ export async function resumeExistingCodexThread(
       cwd: params.cwd,
       rolloutPath: resolveCodexThreadRolloutPath(response.thread) ?? resumeBinding.rolloutPath,
       authProfileId: boundAuthProfileId,
-      agentWorkspaceDeveloperInstructionsCaptured: true,
-      agentWorkspaceDeveloperInstructions:
+      ...buildCodexAgentWorkspaceInstructionBinding(
+        params.params,
         params.agentWorkspaceDeveloperInstructions ??
-        resumeBinding.agentWorkspaceDeveloperInstructions,
+          resumeBinding.agentWorkspaceDeveloperInstructions,
+      ),
       model: response.model ?? resumeParams.model ?? params.params.modelId,
       preserveNativeModel: resumeBinding.preserveNativeModel === true ? true : undefined,
       modelProvider: normalizeBindingModelProvider(
@@ -603,8 +605,10 @@ export async function startFreshCodexThread(
       cwd: params.cwd,
       ...(rolloutPath ? { rolloutPath } : {}),
       authProfileId: params.params.authProfileId,
-      agentWorkspaceDeveloperInstructionsCaptured: true,
-      agentWorkspaceDeveloperInstructions: params.agentWorkspaceDeveloperInstructions,
+      ...buildCodexAgentWorkspaceInstructionBinding(
+        params.params,
+        params.agentWorkspaceDeveloperInstructions,
+      ),
       model: response.model ?? startParams.model ?? params.params.modelId,
       modelProvider: bindingModelProvider,
       dynamicToolsFingerprint,
