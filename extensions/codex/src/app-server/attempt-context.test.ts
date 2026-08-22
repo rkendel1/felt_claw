@@ -282,6 +282,41 @@ describe("Codex app-server attempt context", () => {
     }
   });
 
+  it.each([
+    {
+      name: "message-only",
+      overrides: {
+        toolsAllow: ["message"],
+        sourceReplyDeliveryMode: "message_tool_only",
+      },
+    },
+    { name: "tool-disabled", overrides: { disableTools: true } },
+  ])("keeps $name cross-workspace turns free of agent instructions", async ({ overrides }) => {
+    const workspaceDir = tempDirs.make("codex-isolated-agent-workspace-");
+    const executionDir = tempDirs.make("codex-isolated-execution-workspace-");
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "Ambient agent instructions");
+
+    const context = await buildCodexWorkspaceBootstrapContext({
+      params: {
+        sessionId: "session-1",
+        sessionKey: "agent:main:session-1",
+        config: { agents: { defaults: { workspace: workspaceDir } } },
+        ...overrides,
+      } as EmbeddedRunAttemptParams,
+      resolvedWorkspace: workspaceDir,
+      executionWorkspace: executionDir,
+      effectiveWorkspace: executionDir,
+      sessionKey: "agent:main:session-1",
+      sessionAgentId: "main",
+      memoryToolNames: [],
+      ringZeroActive: false,
+    });
+
+    expect(context.inheritsAgentWorkspace).toBe(true);
+    expect(context.threadDeveloperInstructions).toBeUndefined();
+    expect(context.threadDeveloperInstructionFiles).toEqual([]);
+  });
+
   it("keeps ambient workspace instructions out of overlapping ring-zero restrictions", async () => {
     const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-ring-zero-workspace-"));
     const executionDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-ring-zero-execution-"));
