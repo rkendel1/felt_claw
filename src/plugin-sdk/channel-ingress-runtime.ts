@@ -182,7 +182,7 @@ export function fanInChannelIngressLifecycles(
       },
       onDeferredHeartbeat: () => {
         for (const lifecycle of lifecycles) {
-          lifecycle.onDeferredHeartbeat();
+          lifecycle.onDeferredHeartbeat?.();
         }
       },
       onAdoptionFinalizing: () => {

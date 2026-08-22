@@ -366,8 +366,8 @@ export function createSlackMessageHandler(params: {
                     return undefined;
                   },
                   onDeferredHeartbeat: () => {
-                    turnAdoptionLifecycle?.onDeferredHeartbeat();
-                    admissionLifecycle.onDeferredHeartbeat();
+                    turnAdoptionLifecycle?.onDeferredHeartbeat?.();
+                    admissionLifecycle.onDeferredHeartbeat?.();
                   },
                   onAbandoned: () => {
                     settlementHandedOff = true;
