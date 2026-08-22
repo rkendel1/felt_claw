@@ -49,7 +49,10 @@ import {
   CodexThreadBindingConflictError,
   CodexThreadStartRequestError,
 } from "./thread-lifecycle-errors.js";
-import { buildStartedCodexThreadBinding } from "./thread-lifecycle-result.js";
+import {
+  buildStartedCodexThreadBinding,
+  captureAgentInstructions,
+} from "./thread-lifecycle-result.js";
 import type { CodexThreadLifecycleTimingTracker } from "./thread-lifecycle-timing.js";
 import type {
   CodexAppServerThreadLifecycleBinding,
@@ -65,7 +68,6 @@ import {
   buildThreadStartParams,
 } from "./thread-requests.js";
 import { resumeCodexAppServerThread } from "./thread-resume.js";
-import { buildCodexAgentWorkspaceInstructionBinding } from "./workspace-instruction-capture.js";
 
 type ThreadRequestContext = {
   bindingIdentity: CodexAppServerBindingIdentity;
@@ -280,7 +282,7 @@ export async function resumeExistingCodexThread(
       cwd: params.cwd,
       rolloutPath: resolveCodexThreadRolloutPath(response.thread) ?? resumeBinding.rolloutPath,
       authProfileId: boundAuthProfileId,
-      ...buildCodexAgentWorkspaceInstructionBinding(
+      ...captureAgentInstructions(
         params.params,
         params.agentWorkspaceDeveloperInstructions ??
           resumeBinding.agentWorkspaceDeveloperInstructions,
@@ -605,10 +607,7 @@ export async function startFreshCodexThread(
       cwd: params.cwd,
       ...(rolloutPath ? { rolloutPath } : {}),
       authProfileId: params.params.authProfileId,
-      ...buildCodexAgentWorkspaceInstructionBinding(
-        params.params,
-        params.agentWorkspaceDeveloperInstructions,
-      ),
+      ...captureAgentInstructions(params.params, params.agentWorkspaceDeveloperInstructions),
       model: response.model ?? startParams.model ?? params.params.modelId,
       modelProvider: bindingModelProvider,
       dynamicToolsFingerprint,

@@ -159,8 +159,8 @@ export async function prepareCodexAttemptContext(
   // Workspace edits take effect only in the next session.
   const startupBinding = connection.mutable.startupBinding;
   const agentWorkspaceDeveloperInstructions =
-    startupBinding?.agentWorkspaceDeveloperInstructionsCaptured
-      ? startupBinding.agentWorkspaceDeveloperInstructions
+    startupBinding?.agentWorkspaceDeveloperInstructions !== undefined
+      ? (startupBinding.agentWorkspaceDeveloperInstructions ?? undefined)
       : workspaceBootstrapContext.threadDeveloperInstructions;
   const baseDeveloperInstructions = joinPresentSections(
     buildDeveloperInstructions(runtimeParams, {

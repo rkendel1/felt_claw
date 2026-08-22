@@ -6,7 +6,6 @@ import type {
   CodexAppServerThreadLifecycleBinding,
   CodexStartOrResumeThreadParams,
 } from "./thread-lifecycle-types.js";
-import { buildCodexAgentWorkspaceInstructionBinding } from "./workspace-instruction-capture.js";
 
 type StartedThreadContext = {
   contextEngineBinding?: CodexAppServerContextEngineBinding;
@@ -21,6 +20,16 @@ type StartedThreadContext = {
   rotatedContextEngineBinding: boolean;
   userMcpServersFingerprint?: string;
 };
+
+/** Persists one snapshot for ordinary turns while leaving lightweight cron eligible to upgrade. */
+export function captureAgentInstructions(
+  params: CodexStartOrResumeThreadParams["params"],
+  instructions: string | null | undefined,
+) {
+  return params.bootstrapContextMode === "lightweight" && params.bootstrapContextRunKind === "cron"
+    ? {}
+    : { agentWorkspaceDeveloperInstructions: instructions ?? null };
+}
 
 /** Materializes the public lifecycle result after a fresh thread is durably committed. */
 export function buildStartedCodexThreadBinding(input: {
@@ -44,10 +53,7 @@ export function buildStartedCodexThreadBinding(input: {
     cwd: params.cwd,
     ...(input.rolloutPath ? { rolloutPath: input.rolloutPath } : {}),
     authProfileId: params.params.authProfileId,
-    ...buildCodexAgentWorkspaceInstructionBinding(
-      params.params,
-      params.agentWorkspaceDeveloperInstructions,
-    ),
+    ...captureAgentInstructions(params.params, params.agentWorkspaceDeveloperInstructions),
     model: response.model ?? startParams.model ?? params.params.modelId,
     modelProvider: response.modelProvider ?? input.startModelProvider ?? input.modelProvider,
     dynamicToolsFingerprint: context.dynamicToolsFingerprint,

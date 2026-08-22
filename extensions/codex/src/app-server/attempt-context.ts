@@ -36,7 +36,6 @@ import {
   isContextEngineBindingCompatible,
   type CodexContextEngineThreadBootstrapProjection,
 } from "./thread-lifecycle.js";
-import { shouldCaptureCodexAgentWorkspaceInstructions } from "./workspace-instruction-capture.js";
 
 const CODEX_NATIVE_PROJECT_DOC_BASENAMES = new Set(["agents.md"]);
 const CODEX_TURN_SCOPED_WORKSPACE_DEVELOPER_CONTEXT_BASENAMES = new Set([
@@ -245,7 +244,7 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       excludeMemory: memoryToolsAvailable,
       memoryWorkspaceDir: params.effectiveWorkspace,
     });
-    const injectOpenClawContext = shouldCaptureCodexAgentWorkspaceInstructions(params.params);
+    const injectOpenClawContext = shouldInjectCodexOpenClawPromptContext(params.params);
     const threadDeveloperInstructionFiles =
       injectOpenClawContext && !params.ringZeroActive
         ? selectCodexWorkspaceAgentProjectInstructionFiles(contextFiles, promptWorkspace)
@@ -592,7 +591,9 @@ export function buildCodexWatchedSessionsContext(params: {
 function shouldInjectCodexOpenClawPromptContext(params: EmbeddedRunAttemptParams): boolean {
   // Lightweight cron runs are commonly exact commands. Keep the user input byte-for-byte
   // and leave the persistent workspace snapshot uncaptured for a later ordinary turn.
-  return shouldCaptureCodexAgentWorkspaceInstructions(params);
+  return !(
+    params.bootstrapContextMode === "lightweight" && params.bootstrapContextRunKind === "cron"
+  );
 }
 
 /** Renders loaded OpenClaw skill prompts as Codex collaboration instructions. */
