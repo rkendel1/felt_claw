@@ -246,13 +246,12 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       memoryWorkspaceDir: params.effectiveWorkspace,
     });
     const injectOpenClawContext = shouldInjectCodexOpenClawPromptContext(params.params);
-    const threadDeveloperInstructionFiles =
-      injectOpenClawContext &&
-      !params.ringZeroActive &&
-      !params.params.disableTools &&
-      !isMessageOnlyCodexSourceReply(params.params)
-        ? selectCodexWorkspaceAgentProjectInstructionFiles(contextFiles, promptWorkspace)
-        : [];
+    const threadDeveloperInstructionFiles = shouldUseCodexAgentWorkspaceDeveloperInstructions(
+      params.params,
+      params.ringZeroActive,
+    )
+      ? selectCodexWorkspaceAgentProjectInstructionFiles(contextFiles, promptWorkspace)
+      : [];
     const turnScopedDeveloperInstructionFiles = injectOpenClawContext
       ? selectCodexWorkspaceTurnScopedDeveloperInstructionFiles(contextFiles)
       : [];
@@ -598,6 +597,32 @@ function shouldInjectCodexOpenClawPromptContext(params: EmbeddedRunAttemptParams
   return !(
     params.bootstrapContextMode === "lightweight" && params.bootstrapContextRunKind === "cron"
   );
+}
+
+/** True when the current turn may receive configured agent-workspace instructions. */
+function shouldUseCodexAgentWorkspaceDeveloperInstructions(
+  params: EmbeddedRunAttemptParams,
+  ringZeroActive: boolean,
+): boolean {
+  return (
+    shouldInjectCodexOpenClawPromptContext(params) &&
+    !ringZeroActive &&
+    !params.disableTools &&
+    !isMessageOnlyCodexSourceReply(params)
+  );
+}
+
+/** Resolves fresh or persisted workspace instructions without crossing isolated-turn policy. */
+export function resolveCodexAgentWorkspaceDeveloperInstructions(params: {
+  attempt: EmbeddedRunAttemptParams;
+  ringZeroActive: boolean;
+  persisted: string | null | undefined;
+  prepared: string | undefined;
+}): string | undefined {
+  if (!shouldUseCodexAgentWorkspaceDeveloperInstructions(params.attempt, params.ringZeroActive)) {
+    return undefined;
+  }
+  return params.persisted !== undefined ? (params.persisted ?? undefined) : params.prepared;
 }
 
 /** Renders loaded OpenClaw skill prompts as Codex collaboration instructions. */

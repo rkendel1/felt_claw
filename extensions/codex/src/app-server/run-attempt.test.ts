@@ -4154,6 +4154,51 @@ describe("runCodexAppServerAttempt", () => {
     },
   );
 
+  it("keeps a captured snapshot out of a tool-disabled transient thread", async () => {
+    const { sessionFile, workspaceDir } = createRunPaths();
+    const capturedGuidance = "Ordinary session instructions must not cross isolation.";
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), capturedGuidance);
+
+    const ordinaryHarness = createStartedThreadHarness();
+    const ordinaryRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await ordinaryHarness.waitForMethod("turn/start");
+    await ordinaryHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await ordinaryRun;
+
+    const isolatedHarness = createStartedThreadHarness(async (method) =>
+      method === "thread/start" ? threadStartResult("thread-isolated") : undefined,
+    );
+    const isolatedParams = createParams(sessionFile, workspaceDir);
+    isolatedParams.disableTools = true;
+    const isolatedRun = runCodexAppServerAttempt(isolatedParams);
+    await isolatedHarness.waitForMethod("turn/start");
+    await isolatedHarness.completeTurn({ threadId: "thread-isolated", turnId: "turn-2" });
+    await isolatedRun;
+
+    const isolatedStart = isolatedHarness.requests.find(
+      (request) => request.method === "thread/start",
+    );
+    expect(
+      (isolatedStart?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).not.toContain(capturedGuidance);
+    expect(await readCodexAppServerBinding(sessionFile)).toMatchObject({
+      threadId: "thread-1",
+      agentWorkspaceDeveloperInstructions: expect.stringContaining(capturedGuidance),
+    });
+
+    const resumeHarness = createResumeHarness();
+    const resumedRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await resumeHarness.waitForMethod("turn/start");
+    await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-3" });
+    await resumedRun;
+    const resume = resumeHarness.requests.find((request) => request.method === "thread/resume");
+    expect(
+      (resume?.params as { developerInstructions?: string } | undefined)?.developerInstructions,
+    ).toContain(capturedGuidance);
+  });
+
   it("injects bounded MEMORY.md when memory tools are unavailable", async () => {
     const { sessionFile, workspaceDir } = createRunPaths();
     const memorySummary = "Memory summary goes here.";

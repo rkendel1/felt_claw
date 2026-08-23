@@ -15,6 +15,7 @@ import {
   getCodexWorkspaceMemoryToolNames,
   readMirroredSessionHistoryMessages,
   renderCodexSkillsCollaborationInstructions,
+  resolveCodexAgentWorkspaceDeveloperInstructions,
 } from "./attempt-context.js";
 import {
   resolveCodexContextEngineProjectionMaxChars,
@@ -142,6 +143,9 @@ export async function prepareCodexAttemptContext(
     historyState.messages = (await readFencedHistory()) ?? historyState.messages;
   }
   const memoryToolNames = getCodexWorkspaceMemoryToolNames(toolBridge.availableSpecs);
+  const ringZeroActive =
+    isHostScopedAgentToolActive("openclaw") &&
+    isSystemAgentOnlyCodexDynamicToolAllowlist(runtimeParams.toolsAllow);
   const workspaceBootstrapContext = await buildCodexWorkspaceBootstrapContext({
     params: runtimeParams,
     resolvedWorkspace: runtimeParams.bootstrapWorkspaceDir ?? resolvedWorkspace,
@@ -150,18 +154,18 @@ export async function prepareCodexAttemptContext(
     sessionKey: contextSessionKey,
     sessionAgentId,
     memoryToolNames,
-    ringZeroActive:
-      isHostScopedAgentToolActive("openclaw") &&
-      isSystemAgentOnlyCodexDynamicToolAllowlist(runtimeParams.toolsAllow),
+    ringZeroActive,
     sandboxed: sandbox?.enabled === true,
   });
   // A thread keeps the bounded agent-workspace snapshot captured at creation.
   // Workspace edits take effect only in the next session.
   const startupBinding = connection.mutable.startupBinding;
-  const agentWorkspaceDeveloperInstructions =
-    startupBinding?.agentWorkspaceDeveloperInstructions !== undefined
-      ? (startupBinding.agentWorkspaceDeveloperInstructions ?? undefined)
-      : workspaceBootstrapContext.threadDeveloperInstructions;
+  const agentWorkspaceDeveloperInstructions = resolveCodexAgentWorkspaceDeveloperInstructions({
+    attempt: runtimeParams,
+    ringZeroActive,
+    persisted: startupBinding?.agentWorkspaceDeveloperInstructions,
+    prepared: workspaceBootstrapContext.threadDeveloperInstructions,
+  });
   const baseDeveloperInstructions = joinPresentSections(
     buildDeveloperInstructions(runtimeParams, {
       dynamicTools: toolBridge.availableSpecs,
