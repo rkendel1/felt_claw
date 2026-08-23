@@ -250,6 +250,7 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
     const agentWorkspaceDeveloperInstructionsAllowed =
       injectOpenClawContext &&
       !params.ringZeroActive &&
+      params.params.bootstrapContextMode !== "lightweight" &&
       !params.params.disableTools &&
       !isMessageOnlyCodexSourceReply(params.params);
     const threadDeveloperInstructionFiles = agentWorkspaceDeveloperInstructionsAllowed

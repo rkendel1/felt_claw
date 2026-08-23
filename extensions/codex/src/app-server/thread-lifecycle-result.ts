@@ -21,12 +21,12 @@ type StartedThreadContext = {
   userMcpServersFingerprint?: string;
 };
 
-/** Persists one snapshot for ordinary turns while leaving lightweight cron eligible to upgrade. */
+/** Persists one snapshot for ordinary turns while leaving lightweight runs eligible to upgrade. */
 export function captureAgentInstructions(
   params: CodexStartOrResumeThreadParams["params"],
   instructions: string | null | undefined,
 ) {
-  return params.bootstrapContextMode === "lightweight" && params.bootstrapContextRunKind === "cron"
+  return params.bootstrapContextMode === "lightweight"
     ? {}
     : { agentWorkspaceDeveloperInstructions: instructions ?? null };
 }

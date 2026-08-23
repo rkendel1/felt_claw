@@ -292,6 +292,10 @@ describe("Codex app-server attempt context", () => {
       },
     },
     { name: "tool-disabled", overrides: { disableTools: true } },
+    {
+      name: "lightweight heartbeat",
+      overrides: { bootstrapContextMode: "lightweight", bootstrapContextRunKind: "heartbeat" },
+    },
   ])("keeps $name cross-workspace turns free of agent instructions", async ({ overrides }) => {
     const workspaceDir = tempDirs.make("codex-isolated-agent-workspace-");
     const executionDir = tempDirs.make("codex-isolated-execution-workspace-");
