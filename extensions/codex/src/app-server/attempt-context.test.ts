@@ -98,6 +98,7 @@ describe("Codex app-server attempt context", () => {
         contextFiles: [],
         inheritsAgentWorkspace: false,
         agentWorkspaceDeveloperInstructionsAllowed: true,
+        nativeProjectDocNeedsOpenClawCarrier: false,
         promptContextFiles: [],
       },
       skillsPrompt: "",
@@ -154,6 +155,7 @@ describe("Codex app-server attempt context", () => {
     expect(context.promptContext).toContain(memorySummary);
     expect(context.threadDeveloperInstructions).toContain("native project-doc discovery");
     expect(context.threadDeveloperInstructions).not.toContain(agentsGuidance);
+    expect(context.agentWorkspaceDeveloperInstructions).toContain(agentsGuidance);
     expect(context.threadDeveloperInstructionFiles).toEqual([]);
     expect(context.memoryToolRouted).toBe(false);
   });
@@ -236,6 +238,7 @@ describe("Codex app-server attempt context", () => {
       );
       expect(context.threadDeveloperInstructions).toContain("native project-doc discovery");
       expect(context.threadDeveloperInstructions).not.toContain(agentsGuidance);
+      expect(context.agentWorkspaceDeveloperInstructions).toContain(agentsGuidance);
       expect(context.threadDeveloperInstructionFiles).toEqual([]);
       expect(context.promptContext).toBeUndefined();
     } finally {

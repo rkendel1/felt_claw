@@ -73,6 +73,8 @@ type CodexToolReportEntry = CodexSystemPromptReport["tools"]["entries"][number];
 type CodexWorkspaceBootstrapContext = CodexBootstrapContext & {
   inheritsAgentWorkspace: boolean;
   agentWorkspaceDeveloperInstructionsAllowed: boolean;
+  nativeProjectDocNeedsOpenClawCarrier: boolean;
+  agentWorkspaceDeveloperInstructions?: string;
   promptContextFiles?: EmbeddedContextFile[];
   threadDeveloperInstructionFiles?: EmbeddedContextFile[];
   turnScopedDeveloperInstructionFiles?: EmbeddedContextFile[];
@@ -268,6 +270,11 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
     const threadDeveloperInstructionFiles = nativeProjectDocNeedsOpenClawCarrier
       ? agentProjectInstructionFiles
       : [];
+    const agentWorkspaceDeveloperInstructions = renderCodexWorkspaceDeveloperInstructions({
+      files: agentProjectInstructionFiles,
+      header: "## OpenClaw Agent Workspace Instructions",
+      preamble: "OpenClaw loaded this bounded snapshot from the configured agent workspace.",
+    });
     const turnScopedDeveloperInstructionFiles = injectOpenClawContext
       ? selectCodexWorkspaceTurnScopedDeveloperInstructionFiles(contextFiles)
       : [];
@@ -276,6 +283,8 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       contextFiles,
       inheritsAgentWorkspace,
       agentWorkspaceDeveloperInstructionsAllowed,
+      nativeProjectDocNeedsOpenClawCarrier,
+      agentWorkspaceDeveloperInstructions,
       promptContextFiles,
       threadDeveloperInstructionFiles,
       turnScopedDeveloperInstructionFiles,
@@ -287,12 +296,7 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       threadDeveloperInstructions:
         agentProjectInstructionFiles.length > 0 && !nativeProjectDocNeedsOpenClawCarrier
           ? CODEX_NATIVE_AGENT_WORKSPACE_AUTHORITY
-          : renderCodexWorkspaceDeveloperInstructions({
-              files: threadDeveloperInstructionFiles,
-              header: "## OpenClaw Agent Workspace Instructions",
-              preamble:
-                "OpenClaw loaded this bounded snapshot from the configured agent workspace.",
-            }),
+          : agentWorkspaceDeveloperInstructions,
       turnScopedDeveloperInstructions: renderCodexWorkspaceCollaborationDeveloperInstructions(
         turnScopedDeveloperInstructionFiles,
       ),
@@ -315,6 +319,7 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       contextFiles: [],
       inheritsAgentWorkspace: false,
       agentWorkspaceDeveloperInstructionsAllowed: false,
+      nativeProjectDocNeedsOpenClawCarrier: false,
     };
   }
 }

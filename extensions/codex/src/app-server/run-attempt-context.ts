@@ -163,13 +163,19 @@ export async function prepareCodexAttemptContext(
     workspaceBootstrapContext.agentWorkspaceDeveloperInstructionsAllowed
       ? startupBinding?.agentWorkspaceDeveloperInstructions !== undefined
         ? (startupBinding.agentWorkspaceDeveloperInstructions ?? undefined)
+        : workspaceBootstrapContext.agentWorkspaceDeveloperInstructions
+      : undefined;
+  const currentAgentWorkspaceDeveloperInstructions =
+    workspaceBootstrapContext.agentWorkspaceDeveloperInstructionsAllowed
+      ? workspaceBootstrapContext.nativeProjectDocNeedsOpenClawCarrier
+        ? agentWorkspaceDeveloperInstructions
         : workspaceBootstrapContext.threadDeveloperInstructions
       : undefined;
   const baseDeveloperInstructions = joinPresentSections(
     buildDeveloperInstructions(runtimeParams, {
       dynamicTools: toolBridge.availableSpecs,
     }),
-    agentWorkspaceDeveloperInstructions,
+    currentAgentWorkspaceDeveloperInstructions,
   );
   const openClawPromptContext = buildCodexOpenClawPromptContext({
     params: runtimeParams,
