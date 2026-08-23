@@ -18,7 +18,6 @@ import {
   buildCodexSystemPromptReport,
   readContextEngineThreadBootstrapProjection,
   readMirroredSessionHistoryMessages,
-  resolveCodexAgentWorkspaceDeveloperInstructions,
   resolveContextEngineBootstrapProjectionDecision,
 } from "./attempt-context.js";
 import type { CodexDynamicToolSpec } from "./protocol.js";
@@ -98,6 +97,7 @@ describe("Codex app-server attempt context", () => {
         bootstrapFiles: [],
         contextFiles: [],
         inheritsAgentWorkspace: false,
+        agentWorkspaceDeveloperInstructionsAllowed: true,
         promptContextFiles: [],
       },
       skillsPrompt: "",
@@ -314,25 +314,9 @@ describe("Codex app-server attempt context", () => {
     });
 
     expect(context.inheritsAgentWorkspace).toBe(true);
+    expect(context.agentWorkspaceDeveloperInstructionsAllowed).toBe(false);
     expect(context.threadDeveloperInstructions).toBeUndefined();
     expect(context.threadDeveloperInstructionFiles).toEqual([]);
-  });
-
-  it.each([
-    {
-      name: "message-only",
-      attempt: { toolsAllow: ["message"], sourceReplyDeliveryMode: "message_tool_only" },
-    },
-    { name: "tool-disabled", attempt: { disableTools: true } },
-  ])("suppresses persisted instructions for $name turns", ({ attempt }) => {
-    expect(
-      resolveCodexAgentWorkspaceDeveloperInstructions({
-        attempt: attempt as EmbeddedRunAttemptParams,
-        ringZeroActive: false,
-        persisted: "Persisted ordinary workspace instructions",
-        prepared: undefined,
-      }),
-    ).toBeUndefined();
   });
 
   it("keeps ambient workspace instructions out of overlapping ring-zero restrictions", async () => {
