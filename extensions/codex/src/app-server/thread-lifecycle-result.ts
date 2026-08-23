@@ -21,14 +21,21 @@ type StartedThreadContext = {
   userMcpServersFingerprint?: string;
 };
 
-/** Persists one snapshot for ordinary turns while leaving lightweight runs eligible to upgrade. */
+/** Persists one snapshot for eligible turns while leaving isolated runs eligible to upgrade. */
 export function captureAgentInstructions(
-  params: CodexStartOrResumeThreadParams["params"],
-  instructions: string | null | undefined,
+  params: Pick<
+    CodexStartOrResumeThreadParams,
+    "params" | "agentWorkspaceDeveloperInstructions" | "agentWorkspaceDeveloperInstructionsAllowed"
+  >,
+  fallbackInstructions?: string | null,
 ) {
-  return params.bootstrapContextMode === "lightweight"
+  return params.agentWorkspaceDeveloperInstructionsAllowed === false ||
+    params.params.bootstrapContextMode === "lightweight"
     ? {}
-    : { agentWorkspaceDeveloperInstructions: instructions ?? null };
+    : {
+        agentWorkspaceDeveloperInstructions:
+          params.agentWorkspaceDeveloperInstructions ?? fallbackInstructions ?? null,
+      };
 }
 
 /** Materializes the public lifecycle result after a fresh thread is durably committed. */
@@ -53,7 +60,7 @@ export function buildStartedCodexThreadBinding(input: {
     cwd: params.cwd,
     ...(input.rolloutPath ? { rolloutPath: input.rolloutPath } : {}),
     authProfileId: params.params.authProfileId,
-    ...captureAgentInstructions(params.params, params.agentWorkspaceDeveloperInstructions),
+    ...captureAgentInstructions(params),
     model: response.model ?? startParams.model ?? params.params.modelId,
     modelProvider: response.modelProvider ?? input.startModelProvider ?? input.modelProvider,
     dynamicToolsFingerprint: context.dynamicToolsFingerprint,

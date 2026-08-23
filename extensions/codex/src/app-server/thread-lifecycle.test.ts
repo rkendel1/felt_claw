@@ -3488,6 +3488,65 @@ describe("Codex agent workspace instruction binding", () => {
     },
   );
 
+  it("leaves a tool-disabled first start uncaptured so an ordinary resume can freeze instructions", async () => {
+    const threadId = "thread-tool-disabled-first";
+    const workspaceDir = path.join(tempDir, "workspace-tool-disabled-first");
+    const params = createThreadLifecycleParams(path.join(tempDir, "session.jsonl"), workspaceDir);
+    params.config = { tools: { web: { search: { enabled: false } } } };
+    const appServer = createThreadLifecycleAppServerOptions();
+    const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+      if (method === "thread/start" || method === "thread/resume") {
+        return threadStartResult(threadId);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+    const common = {
+      client: { request } as never,
+      params,
+      cwd: workspaceDir,
+      dynamicTools: [],
+      appServer,
+      appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+    };
+
+    const isolated = await startOrResumeThread({
+      ...common,
+      agentWorkspaceDeveloperInstructionsAllowed: false,
+    });
+    const identity = sessionBindingIdentity({
+      sessionId: params.sessionId,
+      sessionKey: params.sessionKey,
+      agentId: params.agentId,
+      config: params.config,
+    });
+    expect(isolated).not.toHaveProperty("agentWorkspaceDeveloperInstructions");
+    const isolatedBinding = await testCodexAppServerBindingStore.read(identity);
+    expect(isolatedBinding).toMatchObject({ threadId });
+    expect(isolatedBinding).not.toHaveProperty("agentWorkspaceDeveloperInstructions");
+
+    params.disableTools = false;
+    request.mockClear();
+    const instructions = "Follow the workspace instructions captured by the ordinary turn.";
+    const resumed = await startOrResumeThread({
+      ...common,
+      developerInstructions: instructions,
+      agentWorkspaceDeveloperInstructions: instructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/resume"]);
+    expect(request.mock.calls[0]?.[1]).toMatchObject({ developerInstructions: instructions });
+    expect(resumed).toMatchObject({
+      threadId,
+      agentWorkspaceDeveloperInstructions: instructions,
+      lifecycle: { action: "resumed" },
+    });
+    await expect(testCodexAppServerBindingStore.read(identity)).resolves.toMatchObject({
+      threadId,
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
+  });
+
   it("leaves lightweight cron uncaptured so a later ordinary resume can freeze instructions", async () => {
     const threadId = "thread-lightweight-cron";
     const workspaceDir = path.join(tempDir, "workspace-lightweight-cron");

@@ -4154,6 +4154,49 @@ describe("runCodexAppServerAttempt", () => {
     },
   );
 
+  it("lets an ordinary tools-unsupported turn capture after a tool-disabled first run", async () => {
+    const { sessionFile, workspaceDir } = createRunPaths();
+    const capturedGuidance = "Capture these instructions on the first eligible ordinary turn.";
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), capturedGuidance);
+
+    const isolatedHarness = createStartedThreadHarness();
+    const isolatedParams = createParams(sessionFile, workspaceDir);
+    isolatedParams.disableTools = true;
+    const isolatedRun = runCodexAppServerAttempt(isolatedParams);
+    await isolatedHarness.waitForMethod("turn/start");
+    await isolatedHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await isolatedRun;
+
+    const isolatedStart = isolatedHarness.requests.find(
+      (request) => request.method === "thread/start",
+    );
+    expect(
+      (isolatedStart?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).not.toContain(capturedGuidance);
+    const isolatedBinding = await readCodexAppServerBinding(sessionFile);
+    expect(isolatedBinding).toMatchObject({ threadId: "thread-1" });
+    expect(isolatedBinding).not.toHaveProperty("agentWorkspaceDeveloperInstructions");
+
+    const ordinaryHarness = createStartedThreadHarness(async (method) =>
+      method === "thread/start" ? threadStartResult("thread-2") : undefined,
+    );
+    const ordinaryRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await ordinaryHarness.waitForMethod("turn/start");
+    await ordinaryHarness.completeTurn({ threadId: "thread-2", turnId: "turn-2" });
+    await ordinaryRun;
+
+    expect(ordinaryHarness.requests.map((request) => request.method)).toContain("thread/start");
+    const ordinaryStart = ordinaryHarness.requests.find(
+      (request) => request.method === "thread/start",
+    );
+    expect(
+      (ordinaryStart?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).toContain(capturedGuidance);
+  });
+
   it("keeps a captured snapshot out of a tool-disabled transient thread", async () => {
     const { sessionFile, workspaceDir } = createRunPaths();
     const capturedGuidance = "Ordinary session instructions must not cross isolation.";

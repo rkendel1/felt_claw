@@ -282,11 +282,7 @@ export async function resumeExistingCodexThread(
       cwd: params.cwd,
       rolloutPath: resolveCodexThreadRolloutPath(response.thread) ?? resumeBinding.rolloutPath,
       authProfileId: boundAuthProfileId,
-      ...captureAgentInstructions(
-        params.params,
-        params.agentWorkspaceDeveloperInstructions ??
-          resumeBinding.agentWorkspaceDeveloperInstructions,
-      ),
+      ...captureAgentInstructions(params, resumeBinding.agentWorkspaceDeveloperInstructions),
       model: response.model ?? resumeParams.model ?? params.params.modelId,
       preserveNativeModel: resumeBinding.preserveNativeModel === true ? true : undefined,
       modelProvider: normalizeBindingModelProvider(
@@ -607,7 +603,7 @@ export async function startFreshCodexThread(
       cwd: params.cwd,
       ...(rolloutPath ? { rolloutPath } : {}),
       authProfileId: params.params.authProfileId,
-      ...captureAgentInstructions(params.params, params.agentWorkspaceDeveloperInstructions),
+      ...captureAgentInstructions(params),
       model: response.model ?? startParams.model ?? params.params.modelId,
       modelProvider: bindingModelProvider,
       dynamicToolsFingerprint,
