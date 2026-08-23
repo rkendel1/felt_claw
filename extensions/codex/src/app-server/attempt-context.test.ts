@@ -123,8 +123,8 @@ describe("Codex app-server attempt context", () => {
   });
 
   it("remaps same-workspace bootstrap files without duplicating native AGENTS.md", async () => {
-    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-memory-workspace-"));
-    const sandboxWorkspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-memory-sandbox-"));
+    const workspaceDir = tempDirs.make("codex-memory-workspace-");
+    const sandboxWorkspaceDir = tempDirs.make("codex-memory-sandbox-");
     const memorySummary = "Sandboxed turns need bounded memory fallback.";
     const agentsGuidance = "Sandboxed turns still follow the agent operating framework.";
     await fs.writeFile(path.join(workspaceDir, "MEMORY.md"), memorySummary);
