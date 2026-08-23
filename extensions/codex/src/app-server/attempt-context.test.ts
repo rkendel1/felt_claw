@@ -122,7 +122,7 @@ describe("Codex app-server attempt context", () => {
     expect(report.tools.schemaChars).toBe(message?.schemaChars);
   });
 
-  it("remaps same-workspace bootstrap files into the sandbox workspace", async () => {
+  it("remaps same-workspace bootstrap files without duplicating native AGENTS.md", async () => {
     const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-memory-workspace-"));
     const sandboxWorkspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-memory-sandbox-"));
     const memorySummary = "Sandboxed turns need bounded memory fallback.";
@@ -152,7 +152,9 @@ describe("Codex app-server attempt context", () => {
 
     expect(context.memoryReferenceFiles).toEqual([]);
     expect(context.promptContext).toContain(memorySummary);
-    expect(context.threadDeveloperInstructions).toContain(agentsGuidance);
+    expect(context.threadDeveloperInstructions).toContain("native project-doc discovery");
+    expect(context.threadDeveloperInstructions).not.toContain(agentsGuidance);
+    expect(context.threadDeveloperInstructionFiles).toEqual([]);
     expect(context.memoryToolRouted).toBe(false);
   });
 
@@ -207,7 +209,7 @@ describe("Codex app-server attempt context", () => {
     }
   });
 
-  it("promotes same-workspace root AGENTS.md to developer instructions", async () => {
+  it("references native same-workspace AGENTS.md without duplicating its contents", async () => {
     const workspaceDir = tempDirs.make("codex-agent-instructions-");
     const agentsGuidance = "Canonical agent operating instructions";
     await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), agentsGuidance);
@@ -232,7 +234,9 @@ describe("Codex app-server attempt context", () => {
       expect(context.threadDeveloperInstructions).toContain(
         "OpenClaw Agent Workspace Instructions",
       );
-      expect(context.threadDeveloperInstructions).toContain(agentsGuidance);
+      expect(context.threadDeveloperInstructions).toContain("native project-doc discovery");
+      expect(context.threadDeveloperInstructions).not.toContain(agentsGuidance);
+      expect(context.threadDeveloperInstructionFiles).toEqual([]);
       expect(context.promptContext).toBeUndefined();
     } finally {
       await fs.rm(workspaceDir, { recursive: true, force: true });

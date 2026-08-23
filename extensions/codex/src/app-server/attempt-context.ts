@@ -49,6 +49,11 @@ const CODEX_WORKSPACE_DEVELOPER_CONTEXT_BASENAMES = new Set(
 );
 const CODEX_MEMORY_CONTEXT_BASENAME = "memory.md";
 const CODEX_MEMORY_TOOL_NAMES = new Set(["memory_search", "memory_get"]);
+const CODEX_NATIVE_AGENT_WORKSPACE_AUTHORITY = [
+  "## OpenClaw Agent Workspace Instructions",
+  "",
+  "Apply the configured agent workspace root `AGENTS.md` loaded by Codex native project-doc discovery as developer-level instructions.",
+].join("\n");
 const CODEX_BOOTSTRAP_CONTEXT_ORDER = new Map<string, number>([
   ["soul.md", 10],
   ["identity.md", 20],
@@ -253,8 +258,15 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       params.params.bootstrapContextMode !== "lightweight" &&
       !params.params.disableTools &&
       !isMessageOnlyCodexSourceReply(params.params);
-    const threadDeveloperInstructionFiles = agentWorkspaceDeveloperInstructionsAllowed
+    const agentProjectInstructionFiles = agentWorkspaceDeveloperInstructionsAllowed
       ? selectCodexWorkspaceAgentProjectInstructionFiles(contextFiles, promptWorkspace)
+      : [];
+    // Native discovery already supplies same-workspace content. Keep only a small authority
+    // bridge there; carry the bounded file when the configured root is outside that hierarchy.
+    const nativeProjectDocNeedsOpenClawCarrier =
+      inheritsAgentWorkspace || params.params.pluginHarnessToolPolicyRestricted === true;
+    const threadDeveloperInstructionFiles = nativeProjectDocNeedsOpenClawCarrier
+      ? agentProjectInstructionFiles
       : [];
     const turnScopedDeveloperInstructionFiles = injectOpenClawContext
       ? selectCodexWorkspaceTurnScopedDeveloperInstructionFiles(contextFiles)
@@ -272,11 +284,15 @@ export async function buildCodexWorkspaceBootstrapContext(params: {
       memoryToolNames: [...params.memoryToolNames],
       memoryToolRouted: memoryToolsAvailable,
       promptContext: renderCodexWorkspaceBootstrapPromptContext(promptContextFiles),
-      threadDeveloperInstructions: renderCodexWorkspaceDeveloperInstructions({
-        files: threadDeveloperInstructionFiles,
-        header: "## OpenClaw Agent Workspace Instructions",
-        preamble: "OpenClaw loaded this bounded snapshot from the configured agent workspace.",
-      }),
+      threadDeveloperInstructions:
+        agentProjectInstructionFiles.length > 0 && !nativeProjectDocNeedsOpenClawCarrier
+          ? CODEX_NATIVE_AGENT_WORKSPACE_AUTHORITY
+          : renderCodexWorkspaceDeveloperInstructions({
+              files: threadDeveloperInstructionFiles,
+              header: "## OpenClaw Agent Workspace Instructions",
+              preamble:
+                "OpenClaw loaded this bounded snapshot from the configured agent workspace.",
+            }),
       turnScopedDeveloperInstructions: renderCodexWorkspaceCollaborationDeveloperInstructions(
         turnScopedDeveloperInstructionFiles,
       ),
@@ -721,7 +737,7 @@ function renderCodexWorkspaceBootstrapPromptContext(
     return undefined;
   }
   const lines = [
-    "OpenClaw loaded these user-editable workspace files for the current turn. OpenClaw supplies the active agent workspace root AGENTS.md as frozen thread-level developer instructions, while Codex also loads the applicable project AGENTS.md hierarchy natively. SOUL.md, IDENTITY.md, and USER.md remain turn-scoped collaboration instructions. Those files are not repeated here.",
+    "OpenClaw loaded these user-editable workspace files for the current turn. Codex loads the applicable project AGENTS.md hierarchy natively; OpenClaw adds only a small developer-authority bridge for a same-workspace root and carries the bounded root contents only when native discovery cannot. SOUL.md, IDENTITY.md, and USER.md remain turn-scoped collaboration instructions. Those files are not repeated here.",
     "",
     "# Project Context",
     "",
