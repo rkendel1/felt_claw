@@ -14,8 +14,13 @@ function card(overrides: Partial<ModelProviderCard> = {}): ModelProviderCard {
     id: "openai",
     displayName: "OpenAI",
     profiles: [],
+    profileProviderIds: {},
+    profileAuthProviderIds: {},
+    profileOwnerProfileIds: {},
+    profileOrder: [],
+    profileOrders: {},
+    profileOrderProviders: {},
     credentialProviderIds: ["openai"],
-    logoutTargets: [],
     hasConfigApiKey: false,
     modelCount: 1,
     availableModelCount: 1,
@@ -33,7 +38,6 @@ function props(overrides: Partial<ModelProvidersViewProps> = {}): ModelProviders
     providerUsageFailed: false,
     updatedAt: 1,
     costDays: 30,
-    credentialAgentLabel: "Writer",
     cards: [card()],
     configuredModels: [{ id: "openai/gpt-5", provider: "openai", name: "GPT-5", available: true }],
     defaultModels: { primary: "openai/gpt-5", fallbacks: [], utilityModel: null },
@@ -48,12 +52,12 @@ function props(overrides: Partial<ModelProvidersViewProps> = {}): ModelProviders
     canMutate: true,
     mutationBlockedReason: null,
     probeAvailable: true,
+    profileCanMutate: true,
     busy: {},
     messages: {},
     probeResults: {},
     keyEditorProvider: null,
     keyDraft: "",
-    pendingLogoutProvider: null,
     addProviderOpen: false,
     addProviderId: "",
     addProviderKey: "",
@@ -64,9 +68,9 @@ function props(overrides: Partial<ModelProvidersViewProps> = {}): ModelProviders
     onSaveKey: () => undefined,
     onRemoveKey: () => undefined,
     onProbe: () => undefined,
-    onRequestLogout: () => undefined,
-    onCancelLogout: () => undefined,
-    onLogout: () => undefined,
+    onLogoutProfile: () => undefined,
+    onProfileOrderChange: () => undefined,
+    onClearProfileCooldown: () => undefined,
     onAddProviderToggle: () => undefined,
     onAddProviderIdChange: () => undefined,
     onAddProviderKeyChange: () => undefined,
@@ -119,30 +123,8 @@ function selectSegment(group: SegmentedGroup, value: string) {
 }
 
 describe("renderModelProviders", () => {
-  it("surfaces a provider-usage failure on the provider list", () => {
-    const container = document.createElement("div");
-    render(renderModelProviders(props({ providerUsageFailed: true })), container);
-
-    expect(container.textContent).toContain(
-      "Provider usage is unavailable; the last request failed. Refresh to retry.",
-    );
-  });
-
   beforeEach(async () => {
     await i18n.setLocale("en");
-  });
-
-  it("hides quick API-key setup when provider capabilities are unavailable", () => {
-    const container = mount(
-      props({
-        configuredModels: [],
-        quickAddSupported: false,
-        unconfiguredProviders: [],
-      }),
-    );
-
-    expect(text(container)).not.toContain("Add provider");
-    expect(container.querySelector('[data-model-readiness="model-required"]')).not.toBeNull();
   });
 
   afterEach(() => {
@@ -150,6 +132,15 @@ describe("renderModelProviders", () => {
       render(nothing, container);
     }
     document.body.replaceChildren();
+    vi.restoreAllMocks();
+  });
+
+  it("surfaces a provider-usage request failure on the provider list", () => {
+    const container = mount(props({ providerUsageFailed: true }));
+
+    expect(container.textContent).toContain(
+      "Provider usage is unavailable; the last request failed. Refresh to retry.",
+    );
   });
 
   it("renders model behavior next to default models and emits canonical values", () => {
@@ -315,7 +306,7 @@ describe("renderModelProviders", () => {
     expect([...groups].every((group) => group.disabled)).toBe(true);
   });
 
-  it("locks provider and default-model mutations while shared config work is pending", () => {
+  it("keeps profile mutations available while shared config work locks config controls", () => {
     const container = mount(
       props({
         configBusy: true,
@@ -333,7 +324,15 @@ describe("renderModelProviders", () => {
           card({
             hasConfigApiKey: true,
             apiKey: { source: "config" },
-            logoutTargets: [{ provider: "openai", profileIds: ["openai:oauth"] }],
+            profiles: [
+              {
+                profileId: "openai:oauth",
+                type: "oauth",
+                status: "ok",
+                logoutSupported: true,
+              },
+            ],
+            profileProviderIds: { "openai:oauth": "openai" },
           }),
         ],
         keyEditorProvider: "openai",
@@ -363,7 +362,10 @@ describe("renderModelProviders", () => {
     ).toBe(true);
     expect(button(provider!, "Replace key")?.disabled).toBe(true);
     expect(button(provider!, "Remove key")?.disabled).toBe(true);
-    expect(button(provider!, "Log out")?.disabled).toBe(true);
+    expect(
+      provider?.querySelector<HTMLButtonElement>('button[aria-label="Log out openai:oauth"]')
+        ?.disabled,
+    ).toBe(false);
 
     const addForm = container.querySelector(".model-providers__add-form");
     expect(
@@ -503,7 +505,7 @@ describe("renderModelProviders", () => {
     expect(container.querySelector('[data-provider-id="openai"]')).toBeNull();
   });
 
-  it("renders credential provenance and probe results", () => {
+  it("renders probe results without a redundant credential summary", () => {
     const container = mount(
       props({
         probeResults: {
@@ -524,9 +526,7 @@ describe("renderModelProviders", () => {
       }),
     );
     const provider = container.querySelector('[data-provider-id="openai"]');
-    expect(text(provider)).toContain("Credentials for Writer");
-    expect(text(provider)).toContain("Global usage and cost");
-    expect(text(provider)).toContain("API key from environment (OPENAI_API_KEY)");
+    expect(text(provider)).not.toContain("Credentials for");
     expect(text(provider)).toContain("Connected");
     expect(text(provider)).toContain("145 ms");
     expect(text(provider)).toContain("Default profile");
@@ -552,14 +552,12 @@ describe("renderModelProviders", () => {
 
     const readiness = container.querySelector('[data-model-readiness="model-required"]');
     expect(text(readiness)).toContain("Connect a verified AI model");
-    expect(text(readiness)).toContain("Model required");
-    expect(text(readiness)).toContain("Connect a verified AI model");
+    expect(text(readiness)).toContain("No models available");
+    expect(text(readiness)).toContain("Choose another provider");
     expect(container.querySelector(".model-providers__defaults")).toBeNull();
-    expect(text(container.querySelector('[data-provider-id="openai"]'))).toContain(
-      "Credentials configured",
-    );
+    expect(text(container.querySelector('[data-provider-id="openai"]'))).toContain("Signed in");
 
-    button(readiness!, "Connect a verified AI model")?.click();
+    button(readiness!, "Choose another provider")?.click();
     expect(onOpenModelSetup).toHaveBeenCalledOnce();
   });
 
@@ -597,7 +595,7 @@ describe("renderModelProviders", () => {
     );
 
     const provider = container.querySelector('[data-provider-id="openai"]');
-    expect(text(provider)).toContain("Credentials configured");
+    expect(text(provider)).toContain("API key");
     expect(text(provider)).not.toContain("Ready");
   });
 
@@ -647,7 +645,7 @@ describe("renderModelProviders", () => {
     expect(container.querySelector(".model-providers__defaults")).not.toBeNull();
   });
 
-  it("labels provider usage and session cost as global", () => {
+  it("keeps provider-wide session cost separate from account usage", () => {
     const container = mount(
       props({
         cards: [
@@ -659,9 +657,106 @@ describe("renderModelProviders", () => {
     );
 
     const provider = container.querySelector('[data-provider-id="openai"]');
-    expect(text(provider)).toContain("Credentials for Writer");
-    expect(text(provider)).toContain("Global usage and cost");
-    expect(text(provider)).toContain("Global session spend · 30d");
+    expect(text(provider)).not.toContain("Credentials for");
+    expect(text(provider?.querySelector(".model-providers__global-metrics-title") ?? null)).toBe(
+      "Usage and cost",
+    );
+    expect(text(provider)).toContain("Session spend · 30d");
+  });
+
+  it("retains provider cost history and summaries with multiple accounts", () => {
+    const profiles = [
+      {
+        profileId: "openai:one",
+        type: "oauth" as const,
+        status: "ok" as const,
+        email: "one@example.com",
+        usage: {
+          providerId: "openai",
+          windows: [{ label: "5h", usedPercent: 10 }],
+          plan: "Pro",
+          billing: [{ type: "balance" as const, amount: 12, unit: "credits" }],
+        },
+      },
+      {
+        profileId: "openai:two",
+        type: "oauth" as const,
+        status: "ok" as const,
+        email: "two@example.com",
+        usage: {
+          providerId: "openai",
+          windows: [{ label: "Week", usedPercent: 20 }],
+          plan: "Plus",
+        },
+      },
+    ];
+    const container = mount(
+      props({
+        cards: [
+          card({
+            profiles,
+            usage: {
+              provider: "openai",
+              displayName: "OpenAI",
+              windows: [{ label: "5h", usedPercent: 10 }],
+              plan: "Pro",
+              summary: "Organization usage",
+              costHistory: {
+                unit: "USD",
+                periodDays: 30,
+                daily: [
+                  {
+                    date: new Date().toISOString().slice(0, 10),
+                    amount: 4,
+                    requests: 2,
+                    inputTokens: 100,
+                    cacheReadTokens: 20,
+                    cacheWriteTokens: 0,
+                    outputTokens: 30,
+                    totalTokens: 150,
+                  },
+                ],
+                models: [],
+                categories: [],
+              },
+            },
+          }),
+        ],
+      }),
+    );
+
+    const provider = container.querySelector('[data-provider-id="openai"]');
+    expect(text(provider)).toContain("Pro");
+    expect(text(provider)).toContain("Plus");
+    expect(text(provider)).toContain("Balance 12 credits");
+    expect(text(provider)).toContain("Today $4.00");
+    expect(text(provider)).toContain("Organization usage");
+  });
+
+  it("keeps provider usage errors and the explicit no-data state visible", () => {
+    const container = mount(
+      props({
+        cards: [
+          card({
+            id: "openai",
+            usage: {
+              provider: "openai",
+              displayName: "OpenAI",
+              windows: [],
+              error: "usage endpoint unavailable",
+            },
+          }),
+          card({ id: "anthropic", displayName: "Anthropic", usage: undefined }),
+        ],
+      }),
+    );
+
+    expect(text(container.querySelector('[data-provider-id="openai"]'))).toContain(
+      "usage endpoint unavailable",
+    );
+    expect(text(container.querySelector('[data-provider-id="anthropic"]'))).toContain(
+      "No live usage data reported by this provider.",
+    );
   });
 
   it("preserves complete graphemes in custom provider fallback icons", () => {
@@ -688,7 +783,7 @@ describe("renderModelProviders", () => {
     }
   });
 
-  it("does not invent config key provenance when auth status is unavailable", () => {
+  it("keeps configured key actions available when auth status is unavailable", () => {
     const container = mount(
       props({
         cards: [card({ apiKey: undefined, hasConfigApiKey: true })],
@@ -696,42 +791,12 @@ describe("renderModelProviders", () => {
     );
 
     const provider = container.querySelector('[data-provider-id="openai"]');
-    expect(text(provider)).not.toContain("API key set in config");
-    expect(text(provider)).toContain("Not configured");
-  });
-
-  it("renders mixed credential probes as connected with warnings", () => {
-    const container = mount(
-      props({
-        probeResults: {
-          openai: {
-            provider: "openai",
-            status: "ok",
-            latencyMs: 145,
-            results: [
-              {
-                label: "Configured credential · openai/gpt-5.6-sol",
-                status: "unknown",
-                error:
-                  "The configured credential could not be resolved. Update or remove it, then retry.",
-              },
-              {
-                profileId: "openai:default",
-                label: "Profile Default · openai/gpt-5.6-sol",
-                status: "ok",
-                latencyMs: 145,
-              },
-            ],
-          },
-        },
-      }),
+    expect(button(provider!, "Replace key")).toBeDefined();
+    expect(button(provider!, "Remove key")).toBeDefined();
+    expect(text(provider?.querySelector(".model-providers__credential-source") ?? null)).toBe(
+      "API key in config",
     );
-
-    const probe = container.querySelector(".model-providers__probe--warning");
-    expect(text(probe)).toContain("Connected with warnings");
-    expect(text(probe)).toContain("Configured credential · openai/gpt-5.6-sol");
-    expect(text(probe)).toContain("Profile Default · openai/gpt-5.6-sol");
-    expect(text(probe)).toContain("Update or remove it, then retry");
+    expect(text(provider)).not.toContain("Credentials for");
   });
 
   it("renders categorized probe errors", () => {
@@ -788,7 +853,7 @@ describe("renderModelProviders", () => {
     );
 
     const provider = container.querySelector('[data-provider-id="openai"]');
-    expect(text(provider)).toContain("Credentials configured");
+    expect(text(provider)).toContain("Signed in");
     expect(text(provider)).toContain("No models available");
     expect(text(provider)).not.toContain("Connection failed");
   });
@@ -877,14 +942,14 @@ describe("renderModelProviders", () => {
     expect(onProbe).toHaveBeenCalledWith("openai", ["anthropic", "claude-cli"]);
   });
 
-  it("shows logout confirmation only for OAuth or token profiles", () => {
-    const onLogout = vi.fn();
+  it("targets logout to the selected saved profile", () => {
+    const onLogoutProfile = vi.fn();
     const container = mount(
       props({
         cards: [
           card({
             credentialProviderIds: ["openai", "openai-codex"],
-            logoutTargets: [{ provider: "openai-codex", profileIds: ["openai:oauth"] }],
+            profileProviderIds: { "openai:oauth": "openai-codex" },
             profiles: [
               {
                 profileId: "openai:oauth",
@@ -895,17 +960,23 @@ describe("renderModelProviders", () => {
             ],
           }),
         ],
-        pendingLogoutProvider: "openai",
-        onLogout,
+        onLogoutProfile,
       }),
     );
-    expect(text(container.querySelector(".model-providers__confirm"))).toContain(
-      "Log out of OpenAI?",
+    const logout = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Log out openai:oauth"]',
     );
-    container.querySelector<HTMLButtonElement>(".model-providers__confirm .btn.danger")?.click();
-    expect(onLogout).toHaveBeenCalledWith("openai", [
-      { provider: "openai-codex", profileIds: ["openai:oauth"] },
-    ]);
+    expect(logout?.textContent?.trim()).toBe("");
+    expect(logout?.querySelector("svg")).not.toBeNull();
+    expect(logout?.title).toBe("Log out openai:oauth");
+    logout?.click();
+    expect(onLogoutProfile).toHaveBeenCalledWith(
+      "openai",
+      "openai-codex",
+      "openai-codex",
+      "openai:oauth",
+      "openai:oauth",
+    );
   });
 
   it("uses the original config key for credential mutations", () => {

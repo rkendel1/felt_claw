@@ -42,9 +42,8 @@ const mocks = vi.hoisted(() => ({
   }),
   listProfilesForProvider: vi.fn((): string[] => []),
   removeAuthProfilesAcrossOwnerStores: vi.fn(async (): Promise<boolean> => true),
-  removeProviderAuthProfilesWithLock: vi.fn(
-    async (): Promise<AuthProfileStore | null> => ({ version: 1, profiles: {} }),
-  ),
+  removeProviderAuthProfilesAcrossOwnerStores: vi.fn(async (): Promise<boolean> => true),
+  clearAuthProfileCooldown: vi.fn(async () => ({ ok: true as const, value: undefined })),
   resolvePersistedAuthProfileOwnerAgentDir: vi.fn(
     (params: { agentDir?: string }) => params.agentDir,
   ),
@@ -57,6 +56,13 @@ const mocks = vi.hoisted(() => ({
     (): AuthHealthSummary => ({ now: 0, warnAfterMs: 0, profiles: [], providers: [] }),
   ),
   loadProviderUsageSummary: vi.fn(async (): Promise<UsageSummary> => emptyUsageSummary()),
+  resolveProviderProfileUsageAuth: vi.fn(
+    async ({ provider, profileId }: { provider: string; profileId: string }) => ({
+      provider,
+      token: "profile-usage-token",
+      authProfileId: profileId,
+    }),
+  ),
   listProviderUsagePluginDescriptors: vi.fn(() => [
     { provider: "anthropic", displayName: "Claude" },
     { provider: "deepseek", displayName: "DeepSeek" },
@@ -84,7 +90,8 @@ vi.mock("../../agents/auth-profiles.js", async () => {
       mocks.ensureAuthProfileStoreWithoutExternalProfiles,
     listProfilesForProvider: mocks.listProfilesForProvider,
     removeAuthProfilesAcrossOwnerStores: mocks.removeAuthProfilesAcrossOwnerStores,
-    removeProviderAuthProfilesWithLock: mocks.removeProviderAuthProfilesWithLock,
+    removeProviderAuthProfilesAcrossOwnerStores: mocks.removeProviderAuthProfilesAcrossOwnerStores,
+    clearAuthProfileCooldown: mocks.clearAuthProfileCooldown,
     resolvePersistedAuthProfileOwnerAgentDir: mocks.resolvePersistedAuthProfileOwnerAgentDir,
   };
 });
@@ -101,6 +108,10 @@ vi.mock("../../agents/auth-health.js", async () => {
 
 vi.mock("../../infra/provider-usage.load.js", () => ({
   loadProviderUsageSummary: mocks.loadProviderUsageSummary,
+}));
+
+vi.mock("../../infra/provider-usage.auth.js", () => ({
+  resolveProviderProfileUsageAuth: mocks.resolveProviderProfileUsageAuth,
 }));
 
 vi.mock("../../plugins/provider-runtime.js", () => ({
@@ -150,6 +161,10 @@ const handler = expectDefined(
 const logoutHandler = expectDefined(
   modelsAuthStatusHandlers["models.authLogout"],
   'modelsAuthStatusHandlers["models.authLogout"] test invariant',
+);
+const cooldownClearHandler = expectDefined(
+  modelsAuthStatusHandlers["models.authCooldownClear"],
+  'modelsAuthStatusHandlers["models.authCooldownClear"] test invariant',
 );
 
 function createActiveRun(providerId: string, authProviderId?: string, agentId = "main") {
@@ -302,7 +317,8 @@ function resetAuthStatusMocks(): void {
   });
   mocks.listProfilesForProvider.mockReturnValue([]);
   mocks.removeAuthProfilesAcrossOwnerStores.mockResolvedValue(true);
-  mocks.removeProviderAuthProfilesWithLock.mockResolvedValue({ version: 1, profiles: {} });
+  mocks.removeProviderAuthProfilesAcrossOwnerStores.mockResolvedValue(true);
+  mocks.clearAuthProfileCooldown.mockResolvedValue({ ok: true, value: undefined });
   mocks.resolvePersistedAuthProfileOwnerAgentDir.mockImplementation(
     (params: { agentDir?: string }) => params.agentDir,
   );
@@ -313,6 +329,13 @@ function resetAuthStatusMocks(): void {
     providers: [],
   });
   mocks.loadProviderUsageSummary.mockResolvedValue(emptyUsageSummary());
+  mocks.resolveProviderProfileUsageAuth.mockImplementation(
+    async ({ provider, profileId }: { provider: string; profileId: string }) => ({
+      provider,
+      token: "profile-usage-token",
+      authProfileId: profileId,
+    }),
+  );
   mocks.refreshActiveProviderAuthRuntimeSnapshot.mockResolvedValue(false);
 }
 
@@ -1396,14 +1419,14 @@ describe("models.authStatus", () => {
     });
 
     const first = await readAuthStatus();
-    expect(first.providers[0]?.usage).toBeUndefined();
+    expect(first.providers[0]?.profiles[0]?.usage).toBeUndefined();
     await waitForFast(() => expect(mocks.loadProviderUsageSummary).toHaveBeenCalledOnce());
     await logoutHandler(createLogoutOptions({ provider: "openrouter" }));
     releaseUsage?.();
     await waitForFast(() => expect(usageFinished).toBe(true));
 
     const afterLogout = await readAuthStatus();
-    expect(afterLogout.providers[0]?.usage).toBeUndefined();
+    expect(afterLogout.providers[0]?.profiles[0]?.usage).toBeUndefined();
     expect(mocks.buildAuthHealthSummary).toHaveBeenCalledTimes(2);
   });
 
@@ -1451,23 +1474,23 @@ describe("models.authStatus", () => {
     });
 
     const first = await readAuthStatus();
-    expect(first.providers[0]?.usage).toBeUndefined();
 
     expect(mocks.loadProviderUsageSummary).toHaveBeenCalledWith({
-      providers: ["anthropic"],
+      auth: [
+        {
+          provider: "anthropic",
+          token: "profile-usage-token",
+          authProfileId: "claude-cli",
+        },
+      ],
       agentDir: "/tmp/agent",
+      workspaceDir: "/tmp/workspace",
       authStore: preparedAuthStore,
       config: runtimeConfig,
       timeoutMs: 5_000,
     });
-    let result: ModelAuthStatusResult | undefined;
-    await waitForFast(async () => {
-      result = await readAuthStatus();
-      expect(result.providers[0]?.usage).toBeDefined();
-    });
-    const refreshed = expectDefined(result, "refreshed auth status");
-    expect(refreshed.providers[0]?.displayName).toBe("Claude");
-    expect(refreshed.providers[0]?.usage).toEqual({
+    expect(first.providers[0]?.displayName).toBe("Claude");
+    expect(first.providers[0]?.profiles[0]?.usage).toEqual({
       providerId: "anthropic",
       windows: [{ label: "5h", usedPercent: 22 }],
       plan: "Max (20x)",
@@ -1548,7 +1571,7 @@ describe("models.authStatus", () => {
     await readAuthStatus();
     await waitForFast(async () => {
       const warmed = await readAuthStatus();
-      expect(warmed.providers[0]?.usage?.windows[0]?.usedPercent).toBe(10);
+      expect(warmed.providers[0]?.profiles[0]?.usage?.windows[0]?.usedPercent).toBe(10);
     });
 
     let releaseRefresh: (() => void) | undefined;
@@ -1571,13 +1594,13 @@ describe("models.authStatus", () => {
     });
 
     const stale = await readAuthStatus();
-    expect(stale.providers[0]?.usage?.windows[0]?.usedPercent).toBe(10);
+    expect(stale.providers[0]?.profiles[0]?.usage?.windows[0]?.usedPercent).toBe(10);
     expect(mocks.loadProviderUsageSummary).toHaveBeenCalledTimes(2);
 
     releaseRefresh?.();
     await waitForFast(async () => {
       const refreshed = await readAuthStatus();
-      expect(refreshed.providers[0]?.usage?.windows[0]?.usedPercent).toBe(20);
+      expect(refreshed.providers[0]?.profiles[0]?.usage?.windows[0]?.usedPercent).toBe(20);
     });
     now.mockRestore();
   });
@@ -1598,7 +1621,7 @@ describe("models.authStatus", () => {
     await readAuthStatus();
     await waitForFast(async () => {
       const warmed = await readAuthStatus();
-      expect(warmed.providers[0]?.usage?.windows[0]?.usedPercent).toBe(10);
+      expect(warmed.providers[0]?.profiles[0]?.usage?.windows[0]?.usedPercent).toBe(10);
     });
 
     let releaseRefresh: (() => void) | undefined;
@@ -1611,7 +1634,7 @@ describe("models.authStatus", () => {
     });
 
     const refreshing = await readAuthStatus({ refresh: true });
-    expect(refreshing.providers[0]?.usage?.windows[0]?.usedPercent).toBe(10);
+    expect(refreshing.providers[0]?.profiles[0]?.usage?.windows[0]?.usedPercent).toBe(10);
     expect(mocks.loadProviderUsageSummary).toHaveBeenCalledTimes(2);
     releaseRefresh?.();
   });
@@ -1632,15 +1655,32 @@ describe("models.authStatus", () => {
     await readAuthStatus();
     await waitForFast(async () => {
       const warmed = await readAuthStatus();
-      expect(warmed.providers[0]?.usage?.windows[0]?.usedPercent).toBe(10);
+      expect(warmed.providers[0]?.profiles[0]?.usage?.windows[0]?.usedPercent).toBe(10);
     });
 
     mocks.resolveAgentDir.mockReturnValue("/tmp/rebound-agent");
+    mocks.loadProviderUsageSummary.mockResolvedValueOnce({
+      updatedAt: 0,
+      providers: [
+        {
+          provider: "openai",
+          displayName: "OpenAI",
+          windows: [{ label: "5h", usedPercent: 20 }],
+        },
+      ],
+    });
     const rebound = await readAuthStatus();
-    expect(rebound.providers[0]?.usage).toBeUndefined();
+    expect(rebound.providers[0]?.profiles[0]?.usage?.windows[0]?.usedPercent).toBe(20);
     expect(mocks.loadProviderUsageSummary).toHaveBeenLastCalledWith({
-      providers: ["openai"],
+      auth: [
+        {
+          provider: "openai",
+          token: "profile-usage-token",
+          authProfileId: "openai:default",
+        },
+      ],
       agentDir: "/tmp/rebound-agent",
+      workspaceDir: "/tmp/workspace",
       authStore: preparedAuthStore,
       config: expect.any(Object),
       timeoutMs: 5_000,
@@ -1675,7 +1715,7 @@ describe("models.authStatus", () => {
     await readAuthStatus();
     await waitForFast(async () => {
       const warmed = await readAuthStatus();
-      expect(warmed.providers[0]?.usage?.windows[0]?.usedPercent).toBe(10);
+      expect(warmed.providers[0]?.profiles[0]?.usage?.windows[0]?.usedPercent).toBe(10);
     });
 
     const rotatedStore: AuthProfileStore = {
@@ -1692,9 +1732,19 @@ describe("models.authStatus", () => {
     };
     // Prepared catalog refresh can replace its owner before the ambient snapshot revision advances.
     preparedAuthStore = rotatedStore;
+    mocks.loadProviderUsageSummary.mockResolvedValueOnce({
+      updatedAt: 0,
+      providers: [
+        {
+          provider: "openai",
+          displayName: "OpenAI",
+          windows: [{ label: "5h", usedPercent: 20 }],
+        },
+      ],
+    });
     const rotated = await readAuthStatus();
     expect(mocks.buildAuthHealthSummary.mock.calls.at(-1)?.[0].store).toBe(rotatedStore);
-    expect(rotated.providers[0]?.usage).toBeUndefined();
+    expect(rotated.providers[0]?.profiles[0]?.usage?.windows[0]?.usedPercent).toBe(20);
     expect(mocks.loadProviderUsageSummary).toHaveBeenCalledTimes(2);
     expect(mocks.loadProviderUsageSummary).toHaveBeenLastCalledWith(
       expect.objectContaining({ authStore: rotatedStore }),
@@ -1739,53 +1789,83 @@ describe("models.authStatus", () => {
     expect(mocks.loadProviderUsageSummary).toHaveBeenCalledTimes(2);
   });
 
-  it("does not reuse usage after profile selection state switches accounts", async () => {
-    mocks.buildAuthHealthSummary.mockReturnValue(createOpenAiCodexOauthHealthSummary());
-    const profiles = {
-      "openai:first": {
-        type: "oauth" as const,
-        provider: "openai",
-        access: "first-access",
-        refresh: "first-refresh",
-        expires: 1_000_000,
-      },
-      "openai:second": {
-        type: "oauth" as const,
-        provider: "openai",
-        access: "second-access",
-        refresh: "second-refresh",
-        expires: 1_000_000,
-      },
-    };
-    setPreparedAuthStore({
-      version: 1,
-      profiles,
-      lastGood: { openai: "openai:first" },
-    });
-    mocks.loadProviderUsageSummary.mockResolvedValue({
-      updatedAt: 0,
-      providers: [
-        {
+  it("keeps each account's usage attached to that exact profile", async () => {
+    const profiles = ["openai:first", "openai:second"].map(
+      (profileId) =>
+        ({
+          profileId,
           provider: "openai",
-          displayName: "OpenAI",
-          windows: [{ label: "5h", usedPercent: 10 }],
-        },
-      ],
-    });
-
-    await readAuthStatus();
-    await waitForFast(async () => {
-      const warmed = await readAuthStatus();
-      expect(warmed.providers[0]?.usage?.windows[0]?.usedPercent).toBe(10);
-    });
-
-    setPreparedAuthStore({
-      version: 1,
+          type: "oauth",
+          status: "ok",
+          source: "store",
+          label: profileId,
+        }) satisfies AuthHealthSummary["profiles"][number],
+    );
+    mocks.buildAuthHealthSummary.mockReturnValue({
+      now: 0,
+      warnAfterMs: 0,
       profiles,
-      lastGood: { openai: "openai:second" },
+      providers: [{ provider: "openai", status: "ok", profiles }],
     });
-    const switched = await readAuthStatus();
-    expect(switched.providers[0]?.usage).toBeUndefined();
+    mocks.loadProviderUsageSummary
+      .mockResolvedValueOnce({
+        updatedAt: 0,
+        providers: [
+          {
+            provider: "openai",
+            displayName: "OpenAI",
+            windows: [
+              { label: "5h", usedPercent: 20 },
+              { label: "Week", usedPercent: 3 },
+            ],
+            plan: "Pro",
+            billing: [{ type: "balance", amount: 12, unit: "credits" }],
+            summary: "Priority account",
+            costHistory: {
+              unit: "USD",
+              periodDays: 1,
+              daily: [
+                {
+                  date: "2026-08-24",
+                  amount: 4,
+                  inputTokens: 100,
+                  cacheReadTokens: 20,
+                  cacheWriteTokens: 0,
+                  outputTokens: 30,
+                  totalTokens: 150,
+                },
+              ],
+              models: [],
+              categories: [],
+            },
+            error: "provider warning",
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        updatedAt: 0,
+        providers: [
+          {
+            provider: "openai",
+            displayName: "OpenAI",
+            windows: [{ label: "Week", usedPercent: 5 }],
+          },
+        ],
+      });
+
+    const result = await readAuthStatus();
+
+    expect(
+      result.providers[0]?.profiles.map((profile) => profile.usage?.windows[0]?.usedPercent),
+    ).toEqual([20, 5]);
+    expect(result.providers[0]?.profiles[0]?.usage).toMatchObject({
+      plan: "Pro",
+      billing: [{ type: "balance", amount: 12, unit: "credits" }],
+      summary: "Priority account",
+      costHistory: { unit: "USD", periodDays: 1 },
+      error: "provider warning",
+    });
+    expect(result.providers[0]?.usage?.windows[0]?.usedPercent).toBe(20);
     expect(mocks.loadProviderUsageSummary).toHaveBeenCalledTimes(2);
   });
 
@@ -2062,6 +2142,87 @@ describe("models.authStatus", () => {
     expect(payload).toBeUndefined();
     expect(String(requireRecord(error).code)).toMatch(/unavailable/i);
   });
+
+  it("projects profile identity, priority, and temporary availability", async () => {
+    const cfg = {
+      auth: {
+        profiles: {
+          "openai:default": {
+            provider: "openai",
+            mode: "oauth" as const,
+            email: "configured@example.com",
+            displayName: "Configured primary",
+          },
+        },
+      },
+    };
+    mocks.getRuntimeConfig.mockReturnValue(cfg);
+    setPreparedAuthStore({
+      version: 1,
+      profiles: {
+        "openai:default": {
+          type: "oauth",
+          provider: "openai",
+          access: "secret-access",
+          refresh: "secret-refresh",
+          expires: 1_000_000,
+        },
+      },
+      order: { openai: ["openai:default"] },
+      usageStats: {
+        "openai:default": {
+          lastUsed: 100,
+          cooldownUntil: 200,
+          cooldownReason: "rate_limit",
+        },
+      },
+    });
+    mocks.buildAuthHealthSummary.mockReturnValue(createOpenAiCodexOauthHealthSummary());
+
+    const provider = await firstAuthStatusProvider();
+
+    expect(provider).toMatchObject({
+      authProvider: "openai",
+      profileOrder: ["openai:default"],
+      profiles: [
+        {
+          displayName: "Configured primary",
+          email: "configured@example.com",
+          lastUsedAt: 100,
+          cooldownUntil: 200,
+          cooldownReason: "rate_limit",
+        },
+      ],
+    });
+    expect(JSON.stringify(provider)).not.toContain("secret-access");
+    expect(JSON.stringify(provider)).not.toContain("secret-refresh");
+  });
+});
+
+describe("models.authCooldownClear", () => {
+  beforeEach(() => {
+    resetAuthStatusMocks();
+  });
+
+  it("clears temporary unavailability for one saved profile", async () => {
+    const store: AuthProfileStore = {
+      version: 1,
+      profiles: {
+        "openai:primary": { type: "token", provider: "openai", token: "secret" },
+      },
+    };
+    mocks.ensureAuthProfileStoreWithoutExternalProfiles.mockReturnValue(store);
+    const opts = createOptions({ provider: "openai", profileId: "openai:primary" });
+
+    await cooldownClearHandler(opts);
+
+    expect(mocks.clearAuthProfileCooldown).toHaveBeenCalledWith({
+      store,
+      profileId: "openai:primary",
+      agentDir: "/tmp/agent",
+    });
+    expect(firstRespondCall(opts)?.[0]).toBe(true);
+  });
 });
 
 describe("models.authLogout", () => {
@@ -2087,9 +2248,10 @@ describe("models.authLogout", () => {
     const expectedDir = expectedAgentId === "main" ? "/tmp/agent" : "/tmp/agent-writer";
     expect(mocks.resolveAgentDir).toHaveBeenCalledWith(cfg, expectedAgentId);
     expect(mocks.ensureAuthProfileStoreWithoutExternalProfiles).toHaveBeenCalledWith(expectedDir);
-    expect(mocks.removeProviderAuthProfilesWithLock).toHaveBeenCalledWith({
+    expect(mocks.removeProviderAuthProfilesAcrossOwnerStores).toHaveBeenCalledWith({
       provider: "openrouter",
       agentDir: expectedDir,
+      profileIds: [],
     });
   });
 
@@ -2103,7 +2265,7 @@ describe("models.authLogout", () => {
 
     expect(mocks.resolveAgentDir).not.toHaveBeenCalled();
     expect(mocks.ensureAuthProfileStoreWithoutExternalProfiles).not.toHaveBeenCalled();
-    expect(mocks.removeProviderAuthProfilesWithLock).not.toHaveBeenCalled();
+    expect(mocks.removeProviderAuthProfilesAcrossOwnerStores).not.toHaveBeenCalled();
     expect(mocks.removeAuthProfilesAcrossOwnerStores).not.toHaveBeenCalled();
     const [ok, payload, error] = firstRespondCall(opts) ?? [];
     expect(ok).toBe(false);
@@ -2123,9 +2285,10 @@ describe("models.authLogout", () => {
     const opts = createLogoutOptions({ provider: "OpenRouter" });
     await logoutHandler(opts);
 
-    expect(mocks.removeProviderAuthProfilesWithLock).toHaveBeenCalledWith({
+    expect(mocks.removeProviderAuthProfilesAcrossOwnerStores).toHaveBeenCalledWith({
       provider: "openrouter",
       agentDir: "/tmp/agent",
+      profileIds: ["openrouter:default"],
     });
     expect(mocks.refreshActiveProviderAuthRuntimeSnapshot).toHaveBeenCalledTimes(1);
     expect(mocks.clearCurrentProviderAuthState).toHaveBeenCalled();
@@ -2168,7 +2331,7 @@ describe("models.authLogout", () => {
       profileIds: ["openrouter:oauth"],
       agentDir: "/tmp/agent",
     });
-    expect(mocks.removeProviderAuthProfilesWithLock).not.toHaveBeenCalled();
+    expect(mocks.removeProviderAuthProfilesAcrossOwnerStores).not.toHaveBeenCalled();
     const [ok, payload] = firstRespondCall(opts) ?? [];
     expect(ok).toBe(true);
     expect((payload as ModelAuthLogoutResult).removedProfiles).toEqual(["openrouter:oauth"]);
@@ -2195,7 +2358,7 @@ describe("models.authLogout", () => {
     await logoutHandler(opts);
 
     expect(mocks.removeAuthProfilesAcrossOwnerStores).not.toHaveBeenCalled();
-    expect(mocks.removeProviderAuthProfilesWithLock).not.toHaveBeenCalled();
+    expect(mocks.removeProviderAuthProfilesAcrossOwnerStores).not.toHaveBeenCalled();
     const [ok, , error] = firstRespondCall(opts) ?? [];
     expect(ok).toBe(false);
     expect(error?.message).toContain("config-bound auth profiles");
@@ -2225,7 +2388,7 @@ describe("models.authLogout", () => {
     await logoutHandler(opts);
 
     expect(mocks.removeAuthProfilesAcrossOwnerStores).not.toHaveBeenCalled();
-    expect(mocks.removeProviderAuthProfilesWithLock).not.toHaveBeenCalled();
+    expect(mocks.removeProviderAuthProfilesAcrossOwnerStores).not.toHaveBeenCalled();
     expect(activeRun.controller.signal.aborted).toBe(false);
     const [ok, , error] = firstRespondCall(opts) ?? [];
     expect(ok).toBe(false);
@@ -2316,9 +2479,10 @@ describe("models.authLogout", () => {
 
     await logoutHandler(opts);
 
-    expect(mocks.removeProviderAuthProfilesWithLock).toHaveBeenCalledWith({
+    expect(mocks.removeProviderAuthProfilesAcrossOwnerStores).toHaveBeenCalledWith({
       provider: "openrouter",
       agentDir: "/tmp/agent",
+      profileIds: [],
     });
     expect(cfg.models.providers.openrouter.apiKey).toEqual({
       source: "env",
@@ -2339,13 +2503,10 @@ describe("models.authLogout", () => {
 
     await logoutHandler(opts);
 
-    expect(mocks.removeProviderAuthProfilesWithLock).toHaveBeenCalledWith({
+    expect(mocks.removeProviderAuthProfilesAcrossOwnerStores).toHaveBeenCalledWith({
       provider: "openrouter",
       agentDir: "/tmp/agent",
-    });
-    expect(mocks.removeProviderAuthProfilesWithLock).toHaveBeenCalledWith({
-      provider: "openrouter",
-      agentDir: undefined,
+      profileIds: ["openrouter:main"],
     });
     const [ok] = firstRespondCall(opts) ?? [];
     expect(ok).toBe(true);
@@ -2395,7 +2556,7 @@ describe("models.authLogout", () => {
   it("does not abort runs when auth profile removal fails", async () => {
     await expectLogoutFailureDoesNotAbortRun({
       arrangeFailure: () => {
-        mocks.removeProviderAuthProfilesWithLock.mockResolvedValue(null);
+        mocks.removeProviderAuthProfilesAcrossOwnerStores.mockResolvedValue(false);
       },
       message: "failed to remove saved auth profiles",
     });
