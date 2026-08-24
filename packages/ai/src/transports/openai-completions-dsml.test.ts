@@ -267,6 +267,98 @@ describe("openai completions DSML", () => {
     expect(JSON.stringify(events)).not.toContain("DSML");
   });
 
+  it("recovers DeepSeek DSML tool calls emitted with doubled bars", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<｜｜DSML｜｜tool_calls>\n<｜｜DSML｜｜invoke name="session_status">\n<｜｜DSML｜｜parameter name="sessionKey" string="true">current</｜｜DSML｜｜parameter>\n</｜｜DSML｜｜invoke>\n</｜｜DSML｜｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.stopReason).toBe("toolUse");
+    expect(output.content).toEqual([
+      {
+        type: "toolCall",
+        id: expect.stringMatching(/^call_[0-9a-f]{24}$/),
+        name: "session_status",
+        arguments: { sessionKey: "current" },
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("DSML");
+  });
+
+  it("recovers doubled-bar DeepSeek DSML tool calls carrying JSON arguments", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name="read">{"path":"/tmp/doubled.md"}</｜｜DSML｜｜invoke></｜｜DSML｜｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.stopReason).toBe("toolUse");
+    expect(output.content).toEqual([
+      {
+        type: "toolCall",
+        id: expect.stringMatching(/^call_[0-9a-f]{24}$/),
+        name: "read",
+        arguments: { path: "/tmp/doubled.md" },
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("DSML");
+  });
+
+  it("filters doubled-bar DeepSeek DSML error blocks out of visible text", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content: "before <｜｜DSML｜｜tool_use_error>body</｜｜DSML｜｜tool_use_error> after",
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.content).toEqual([
+      {
+        type: "text",
+        text: "before  after",
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("DSML");
+  });
+
   it("rejects an oversized DeepSeek DSML block when the crossing chunk contains its close", async () => {
     const model = createDeepSeekCompletionsModel();
     const output = createAssistantOutput(model);

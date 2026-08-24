@@ -4,12 +4,14 @@
  * across streamed chunks.
  */
 const DSML_KINDS = ["tool_use_error", "tool_calls", "tool_call", "function_calls"] as const;
-const DSML_BARS = ["|", "｜"] as const;
+// DeepSeek emits these delimiters singly or doubled (`<｜｜DSML｜｜tool_calls>`);
+// an unmatched form leaks raw tool markup into user-visible text.
+const DSML_DELIMITERS = ["|", "｜", "||", "｜｜"] as const;
 
-const DSML_OPEN_TOKENS = DSML_BARS.flatMap((bar) =>
+const DSML_OPEN_TOKENS = DSML_DELIMITERS.flatMap((bar) =>
   DSML_KINDS.map((kind) => `<${bar}DSML${bar}${kind}>`),
 );
-const DSML_CLOSE_TOKENS = DSML_BARS.flatMap((bar) =>
+const DSML_CLOSE_TOKENS = DSML_DELIMITERS.flatMap((bar) =>
   DSML_KINDS.map((kind) => `</${bar}DSML${bar}${kind}>`),
 );
 const MAX_OPEN_TOKEN_LEN = Math.max(...DSML_OPEN_TOKENS.map((token) => token.length));
