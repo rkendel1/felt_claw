@@ -211,6 +211,16 @@ function resolveCodeModeSnapshotExpiresAt(now: number, ttlSeconds: number): numb
   return resolveExpiresAtMsFromDurationSeconds(ttlSeconds, { nowMs: now });
 }
 
+/**
+ * Shared rejection for a runId that is not a live suspended run. The id-space
+ * hint is load-bearing: `exec` can return a background shell `sessionId`, and
+ * without it the bare expiry text reads as "the work is lost", so the model
+ * abandons a command that is still running instead of polling its owner.
+ * Names no tool — availability is gated, so a static reference would invent one.
+ */
+export const CODE_MODE_RUN_UNAVAILABLE_MESSAGE =
+  "code mode run is unavailable or expired. This id must be a runId from a suspended code mode run; a sessionId returned by another tool (for example a backgrounded shell command) belongs to a different id space and must be polled with the tool that returned it.";
+
 function enforceActiveRunLimit(): void {
   removeExpiredRuns();
   if (activeRuns.size + activeRunReservations >= MAX_ACTIVE_CODE_MODE_RUNS) {
@@ -222,7 +232,7 @@ export function reserveActiveRunSlot(ownedRunId?: string): () => void {
   if (ownedRunId === undefined) {
     enforceActiveRunLimit();
   } else if (!activeRuns.delete(ownedRunId)) {
-    throw new ToolInputError("code mode run is unavailable or expired.");
+    throw new ToolInputError(CODE_MODE_RUN_UNAVAILABLE_MESSAGE);
   }
   // Resume transfers an existing slot without exposing a free capacity window
   // to concurrent exec calls or rejecting its own run at the global limit.

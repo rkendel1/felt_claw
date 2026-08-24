@@ -549,6 +549,23 @@ describe("Code Mode wait, scope, and suspended runs", () => {
     expect(testing.activeRuns.has("invalid-expiry-run")).toBe(false);
   });
 
+  it("points a backgrounded shell sessionId at its owning tool instead of dead-ending", async () => {
+    const { tools: codeModeTools } = createCodeModeHarness();
+
+    // The reporter's case: exec backgrounds a command and returns
+    // {"status":"running","sessionId":"lucky-glade"}, which the model then hands to wait.
+    const waitCall = expectDefined(codeModeTools[1], "codeModeTools[1] test invariant").execute(
+      "code-wait-shell-session-id",
+      { runId: "lucky-glade" },
+    );
+
+    await expect(waitCall).rejects.toThrow("code mode run is unavailable or expired");
+    // Without a next step the model reads this as "the work is lost" and abandons
+    // a command that is still running.
+    await expect(waitCall).rejects.toThrow("different id space");
+    await expect(waitCall).rejects.toThrow("polled with the tool that returned it");
+  });
+
   it("rejects wait calls from a different session scope", async () => {
     const { config, catalogRef, tools: codeModeTools } = createCodeModeHarness();
     applyCodeModeCatalog({
