@@ -1,0 +1,82 @@
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import { closeOpenClawAgentDatabasesForTest } from "../../state/openclaw-agent-db.js";
+
+const partialTestMock = vi.hoisted(() => ({
+  failPathFragment: null as string | null,
+}));
+
+vi.mock("./session-accessor.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./session-accessor.js")>();
+  return {
+    ...actual,
+    applySessionEntryLifecycleMutation: vi.fn(async (params) => {
+      if (
+        partialTestMock.failPathFragment &&
+        params.storePath.includes(partialTestMock.failPathFragment)
+      ) {
+        throw new Error(`Injected lifecycle failure for ${params.storePath}`);
+      }
+      return actual.applySessionEntryLifecycleMutation(params);
+    }),
+  };
+});
+
+import { runSessionsCleanup, SessionsCleanupPartialError } from "./cleanup-service.js";
+import { replaceSessionEntry } from "./session-accessor.js";
+
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+
+describe("sessions cleanup partial failure", () => {
+  afterEach(() => {
+    partialTestMock.failPathFragment = null;
+    closeOpenClawAgentDatabasesForTest();
+  });
+
+  it("retains completed summaries when a later store target fails during apply", async () => {
+    const rootDir = tempDirs.make("openclaw-cleanup-partial-");
+    const target1StorePath = path.join(rootDir, "agents", "main", "sessions", "sessions.json");
+    const target2StorePath = path.join(rootDir, "agents", "work", "sessions", "sessions.json");
+
+    await replaceSessionEntry(
+      { sessionId: "s1", sessionKey: "agent:main:s1", storePath: target1StorePath },
+      { sessionId: "s1", updatedAt: Date.now() - 100_000_000 },
+    );
+    await replaceSessionEntry(
+      { sessionId: "s2", sessionKey: "agent:work:s2", storePath: target2StorePath },
+      { sessionId: "s2", updatedAt: Date.now() - 100_000_000 },
+    );
+
+    partialTestMock.failPathFragment = "/work/";
+
+    await expect(
+      runSessionsCleanup({
+        cfg: {},
+        opts: { enforce: true, fixMissing: true },
+        targets: [
+          { agentId: "main", storePath: target1StorePath },
+          { agentId: "work", storePath: target2StorePath },
+        ],
+      }),
+    ).rejects.toThrowError(SessionsCleanupPartialError);
+
+    try {
+      await runSessionsCleanup({
+        cfg: {},
+        opts: { enforce: true, fixMissing: true },
+        targets: [
+          { agentId: "main", storePath: target1StorePath },
+          { agentId: "work", storePath: target2StorePath },
+        ],
+      });
+    } catch (error) {
+      expect(error).toBeInstanceOf(SessionsCleanupPartialError);
+      if (error instanceof SessionsCleanupPartialError) {
+        expect(error.appliedSummaries).toHaveLength(1);
+        expect(error.appliedSummaries[0]?.agentId).toBe("main");
+        expect(error.failingTarget.agentId).toBe("work");
+      }
+    }
+  });
+});

@@ -1,6 +1,7 @@
 // Read-only session queries.
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
 import {
   ErrorCodes,
   errorShape,
@@ -20,6 +21,7 @@ import {
   resolveSessionStorePathCore,
   runSessionsCleanup,
   serializeSessionCleanupResult,
+  SessionsCleanupPartialError,
   type SessionEntry,
 } from "../../config/sessions.js";
 import { listSessionEntriesReadOnly } from "../../config/sessions/session-accessor.js";
@@ -534,6 +536,28 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
         }
       }
     } catch (error) {
+      if (error instanceof SessionsCleanupPartialError) {
+        const result = serializeSessionCleanupResult({
+          mode: error.mode,
+          dryRun: false,
+          summaries: error.appliedSummaries,
+          partialError: {
+            failingAgentId: error.failingTarget.agentId,
+            failingStorePath: error.failingTarget.storePath,
+            message: error.message,
+          },
+        });
+        respond(true, result, undefined);
+        for (const summary of error.appliedSummaries) {
+          emitSessionsChanged(context, { reason: "cleanup", sessionKey: undefined });
+          if (summary.wouldMutate) {
+            context.logGateway.debug(
+              `sessions.cleanup applied ${summary.storePath}: ${summary.beforeCount} -> ${summary.afterCount}`,
+            );
+          }
+        }
+        return;
+      }
       respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, formatErrorMessage(error)));
     }
   },
