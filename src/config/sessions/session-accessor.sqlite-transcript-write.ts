@@ -366,6 +366,7 @@ export async function appendExpectedSessionTranscriptTurn(
     sessionLifecyclePatch?: SessionTranscriptTurnLifecyclePatch;
     sessionFile: string;
     touchSessionEntry?: boolean;
+    touchLastInteractionAt?: boolean;
   },
 ): Promise<SqliteExpectedSessionTranscriptTurnResult> {
   const resolved = resolveSqliteTranscriptScope({
@@ -436,6 +437,7 @@ export async function appendExpectedSessionTranscriptTurn(
         sessionFile: options.sessionFile,
         sessionLifecyclePatch: options.sessionLifecyclePatch,
         touchSessionEntry: options.touchSessionEntry,
+        touchLastInteractionAt: options.touchLastInteractionAt,
       });
       const next =
         Object.keys(sessionPatch).length > 0
