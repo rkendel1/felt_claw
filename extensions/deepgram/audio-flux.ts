@@ -428,7 +428,9 @@ export async function transcribeDeepgramFluxAudio(
         });
         return;
       }
-      if (code !== 1000) {
+      // Deepgram ends a flushed Flux session without a close code (1005, "no
+      // status received"); only explicit non-normal codes indicate a lost turn.
+      if (code !== 1000 && code !== 1005) {
         const detail = reason.toString().trim();
         settle({
           error: new Error(

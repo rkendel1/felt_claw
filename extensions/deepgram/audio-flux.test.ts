@@ -233,6 +233,25 @@ describe("transcribeDeepgramFluxAudio", () => {
     expect(socket.maxConcurrentSends).toBe(1);
   });
 
+  it("treats a code-1005 close after the flush as success", async () => {
+    // Observed live: Deepgram ends a flushed Flux session without a close code.
+    const { createSocket } = makeFactory((socket) => {
+      socket.serverSend({ type: "TurnInfo", event: "EndOfTurn", transcript: "flushed fine." });
+      socket.serverClose(1005);
+    });
+
+    const result = await transcribeDeepgramFluxAudio({
+      buffer: Buffer.alloc(10, 1),
+      fileName: "note.ogg",
+      apiKey: "dg-key",
+      model: "flux-general-multi",
+      timeoutMs: 5000,
+      createSocket,
+      decodePcm: passthroughPcm,
+    });
+    expect(result.text).toBe("flushed fine.");
+  });
+
   it("falls back to the last partial transcript when no turn finalizes", async () => {
     const { createSocket } = makeFactory((socket) => {
       socket.serverSend({ type: "TurnInfo", event: "Update", transcript: "partial only" });
