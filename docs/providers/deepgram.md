@@ -102,6 +102,37 @@ Deepgram `/listen` request, so any Deepgram-supported param name works
   </Tab>
 </Tabs>
 
+## Flux models
+
+Deepgram's Flux models (`flux-general-en`, `flux-general-multi`, ...) are
+conversational speech-to-text models that only speak the `/v2/listen`
+WebSocket protocol — Deepgram rejects them on the prerecorded REST endpoint.
+When a `tools.media.models[]` entry uses a Flux model, OpenClaw decodes the
+voice note to 16 kHz mono linear16 PCM with `ffmpeg` and streams it through a
+one-shot WebSocket session instead of uploading the file.
+
+```json5
+{
+  tools: {
+    media: {
+      models: [{ provider: "deepgram", model: "flux-general-multi", capabilities: ["audio"] }],
+      audio: {
+        enabled: true,
+      },
+    },
+  },
+}
+```
+
+<Note>
+Flux requires `ffmpeg` on the gateway host. Prerecorded-only query params
+(`smart_format`, `punctuate`, `detect_language`, ...) do not exist on the Flux
+endpoint and are ignored for Flux models; Flux-specific params such as
+`eot_threshold`, `eager_eot_threshold`, `eot_timeout_ms`, `keyterm`, `tag`,
+and `mip_opt_out` are forwarded. Flux is multilingual by design — no
+`language`/`detect_language` setup is needed.
+</Note>
+
 ## Voice Call streaming STT
 
 The bundled `deepgram` plugin also registers a realtime transcription provider
