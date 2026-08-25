@@ -211,15 +211,6 @@ function resolveCodeModeSnapshotExpiresAt(now: number, ttlSeconds: number): numb
   return resolveExpiresAtMsFromDurationSeconds(ttlSeconds, { nowMs: now });
 }
 
-/**
- * Shared rejection for a runId that is not a live suspended run. Naming the
- * process poll route is load-bearing: `exec` hands back a background sessionId
- * but owns no poll action, so without it the model retries the wrong surface or
- * reads this as lost work and abandons a command that is still running.
- */
-export const CODE_MODE_RUN_UNAVAILABLE_MESSAGE =
-  'code mode run is unavailable or expired. This id must be a runId from a suspended code mode run; a background shell sessionId from exec is polled with process (action "poll").';
-
 function enforceActiveRunLimit(): void {
   removeExpiredRuns();
   if (activeRuns.size + activeRunReservations >= MAX_ACTIVE_CODE_MODE_RUNS) {
@@ -231,7 +222,10 @@ export function reserveActiveRunSlot(ownedRunId?: string): () => void {
   if (ownedRunId === undefined) {
     enforceActiveRunLimit();
   } else if (!activeRuns.delete(ownedRunId)) {
-    throw new ToolInputError(CODE_MODE_RUN_UNAVAILABLE_MESSAGE);
+    // Reached only when the expiry timer removed a run `wait` had already resolved,
+    // so this id is a genuine Code Mode run, never a caller-supplied shell session.
+    // Recovery guidance belongs at the entry point that accepts arbitrary ids.
+    throw new ToolInputError("code mode run is unavailable or expired.");
   }
   // Resume transfers an existing slot without exposing a free capacity window
   // to concurrent exec calls or rejecting its own run at the global limit.

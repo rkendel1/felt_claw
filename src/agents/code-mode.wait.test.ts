@@ -11,7 +11,8 @@ import {
   prepareAgentRunAdmission,
 } from "./admitted-run-context.js";
 import { processSchema } from "./bash-tools.schemas.js";
-import { CODE_MODE_RUN_UNAVAILABLE_MESSAGE } from "./code-mode-state.js";
+import { CODE_MODE_WAIT_RUN_UNAVAILABLE_MESSAGE } from "./code-mode-execution.js";
+import { reserveActiveRunSlot } from "./code-mode-state.js";
 import { applyCodeModeCatalog, createCodeModeTools } from "./code-mode.js";
 import {
   resetCodeModeTestState,
@@ -570,10 +571,20 @@ describe("Code Mode wait, scope, and suspended runs", () => {
     // the wrong surface reproduces the dead end. Bind the message to the real
     // process action enum: renaming or dropping "poll" must fail here.
     const processActions = (processSchema.properties.action as { enum?: string[] }).enum ?? [];
-    const namedAction = /action "([^"]+)"/.exec(CODE_MODE_RUN_UNAVAILABLE_MESSAGE)?.[1];
+    const namedAction = /action "([^"]+)"/.exec(CODE_MODE_WAIT_RUN_UNAVAILABLE_MESSAGE)?.[1];
 
     expect(namedAction).toBeDefined();
     expect(processActions).toContain(namedAction);
+  });
+
+  it("keeps shell recovery guidance out of the lifecycle expiry rejection", () => {
+    // reserveActiveRunSlot only sees ids Code Mode minted itself, and shell tools can
+    // be absent entirely, so advertising process there would point at a surface the
+    // model may not have for a run that was never a shell session.
+    expect(() => reserveActiveRunSlot("expired-code-mode-run")).toThrow(
+      "code mode run is unavailable or expired.",
+    );
+    expect(() => reserveActiveRunSlot("expired-code-mode-run")).not.toThrow("process");
   });
 
   it("rejects wait calls from a different session scope", async () => {
