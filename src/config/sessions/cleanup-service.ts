@@ -713,17 +713,18 @@ export async function runSessionsCleanup(params: {
 
   const previewResults: SessionsCleanupRunResult["previewResults"] = [];
   for (const target of targets) {
-    const result = await previewStoreCleanup({
-      cfg,
-      target,
-      maintenance,
-      mode,
-      dryRun: Boolean(opts.dryRun),
-      activeKey: opts.activeKey,
-      fixMissing: Boolean(opts.fixMissing),
-      fixDmScope: Boolean(opts.fixDmScope),
-    });
-    previewResults.push(result);
+    previewResults.push(
+      await previewStoreCleanup({
+        cfg,
+        target,
+        maintenance,
+        mode,
+        dryRun: Boolean(opts.dryRun),
+        activeKey: opts.activeKey,
+        fixMissing: Boolean(opts.fixMissing),
+        fixDmScope: Boolean(opts.fixDmScope),
+      }),
+    );
   }
 
   const appliedSummaries: SessionCleanupSummary[] = [];

@@ -1,6 +1,16 @@
 // Read-only session queries.
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import {
+  ErrorCodes,
+  errorShape,
+  validateSessionsCleanupParams,
+  validateSessionsDescribeParams,
+  validateSessionsListParams,
+  validateSessionsPreviewParams,
+  validateSessionsResolveParams,
+  validateSessionsSearchParams,
+} from "../../../packages/gateway-protocol/src/index.js";
 import { listAgentIds } from "../../agents/agent-scope-config.js";
 import {
   runSessionsCleanup,
@@ -16,16 +26,6 @@ import {
   measureDiagnosticsTimelineSpanSync,
 } from "../../infra/diagnostics-timeline.js";
 import { formatErrorMessage } from "../../infra/errors.js";
-import {
-  ErrorCodes,
-  errorShape,
-  validateSessionsCleanupParams,
-  validateSessionsDescribeParams,
-  validateSessionsListParams,
-  validateSessionsPreviewParams,
-  validateSessionsResolveParams,
-  validateSessionsSearchParams,
-} from "../../protocol/gateway-protocol.js";
 import {
   isIncognitoSessionKey,
   normalizeAgentId,
