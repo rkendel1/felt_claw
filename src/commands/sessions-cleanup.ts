@@ -396,6 +396,7 @@ export async function sessionsCleanupCommand(opts: SessionsCleanupOptions, runti
                 failingAgentId: partialError.failingTarget.agentId,
                 failingStorePath: partialError.failingTarget.storePath,
                 message: partialError.message,
+                lifecycleCommitted: partialError.lifecycleCommitted,
               },
             }
           : {}),

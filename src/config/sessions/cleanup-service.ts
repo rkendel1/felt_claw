@@ -94,6 +94,7 @@ export type SessionsCleanupResult =
         failingAgentId: string;
         failingStorePath: string;
         message: string;
+        lifecycleCommitted?: boolean;
       };
     };
 
@@ -102,6 +103,7 @@ export class SessionsCleanupPartialError extends Error {
   readonly previewResults: SessionsCleanupRunResult["previewResults"];
   readonly appliedSummaries: SessionCleanupSummary[];
   readonly failingTarget: SessionStoreTarget;
+  readonly lifecycleCommitted: boolean;
 
   constructor(params: {
     mode: ResolvedSessionMaintenanceConfig["mode"];
@@ -109,6 +111,7 @@ export class SessionsCleanupPartialError extends Error {
     appliedSummaries: SessionCleanupSummary[];
     failingTarget: SessionStoreTarget;
     cause: unknown;
+    lifecycleCommitted?: boolean;
   }) {
     const causeMessage =
       params.cause instanceof Error ? params.cause.message : String(params.cause);
@@ -121,6 +124,7 @@ export class SessionsCleanupPartialError extends Error {
     this.previewResults = params.previewResults;
     this.appliedSummaries = params.appliedSummaries;
     this.failingTarget = params.failingTarget;
+    this.lifecycleCommitted = Boolean(params.lifecycleCommitted);
   }
 }
 
@@ -303,6 +307,7 @@ export function serializeSessionCleanupResult(params: {
     failingAgentId: string;
     failingStorePath: string;
     message: string;
+    lifecycleCommitted?: boolean;
   };
 }): SessionsCleanupResult {
   const summaries = params.summaries.map((summary) => ({
@@ -328,6 +333,9 @@ export function serializeSessionCleanupResult(params: {
               { agentId: params.partialError.failingAgentId },
             ).path,
             message: params.partialError.message,
+            ...(params.partialError.lifecycleCommitted !== undefined
+              ? { lifecycleCommitted: params.partialError.lifecycleCommitted }
+              : {}),
           },
         }
       : {}),
@@ -590,6 +598,7 @@ async function applySingleStoreCleanup(params: {
   maintenance: ResolvedSessionMaintenanceConfig;
   mode: ResolvedSessionMaintenanceConfig["mode"];
   opts: SessionsCleanupOptions;
+  onLifecycleCommitted?: () => void;
 }): Promise<SessionCleanupSummary> {
   const { cfg, target, maintenance, mode, opts } = params;
   const applyStore = loadCleanupSessionStore(target, { createIfMissing: true });
@@ -631,6 +640,7 @@ async function applySingleStoreCleanup(params: {
     activeSessionKey: opts.activeKey,
     maintenanceOverride: { ...maintenance, mode },
   });
+  params.onLifecycleCommitted?.();
   const postApplyStore = loadCleanupSessionStore(target, { createIfMissing: true });
   const appliedUnreferencedArtifacts =
     mode === "warn"
@@ -730,8 +740,18 @@ export async function runSessionsCleanup(params: {
   const appliedSummaries: SessionCleanupSummary[] = [];
   if (!opts.dryRun) {
     for (const target of targets) {
+      let lifecycleCommitted = false;
       try {
-        const summary = await applySingleStoreCleanup({ cfg, target, maintenance, mode, opts });
+        const summary = await applySingleStoreCleanup({
+          cfg,
+          target,
+          maintenance,
+          mode,
+          opts,
+          onLifecycleCommitted: () => {
+            lifecycleCommitted = true;
+          },
+        });
         appliedSummaries.push(summary);
       } catch (cause) {
         throw new SessionsCleanupPartialError({
@@ -740,6 +760,7 @@ export async function runSessionsCleanup(params: {
           appliedSummaries,
           failingTarget: target,
           cause,
+          lifecycleCommitted,
         });
       }
     }
@@ -766,9 +787,7 @@ export async function purgeAgentSessionStoreEntries(
       typeof storeConfig === "string" && !storeConfig.includes("{agentId}")
         ? resolveSessionStoreCompatibilityAgentId(cfg)
         : normalizedAgentId;
-    storePath = resolveSessionStorePathCore(cfg.session?.store, {
-      agentId: normalizedAgentId,
-    });
+    storePath = resolveSessionStorePathCore(cfg.session?.store, { agentId: normalizedAgentId });
     const sqlitePath = resolveSqliteTargetFromSessionStorePath(storePath, {
       agentId: storeAgentId,
     }).path;
