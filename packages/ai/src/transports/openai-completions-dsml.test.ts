@@ -386,6 +386,59 @@ describe("openai completions DSML", () => {
     expect(output.content.filter((block) => block.type === "toolCall")).toEqual([]);
   });
 
+  it("does not dispatch a tool when an invocation close delimiter differs from its open", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    // Doubled-bar wrapper and invoke open, single-bar invoke close. Accepting the
+    // mismatch would let malformed provider text cross into tool execution.
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name="read">{"path":"/tmp/mismatched.md"}</｜DSML｜invoke></｜｜DSML｜｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.content.filter((block) => block.type === "toolCall")).toEqual([]);
+    expect(output.stopReason).toBe("stop");
+  });
+
+  it("keeps scanning the invoke body when a close delimiter does not match its open", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    // Scanner-level invariant. Treating the single-bar close as this invoke's end
+    // would return the scanner to outer mode early, so the following wrapper would
+    // read as a nested open and abort the stream. Staying in the invoke body keeps
+    // the malformed block unterminated instead.
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name="read">body</｜DSML｜invoke><｜｜DSML｜｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.content.filter((block) => block.type === "toolCall")).toEqual([]);
+  });
+
   it("rejects an oversized DeepSeek DSML block when the crossing chunk contains its close", async () => {
     const model = createDeepSeekCompletionsModel();
     const output = createAssistantOutput(model);
