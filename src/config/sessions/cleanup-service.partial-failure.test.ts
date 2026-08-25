@@ -5,6 +5,7 @@ import { closeOpenClawAgentDatabasesForTest } from "../../state/openclaw-agent-d
 
 const partialTestMock = vi.hoisted(() => ({
   failPathFragment: null as string | null,
+  postLifecycleFailPathFragment: null as string | null,
 }));
 
 vi.mock("./session-accessor.js", async (importOriginal) => {
@@ -20,6 +21,15 @@ vi.mock("./session-accessor.js", async (importOriginal) => {
       }
       return actual.applySessionEntryLifecycleMutation(params);
     }),
+    enforceSqliteSessionHistoryDiskBudget: vi.fn(async (params) => {
+      if (
+        partialTestMock.postLifecycleFailPathFragment &&
+        params.storePath.includes(partialTestMock.postLifecycleFailPathFragment)
+      ) {
+        throw new Error(`Injected post-lifecycle disk budget failure for ${params.storePath}`);
+      }
+      return actual.enforceSqliteSessionHistoryDiskBudget(params);
+    }),
   };
 });
 
@@ -31,6 +41,7 @@ const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 describe("sessions cleanup partial failure", () => {
   afterEach(() => {
     partialTestMock.failPathFragment = null;
+    partialTestMock.postLifecycleFailPathFragment = null;
     closeOpenClawAgentDatabasesForTest();
   });
 
@@ -76,6 +87,42 @@ describe("sessions cleanup partial failure", () => {
         expect(error.appliedSummaries).toHaveLength(1);
         expect(error.appliedSummaries[0]?.agentId).toBe("main");
         expect(error.failingTarget.agentId).toBe("work");
+      }
+    }
+  });
+
+  it("retains completed summaries when a post-lifecycle fault occurs on a store target", async () => {
+    const rootDir = tempDirs.make("openclaw-cleanup-post-lifecycle-");
+    const target1StorePath = path.join(rootDir, "agents", "main", "sessions", "sessions.json");
+    const target2StorePath = path.join(rootDir, "agents", "work", "sessions", "sessions.json");
+
+    await replaceSessionEntry(
+      { sessionId: "s1", sessionKey: "agent:main:s1", storePath: target1StorePath },
+      { sessionId: "s1", updatedAt: Date.now() - 100_000_000 },
+    );
+    await replaceSessionEntry(
+      { sessionId: "s2", sessionKey: "agent:work:s2", storePath: target2StorePath },
+      { sessionId: "s2", updatedAt: Date.now() - 100_000_000 },
+    );
+
+    partialTestMock.postLifecycleFailPathFragment = "/work/";
+
+    try {
+      await runSessionsCleanup({
+        cfg: {},
+        opts: { enforce: true },
+        targets: [
+          { agentId: "main", storePath: target1StorePath },
+          { agentId: "work", storePath: target2StorePath },
+        ],
+      });
+    } catch (error) {
+      expect(error).toBeInstanceOf(SessionsCleanupPartialError);
+      if (error instanceof SessionsCleanupPartialError) {
+        expect(error.appliedSummaries).toHaveLength(1);
+        expect(error.appliedSummaries[0]?.agentId).toBe("main");
+        expect(error.failingTarget.agentId).toBe("work");
+        expect(error.message).toContain("Injected post-lifecycle disk budget failure");
       }
     }
   });
