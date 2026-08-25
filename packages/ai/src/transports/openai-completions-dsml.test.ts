@@ -439,6 +439,32 @@ describe("openai completions DSML", () => {
     expect(output.content.filter((block) => block.type === "toolCall")).toEqual([]);
   });
 
+  it("does not end a filtered DSML block on a foreign close delimiter", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    // Doubled-bar open, single-bar close. Accepting the mismatch ends the filtered
+    // block early and emits the rest of the markup as visible assistant text.
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              "before <｜｜DSML｜｜tool_use_error>body</｜DSML｜tool_use_error> after</｜｜DSML｜｜tool_use_error> tail",
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(JSON.stringify(output.content)).not.toContain("DSML");
+    expect(JSON.stringify(events)).not.toContain("DSML");
+  });
+
   it("rejects an oversized DeepSeek DSML block when the crossing chunk contains its close", async () => {
     const model = createDeepSeekCompletionsModel();
     const output = createAssistantOutput(model);
