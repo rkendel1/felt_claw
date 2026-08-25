@@ -341,8 +341,8 @@ async function applySingleStoreCleanup(params: {
     removals,
     activeSessionKey: opts.activeKey,
     maintenanceOverride: { ...maintenance, mode },
+    onLifecycleCommitted: params.onLifecycleCommitted,
   });
-  params.onLifecycleCommitted?.();
   const postApplyStore = loadCleanupSessionStore(target, { createIfMissing: true });
   const appliedUnreferencedArtifacts =
     mode === "warn"

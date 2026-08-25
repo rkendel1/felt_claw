@@ -42,6 +42,24 @@ vi.mock("./session-history-eviction.js", async (importOriginal) => {
   };
 });
 
+vi.mock("./session-accessor.sqlite-archive-store.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./session-accessor.sqlite-archive-store.js")>();
+  return {
+    ...actual,
+    publishSessionStateArchives: vi.fn(async (scope, archives) => {
+      if (
+        partialTestMock.postLifecycleFailPathFragment &&
+        path
+          .normalize(scope.path)
+          .includes(path.normalize(partialTestMock.postLifecycleFailPathFragment))
+      ) {
+        throw new Error(`Injected archive publication failure for ${scope.path}`);
+      }
+      return actual.publishSessionStateArchives(scope, archives);
+    }),
+  };
+});
+
 import {
   runSessionsCleanup,
   serializeSessionCleanupResult,

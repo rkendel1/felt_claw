@@ -234,6 +234,8 @@ export async function applySessionEntryLifecycleMutation(params: {
     nowMs?: number;
   };
   captureArtifactCleanupError?: boolean;
+  /** Callback fired immediately after the SQLite transaction commits, before archive publication. */
+  onLifecycleCommitted?: () => void;
   /** Doctor-only bypass while exact malformed rows are removed in the same transaction. */
   allowCanonicalRepair?: boolean;
   /** Doctor-only synchronous state transfer that commits with the destination entry. */
@@ -451,6 +453,7 @@ export async function applySessionEntryLifecycleMutation(params: {
         }),
       );
     }, toDatabaseOptions(resolved));
+    params.onLifecycleCommitted?.();
     emitCommittedLifecycleIdentityMutations({ projected, removedSessionKeys });
     return { archivedTranscripts, beforeCount, maintenancePlans, removedSessionKeys };
   }
