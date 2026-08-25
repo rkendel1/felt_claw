@@ -2,21 +2,16 @@ import fs from "node:fs";
 import { normalizeAgentId, parseAgentSessionKey } from "../../routing/session-key.js";
 import { resolveOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.js";
 import type { OpenClawConfig } from "../types.openclaw.js";
-import type { SessionCleanupSummary, SessionsCleanupResult } from "./cleanup-service.js";
+import type {
+  SessionCleanupAction,
+  SessionCleanupSummary,
+  SessionsCleanupResult,
+} from "./cleanup-service.types.js";
 import { inspectTranscriptEventsSync, listSessionEntriesCore } from "./session-accessor.js";
 import { resolveSqliteTargetFromSessionStorePath } from "./session-sqlite-target.js";
 import type { ResolvedSessionMaintenanceConfig } from "./store-maintenance.js";
 import type { SessionStoreTarget } from "./targets.js";
 import type { SessionEntry } from "./types.js";
-
-export type SessionCleanupAction =
-  | "keep"
-  | "archive-dashboard"
-  | "prune-missing"
-  | "prune-model-run"
-  | "prune-stale"
-  | "cap-overflow"
-  | "retire-dm-scope";
 
 export function resolveCleanupSqlitePath(target: SessionStoreTarget): string {
   return (
@@ -40,7 +35,7 @@ export function loadCleanupSessionStore(
   );
 }
 
-export function isTranscriptMessageRole(role: unknown): boolean {
+function isTranscriptMessageRole(role: unknown): boolean {
   return (
     role === "user" ||
     role === "assistant" ||
@@ -50,10 +45,11 @@ export function isTranscriptMessageRole(role: unknown): boolean {
   );
 }
 
-export function isTranscriptMessageRecord(entry: unknown): boolean {
+function isTranscriptMessageRecord(entry: unknown): boolean {
   if (!entry || typeof entry !== "object") {
     return false;
   }
+  // SAFETY: checked typeof entry === "object" and truthiness above
   const record = entry as { message?: unknown; role?: unknown; type?: unknown };
   if (record.type === "message") {
     return true;
@@ -62,6 +58,7 @@ export function isTranscriptMessageRecord(entry: unknown): boolean {
     record.type === undefined &&
     record.message &&
     typeof record.message === "object" &&
+    // SAFETY: checked typeof record.message === "object" and truthiness
     isTranscriptMessageRole((record.message as { role?: unknown }).role)
   ) {
     return true;
@@ -113,7 +110,7 @@ export function resolveSessionCleanupAction(params: {
   return "keep";
 }
 
-export function isMainScopeStaleDirectSessionKey(params: {
+function isMainScopeStaleDirectSessionKey(params: {
   cfg: OpenClawConfig;
   targetAgentId: string;
   key: string;
@@ -190,7 +187,10 @@ export function serializeSessionCleanupResult(params: {
     }).path,
   }));
   if (summaries.length === 1 && !params.partialError) {
-    return summaries[0] ?? ({} as SessionCleanupSummary);
+    const single = summaries[0];
+    if (single) {
+      return single;
+    }
   }
   return {
     allAgents: true,
