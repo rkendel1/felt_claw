@@ -440,12 +440,23 @@ synonyms for ring zero.
 Codex loads `AGENTS.md` files through native project-document discovery. For
 normal app-server threads, OpenClaw raises Codex's aggregate root-to-working-
 directory budget from the upstream 32 KiB default to a bounded 128 KiB so later
-scoped instructions are not silently clipped. Ordinary conversation tool-policy
-restrictions preserve that budget because project instructions are context, not
-tool authority. Their isolated native environment cannot read workspace files,
-so OpenClaw supplies the bounded workspace `AGENTS.md` snapshot as thread-level
-developer instructions. Lightweight, ring-zero, message-only, and tool-disabled
-internal turns set the native project-document budget to zero instead.
+scoped instructions are not silently clipped. On an ordinary same-workspace
+thread, Codex discovers the root file itself and OpenClaw sends only a short
+thread-level developer directive that applies the natively loaded root at
+developer authority, so the root body is not sent twice. The first eligible
+ordinary turn also freezes the bounded root snapshot in the thread binding. If
+native discovery later cannot supply that root, including after the file is
+removed or execution moves to another workspace, OpenClaw replays the frozen
+snapshot instead.
+
+Ordinary conversation tool-policy restrictions preserve the native project-
+document budget because project instructions are context, not tool authority.
+Their isolated native environment cannot read workspace files, so OpenClaw
+supplies the bounded workspace `AGENTS.md` snapshot as thread-level developer
+instructions. Codex continues to discover project-local and nested `AGENTS.md`
+files independently. Lightweight, ring-zero, message-only, and tool-disabled
+internal turns suppress both fresh and persisted workspace instructions and set
+the native project-document budget to zero instead.
 
 This byte budget is separate from the character-based workspace bootstrap
 limits configured through `agents.defaults.bootstrapMaxChars` and
