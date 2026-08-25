@@ -66,6 +66,8 @@ type OutboundSendContext = {
   executionIdentityToken?: ExecutionIdentityAdmissionToken;
   inboundEventKind?: InboundEventKind;
   gateway?: MessageActionGateway;
+  /** Return core delivery failures to the caller instead of throwing them. */
+  returnFailureResult?: boolean;
   toolContext?: ChannelThreadingToolContext;
   deps?: OutboundSendDeps;
   dryRun: boolean;
@@ -188,6 +190,7 @@ async function sendCoreMessage(params: {
     preparedMessageId: params.ctx.preparedMessageId,
     preparedPlugin: params.ctx.plugin,
     gatewayOwnedDelivery: params.ctx.gatewayOwnedDelivery,
+    returnFailureResult: params.ctx.returnFailureResult,
     deliveryIntentId: params.ctx.deliveryIntentId,
     deliveryCompletion: params.ctx.deliveryCompletion,
     deliveryRetryOwner: params.ctx.deliveryRetryOwner,
