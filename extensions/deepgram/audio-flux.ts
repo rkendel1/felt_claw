@@ -12,9 +12,9 @@ import type {
 import { requireTranscriptionText } from "openclaw/plugin-sdk/provider-http";
 import { asOptionalRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import WebSocket from "ws";
-import { DEFAULT_DEEPGRAM_AUDIO_BASE_URL } from "./audio.js";
+import { DEFAULT_DEEPGRAM_AUDIO_BASE_URL } from "./audio-constants.js";
 
-export const DEEPGRAM_FLUX_SAMPLE_RATE = 16_000;
+const DEEPGRAM_FLUX_SAMPLE_RATE = 16_000;
 const FLUX_AUDIO_CHUNK_BYTES = 8_192;
 const FLUX_MAX_DECODED_AUDIO_BYTES = 256 * 1024 * 1024;
 
@@ -26,6 +26,8 @@ const FLUX_QUERY_ALLOWLIST = new Set([
   "eager_eot_threshold",
   "eot_timeout_ms",
   "keyterm",
+  "language_hint",
+  "redact",
   "tag",
   "mip_opt_out",
 ]);
@@ -36,7 +38,13 @@ export function isDeepgramFluxModel(model?: string): boolean {
 }
 
 /** Decodes any ffmpeg-readable audio buffer to raw 16 kHz mono s16le PCM. */
-export async function decodeAudioToLinear16Pcm(buffer: Buffer): Promise<Buffer> {
+async function decodeAudioToLinear16Pcm(
+  buffer: Buffer,
+  options: { signal?: AbortSignal; timeoutMs: number },
+): Promise<Buffer> {
+  if (options.signal?.aborted) {
+    throw new Error("Audio transcription aborted");
+  }
   return await new Promise<Buffer>((resolve, reject) => {
     const child = spawn(
       "ffmpeg",
@@ -62,35 +70,57 @@ export async function decodeAudioToLinear16Pcm(buffer: Buffer): Promise<Buffer> 
     const stderr: Buffer[] = [];
     let stdoutBytes = 0;
     let settled = false;
-    const fail = (error: Error) => {
-      if (settled) {
+    let pendingError: Error | undefined;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+    const terminate = (error: Error) => {
+      if (settled || pendingError) {
         return;
       }
-      settled = true;
+      pendingError = error;
       child.kill("SIGKILL");
-      reject(error);
     };
+    const onAbort = () => {
+      terminate(new Error("Audio transcription aborted"));
+    };
+    const timer = setTimeout(
+      () => terminate(new Error("Audio transcription failed: Deepgram Flux timeout")),
+      Math.max(1, options.timeoutMs),
+    );
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
     child.stdout.on("data", (chunk: Buffer) => {
+      if (pendingError) {
+        return;
+      }
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > FLUX_MAX_DECODED_AUDIO_BYTES) {
-        fail(new Error("Audio transcription failed: decoded audio exceeds size limit"));
+        terminate(new Error("Audio transcription failed: decoded audio exceeds size limit"));
         return;
       }
       stdout.push(chunk);
     });
     child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
     child.on("error", (error) => {
-      fail(
-        error && (error as NodeJS.ErrnoException).code === "ENOENT"
+      const code = "code" in error ? error.code : undefined;
+      pendingError ??=
+        code === "ENOENT"
           ? new Error("Audio transcription failed: ffmpeg is required for Deepgram Flux models")
-          : error,
-      );
+          : error;
     });
     child.on("close", (code) => {
       if (settled) {
         return;
       }
       settled = true;
+      cleanup();
+      if (pendingError) {
+        reject(pendingError);
+        return;
+      }
       if (code !== 0) {
         const detail = Buffer.concat(stderr).toString("utf8").trim();
         reject(
@@ -102,15 +132,58 @@ export async function decodeAudioToLinear16Pcm(buffer: Buffer): Promise<Buffer> 
       }
       resolve(Buffer.concat(stdout));
     });
-    child.stdin.on("error", () => {
-      // ffmpeg may close stdin early once it has the container header; the
-      // close handler reports the real outcome.
+    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EPIPE") {
+        terminate(error);
+      }
     });
     child.stdin.end(buffer);
   });
 }
 
-export function buildDeepgramFluxWsUrl(params: {
+async function decodeWithDeadline(params: {
+  buffer: Buffer;
+  decodePcm: (buffer: Buffer) => Promise<Buffer>;
+  signal?: AbortSignal;
+  timeoutMs: number;
+}): Promise<Buffer> {
+  return await new Promise<Buffer>((resolve, reject) => {
+    let settled = false;
+    const finish = (outcome: { value?: Buffer; error?: unknown }) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      params.signal?.removeEventListener("abort", onAbort);
+      if (outcome.error !== undefined) {
+        reject(
+          outcome.error instanceof Error
+            ? outcome.error
+            : new Error("Audio transcription failed while decoding audio", {
+                cause: outcome.error,
+              }),
+        );
+      } else {
+        resolve(outcome.value ?? Buffer.alloc(0));
+      }
+    };
+    const onAbort = () => finish({ error: new Error("Audio transcription aborted") });
+    const timer = setTimeout(
+      () => finish({ error: new Error("Audio transcription failed: Deepgram Flux timeout") }),
+      Math.max(1, params.timeoutMs),
+    );
+    params.signal?.addEventListener("abort", onAbort, { once: true });
+    void Promise.resolve()
+      .then(() => params.decodePcm(params.buffer))
+      .then(
+        (value) => finish({ value }),
+        (error: unknown) => finish({ error }),
+      );
+  });
+}
+
+function buildDeepgramFluxWsUrl(params: {
   baseUrl?: string;
   model: string;
   query?: Record<string, string | number | boolean>;
@@ -168,10 +241,31 @@ function readFluxErrorDetail(event: FluxTurnEvent): string {
   return detail ?? "Deepgram Flux transcription error";
 }
 
-export type DeepgramFluxSocketFactory = (url: string, headers: Record<string, string>) => WebSocket;
+type DeepgramFluxSocketFactory = (url: string, headers: Record<string, string>) => WebSocket;
 
 const defaultSocketFactory: DeepgramFluxSocketFactory = (url, headers) =>
   new WebSocket(url, { headers });
+
+async function sendFluxFrame(
+  socket: WebSocket,
+  data: Buffer | string,
+  onSent?: () => void,
+): Promise<void> {
+  return await new Promise<void>((resolve, reject) => {
+    try {
+      socket.send(data, (error) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        onSent?.();
+        resolve();
+      });
+    } catch (error) {
+      reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
+}
 
 export async function transcribeDeepgramFluxAudio(
   params: AudioTranscriptionRequest & {
@@ -183,10 +277,25 @@ export async function transcribeDeepgramFluxAudio(
   if (!model) {
     throw new Error("Deepgram Flux transcription requires a model id");
   }
-  const decodePcm = params.decodePcm ?? decodeAudioToLinear16Pcm;
-  const pcm = await decodePcm(params.buffer);
+  if (params.signal?.aborted) {
+    throw new Error("Audio transcription aborted");
+  }
+  const timeoutMs = Math.max(1, params.timeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  const pcm = params.decodePcm
+    ? await decodeWithDeadline({
+        buffer: params.buffer,
+        decodePcm: params.decodePcm,
+        signal: params.signal,
+        timeoutMs,
+      })
+    : await decodeAudioToLinear16Pcm(params.buffer, { signal: params.signal, timeoutMs });
   if (pcm.byteLength === 0) {
     throw new Error("Audio transcription failed: decoded audio is empty");
+  }
+  const remainingTimeoutMs = deadline - Date.now();
+  if (remainingTimeoutMs <= 0) {
+    throw new Error("Audio transcription failed: Deepgram Flux timeout");
   }
   const url = buildDeepgramFluxWsUrl({
     baseUrl: params.baseUrl,
@@ -201,10 +310,13 @@ export async function transcribeDeepgramFluxAudio(
 
   const createSocket = params.createSocket ?? defaultSocketFactory;
   const transcript = await new Promise<string>((resolve, reject) => {
+    // oxlint-disable-next-line no-warning-comments -- architectural seam is intentionally deferred
+    // TODO(review): route request proxy/TLS overrides through a plugin-sdk WebSocket seam
     const socket = createSocket(url, headers);
     const finalizedTurns: string[] = [];
     let lastPartial = "";
     let settled = false;
+    let closeStreamSent = false;
 
     const settle = (outcome: { text?: string; error?: Error }) => {
       if (settled) {
@@ -215,9 +327,7 @@ export async function transcribeDeepgramFluxAudio(
       params.signal?.removeEventListener("abort", onAbort);
       try {
         socket.terminate();
-      } catch {
-        // Socket may already be closed.
-      }
+      } catch {}
       if (outcome.error) {
         reject(outcome.error);
       } else {
@@ -225,12 +335,9 @@ export async function transcribeDeepgramFluxAudio(
       }
     };
 
-    const timer = setTimeout(
-      () => {
-        settle({ error: new Error("Audio transcription failed: Deepgram Flux timeout") });
-      },
-      Math.max(1, params.timeoutMs),
-    );
+    const timer = setTimeout(() => {
+      settle({ error: new Error("Audio transcription failed: Deepgram Flux timeout") });
+    }, remainingTimeoutMs);
 
     const onAbort = () => {
       settle({ error: new Error("Audio transcription aborted") });
@@ -253,17 +360,38 @@ export async function transcribeDeepgramFluxAudio(
     };
 
     socket.on("open", () => {
-      for (let offset = 0; offset < pcm.byteLength; offset += FLUX_AUDIO_CHUNK_BYTES) {
-        socket.send(pcm.subarray(offset, offset + FLUX_AUDIO_CHUNK_BYTES));
-      }
-      socket.send(JSON.stringify({ type: "CloseStream" }));
+      void (async () => {
+        try {
+          for (let offset = 0; offset < pcm.byteLength; offset += FLUX_AUDIO_CHUNK_BYTES) {
+            await sendFluxFrame(socket, pcm.subarray(offset, offset + FLUX_AUDIO_CHUNK_BYTES));
+            if (settled) {
+              return;
+            }
+          }
+          await sendFluxFrame(socket, JSON.stringify({ type: "CloseStream" }), () => {
+            closeStreamSent = true;
+          });
+        } catch (error) {
+          settle({
+            error: new Error(
+              `Audio transcription failed: ${error instanceof Error ? error.message : String(error)}`,
+            ),
+          });
+        }
+      })();
     });
 
     socket.on("message", (data) => {
       let event: FluxTurnEvent;
       try {
-        event = JSON.parse(data.toString()) as FluxTurnEvent;
+        const bytes = Array.isArray(data)
+          ? Buffer.concat(data)
+          : Buffer.isBuffer(data)
+            ? data
+            : Buffer.from(new Uint8Array(data));
+        event = JSON.parse(bytes.toString("utf8"));
       } catch {
+        settle({ error: new Error("Audio transcription failed: malformed JSON response") });
         return;
       }
       if (event.type === "Error" || event.type === "error") {
@@ -291,7 +419,24 @@ export async function transcribeDeepgramFluxAudio(
       });
     });
 
-    socket.on("close", () => {
+    socket.on("close", (code, reason) => {
+      if (!closeStreamSent) {
+        settle({
+          error: new Error(
+            "Audio transcription failed: Deepgram Flux WebSocket closed before CloseStream flush completed",
+          ),
+        });
+        return;
+      }
+      if (code !== 1000) {
+        const detail = reason.toString().trim();
+        settle({
+          error: new Error(
+            `Audio transcription failed: Deepgram Flux WebSocket closed abnormally (code ${code}${detail ? `: ${detail}` : ""})`,
+          ),
+        });
+        return;
+      }
       settle({ text: joinedTranscript() });
     });
   });
