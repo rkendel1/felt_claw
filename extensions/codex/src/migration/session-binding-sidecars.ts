@@ -559,8 +559,12 @@ async function migrateSource(
         if (!normalized) {
           return { warning: `canonical plugin state is invalid at ${key}` };
         }
-        if (isDeepStrictEqual(parsed, normalized)) {
-          return { value: parsed };
+        const normalizedParsed = readStoredCodexAppServerBinding(normalized);
+        if (!normalizedParsed) {
+          return { warning: `canonical plugin state is invalid at ${key}` };
+        }
+        if (isDeepStrictEqual(current, normalized)) {
+          return { value: normalized };
         }
         if (parsed.lease && parsed.lease.expiresAt > Date.now()) {
           return { warning: `canonical plugin state is leased at ${key}` };
@@ -577,7 +581,7 @@ async function migrateSource(
           return normalized;
         });
         const persisted = readStoredCodexAppServerBinding(await store.lookup(key));
-        if (!persisted || !isDeepStrictEqual(persisted, normalized)) {
+        if (!persisted || !isDeepStrictEqual(persisted, normalizedParsed)) {
           return { warning: `canonical plugin state changed at ${key}` };
         }
         importedKeys++;
@@ -612,16 +616,17 @@ async function migrateSource(
       const entries = [...conversationEntries, ...(sessionEntry ? [sessionEntry] : [])];
       const hasExpected = (value: MigratedBindingRow | undefined, target: MigratedBindingRow) => {
         const parsed = readStoredCodexAppServerBinding(value);
-        if (!parsed) {
+        const targetParsed = readStoredCodexAppServerBinding(target);
+        if (!parsed || !targetParsed) {
           return false;
         }
-        return target.state === "cleared"
+        return targetParsed.state === "cleared"
           ? parsed.state === "cleared" &&
-              parsed.sessionId === target.sessionId &&
-              parsed.retired === target.retired
+              parsed.sessionId === targetParsed.sessionId &&
+              parsed.retired === targetParsed.retired
           : parsed.state === "active" &&
-              parsed.sessionId === target.sessionId &&
-              isDeepStrictEqual(parsed.binding, target.binding);
+              parsed.sessionId === targetParsed.sessionId &&
+              isDeepStrictEqual(parsed.binding, targetParsed.binding);
       };
       for (const entry of entries) {
         const current = await store.lookup(entry.key);

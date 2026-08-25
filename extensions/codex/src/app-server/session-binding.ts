@@ -26,6 +26,11 @@ const CODEX_APP_SERVER_NATIVE_AUTH_PROVIDER = "openai";
 const PUBLIC_OPENAI_MODEL_PROVIDER = "openai";
 const BINDING_LEASE_RETRY_INTERVAL_MS = 1_000;
 const BOUNDED_BINDING_FINGERPRINT_PATTERN = /^sha256:[a-f0-9]{64}$/i;
+// Current main preserves nonblank strings but drops null from this field when
+// rewriting a binding. An HTML comment keeps the empty capture state inert and
+// round-trippable through a temporary downlevel reopen.
+const EMPTY_AGENT_WORKSPACE_INSTRUCTIONS_STORAGE_MARKER =
+  "<!-- openclaw:agent-workspace-instructions:captured-empty:v1 -->";
 
 export {
   CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
@@ -347,6 +352,47 @@ export type CodexAppServerThreadBinding = z.infer<typeof threadBindingSchema>;
 /** Persisted source snapshot and orphan-cleanup state for a supervised native branch. */
 export type CodexAppServerPendingSupervisionBranch = z.infer<typeof pendingSupervisionBranchSchema>;
 
+function decodeStoredThreadBinding(value: unknown): unknown {
+  const record = asOptionalRecord(value);
+  if (!record) {
+    return value;
+  }
+  const instructions = record.agentWorkspaceDeveloperInstructions;
+  if (instructions === EMPTY_AGENT_WORKSPACE_INSTRUCTIONS_STORAGE_MARKER) {
+    return { ...record, agentWorkspaceDeveloperInstructions: null };
+  }
+  const escapedPrefix =
+    EMPTY_AGENT_WORKSPACE_INSTRUCTIONS_STORAGE_MARKER +
+    EMPTY_AGENT_WORKSPACE_INSTRUCTIONS_STORAGE_MARKER;
+  return typeof instructions === "string" && instructions.startsWith(escapedPrefix)
+    ? {
+        ...record,
+        agentWorkspaceDeveloperInstructions: instructions.slice(
+          EMPTY_AGENT_WORKSPACE_INSTRUCTIONS_STORAGE_MARKER.length,
+        ),
+      }
+    : value;
+}
+
+function encodeThreadBindingForStorage(
+  binding: CodexAppServerThreadBinding,
+): CodexAppServerThreadBinding {
+  const instructions = binding.agentWorkspaceDeveloperInstructions;
+  if (instructions === null) {
+    return {
+      ...binding,
+      agentWorkspaceDeveloperInstructions: EMPTY_AGENT_WORKSPACE_INSTRUCTIONS_STORAGE_MARKER,
+    };
+  }
+  return instructions?.startsWith(EMPTY_AGENT_WORKSPACE_INSTRUCTIONS_STORAGE_MARKER)
+    ? {
+        ...binding,
+        agentWorkspaceDeveloperInstructions:
+          EMPTY_AGENT_WORKSPACE_INSTRUCTIONS_STORAGE_MARKER + instructions,
+      }
+    : binding;
+}
+
 export class CodexSupervisionBindingReplacementError extends Error {
   constructor(threadId: string, operation: string) {
     super(
@@ -432,7 +478,7 @@ const storedBindingSchema = z.discriminatedUnion("state", [
   z.object({
     version: z.literal(1),
     state: z.literal("active"),
-    binding: threadBindingSchema,
+    binding: z.preprocess(decodeStoredThreadBinding, threadBindingSchema),
     sessionId: storedSessionIdSchema,
     lease: bindingLeaseSchema.optional().catch(undefined),
   }),
@@ -448,6 +494,16 @@ const storedBindingSchema = z.discriminatedUnion("state", [
 // Session-key rows survive transcript/session-id rotation. The stored physical
 // id fences delayed lifecycle cleanup so an old generation cannot clear its successor.
 export type StoredCodexAppServerBinding = z.infer<typeof storedBindingSchema>;
+
+function encodeStoredBindingForStorage(
+  stored: StoredCodexAppServerBinding | undefined,
+): StoredCodexAppServerBinding | undefined {
+  if (!stored || stored.state !== "active") {
+    return stored;
+  }
+  const binding = encodeThreadBindingForStorage(stored.binding);
+  return binding === stored.binding ? stored : { ...stored, binding };
+}
 
 export function hashCodexAppServerBindingFingerprint(canonical: string): string {
   return `sha256:${createHash("sha256").update(canonical).digest("hex")}`;
@@ -493,12 +549,12 @@ export function normalizeStoredCodexAppServerBindingFingerprints(
 ): StoredCodexAppServerBinding | undefined {
   const stored = readStoredCodexAppServerBinding(value);
   if (!stored || stored.state !== "active") {
-    return stored;
+    return encodeStoredBindingForStorage(stored);
   }
   const binding = normalizeLegacyBindingFingerprints(stored.binding);
-  return binding === stored.binding
-    ? stored
-    : readStoredCodexAppServerBinding({ ...stored, binding });
+  return encodeStoredBindingForStorage(
+    binding === stored.binding ? stored : readStoredCodexAppServerBinding({ ...stored, binding }),
+  );
 }
 
 /** Encodes a migrated sidecar binding as one canonical plugin-state row. */
@@ -543,7 +599,7 @@ export function createStoredCodexAppServerBinding(
     ? {
         version: 1,
         state: "active",
-        binding: stripUndefinedBinding(binding),
+        binding: encodeThreadBindingForStorage(stripUndefinedBinding(binding)),
       }
     : undefined;
 }
@@ -740,10 +796,10 @@ export function createCodexAppServerBindingStore(
           return undefined;
         }
         renewed = true;
-        return {
+        return encodeStoredBindingForStorage({
           ...current,
           lease: { token: owner.token, expiresAt: now + BINDING_LEASE_STALE_MS },
-        };
+        });
       });
       if (!renewed || !stored) {
         owner.failure = bindingLeaseLostError(key);
@@ -796,7 +852,7 @@ export function createCodexAppServerBindingStore(
           }
           const applied = apply(current, ownedToken);
           result = applied.result;
-          return applied.next;
+          return encodeStoredBindingForStorage(applied.next);
         },
         ttlMs == null ? undefined : { ttlMs },
       );
@@ -1223,7 +1279,7 @@ export function createCodexAppServerBindingStore(
               return undefined;
             }
             const { lease: _lease, ...released } = current;
-            return released;
+            return encodeStoredBindingForStorage(released);
           };
           const releasedActive = update(key, (raw) =>
             removeOwnedLease(raw, (current) => current.state === "active"),

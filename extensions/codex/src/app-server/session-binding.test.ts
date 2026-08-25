@@ -9,6 +9,7 @@ import {
 } from "openclaw/plugin-sdk/plugin-state-test-runtime";
 import { upsertSessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import {
   bindingStoreKey,
   CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
@@ -60,6 +61,92 @@ afterEach(() => {
 });
 
 describe("Codex app-server binding store", () => {
+  it.each([
+    "<!-- openclaw:agent-workspace-instructions:captured-empty:v1 -->",
+    "<!-- openclaw:agent-workspace-instructions:captured-empty:v1 -->\nFollow this literal guidance.",
+  ])(
+    "round-trips literal workspace text that starts with the storage marker",
+    async (instructions) => {
+      const { state, values } = createStateStore();
+      const identity = {
+        kind: "session" as const,
+        agentId: "main",
+        sessionId: `session-marker-${instructions.length}`,
+      };
+      const key = bindingStoreKey(identity);
+      const store = createCodexAppServerBindingStore(state);
+
+      await store.mutate(identity, {
+        kind: "set",
+        binding: {
+          threadId: `thread-marker-${instructions.length}`,
+          cwd: "/repo",
+          agentWorkspaceDeveloperInstructions: instructions,
+        },
+      });
+
+      const raw = values.get(key);
+      expect(raw?.state).toBe("active");
+      expect(
+        raw?.state === "active" ? raw.binding.agentWorkspaceDeveloperInstructions : undefined,
+      ).not.toBe(instructions);
+      await expect(store.read(identity)).resolves.toMatchObject({
+        agentWorkspaceDeveloperInstructions: instructions,
+      });
+    },
+  );
+
+  it("preserves an intentionally empty workspace snapshot through a downlevel reopen", async () => {
+    const downlevelStoredBindingSchema = z.object({
+      version: z.literal(1),
+      state: z.literal("active"),
+      binding: z.object({
+        threadId: z.string().refine((value) => Boolean(value.trim())),
+        cwd: z.string(),
+        agentWorkspaceDeveloperInstructions: z
+          .string()
+          .refine((value) => Boolean(value.trim()))
+          .optional()
+          .catch(undefined),
+      }),
+      sessionId: z.string().optional(),
+    });
+    const { state, values } = createStateStore();
+    const identity = {
+      kind: "session" as const,
+      agentId: "main",
+      sessionId: "session-downlevel-reopen",
+    };
+    const key = bindingStoreKey(identity);
+    const currentStore = createCodexAppServerBindingStore(state);
+
+    await currentStore.mutate(identity, {
+      kind: "set",
+      binding: {
+        threadId: "thread-downlevel-reopen",
+        cwd: "/repo-before-downgrade",
+        agentWorkspaceDeveloperInstructions: null,
+      },
+    });
+
+    const currentRaw = values.get(key);
+    const downlevelRead = downlevelStoredBindingSchema.parse(currentRaw);
+    expect(downlevelRead.binding.agentWorkspaceDeveloperInstructions).toEqual(expect.any(String));
+
+    const downlevelWrite = downlevelStoredBindingSchema.parse({
+      ...downlevelRead,
+      binding: { ...downlevelRead.binding, cwd: "/repo-after-downgrade" },
+    });
+    values.set(key, downlevelWrite as StoredCodexAppServerBinding);
+
+    const reopenedCurrentStore = createCodexAppServerBindingStore(state);
+    await expect(reopenedCurrentStore.read(identity)).resolves.toMatchObject({
+      threadId: "thread-downlevel-reopen",
+      cwd: "/repo-after-downgrade",
+      agentWorkspaceDeveloperInstructions: null,
+    });
+  });
+
   it("normalizes the retired approval policy in persisted bindings", () => {
     expect(
       readCodexAppServerThreadBinding({
