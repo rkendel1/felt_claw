@@ -171,7 +171,7 @@ describe("sessions cleanup partial failure", () => {
     expect(error.appliedSummaries[0]?.agentId).toBe("main");
     expect(error.failingTarget.agentId).toBe("work");
     expect(error.lifecycleCommitted).toBe(true);
-    expect(error.message).toContain("Injected post-lifecycle disk budget failure");
+    expect(error.message).toContain("Injected archive publication failure");
 
     const serialized = serializeSessionCleanupResult({
       mode: error.mode,
