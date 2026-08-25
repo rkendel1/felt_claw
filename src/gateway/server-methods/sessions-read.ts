@@ -557,74 +557,33 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
     }
   },
   "sessions.preview": async ({ params, respond, context, client }) => {
-    if (!assertValidParams(params, validateSessionsPreviewParams, "sessions.preview", respond)) {
-      return;
-    }
-    const keys = (Array.isArray(params.keys) ? params.keys : [])
-      .map((key) => normalizeOptionalString(key ?? ""))
-      .filter((key): key is string => Boolean(key))
-      .slice(0, 64);
+    if (!assertValidParams(params, validateSessionsPreviewParams, "sessions.preview", respond)) { return; }
+    const keys = (Array.isArray(params.keys) ? params.keys : []).map((key) => normalizeOptionalString(key ?? "")).filter((key): key is string => Boolean(key)).slice(0, 64);
     const limit = params.limit ?? 12;
     const maxChars = params.maxChars ?? 240;
-
-    if (keys.length === 0) {
-      respond(true, { ts: Date.now(), previews: [] } satisfies SessionsPreviewResult, undefined);
-      return;
-    }
+    if (keys.length === 0) { respond(true, { ts: Date.now(), previews: [] } satisfies SessionsPreviewResult, undefined); return; }
 
     const cfg = context.getRuntimeConfig();
-    const roleVisibilityFilter = hasOperatorBoundary(client, cfg)
-      ? createSessionListEntryFilter({ client, cfg })
-      : undefined;
+    const roleVisibilityFilter = hasOperatorBoundary(client, cfg) ? createSessionListEntryFilter({ client, cfg }) : undefined;
     const storeCache = new Map<string, Record<string, SessionEntry>>();
     const previews: SessionsPreviewEntry[] = [];
 
     for (const key of keys) {
-      if (previews.length > 0) {
-        await yieldToEventLoop();
-      }
+      if (previews.length > 0) { await yieldToEventLoop(); }
       const requestedAgent = resolveRequestedGlobalAgentId(cfg, key);
-      if (!requestedAgent.ok) {
-        respond(false, undefined, requestedAgent.error);
-        return;
-      }
+      if (!requestedAgent.ok) { respond(false, undefined, requestedAgent.error); return; }
       try {
-        const cachedStoreTarget = resolveGatewaySessionStoreTargetWithStore({
-          cfg,
-          key,
-          agentId: requestedAgent.agentId,
-        });
+        const cachedStoreTarget = resolveGatewaySessionStoreTargetWithStore({ cfg, key, agentId: requestedAgent.agentId });
         const storeCacheKey = `${cachedStoreTarget.agentId}\u0000${cachedStoreTarget.storePath}`;
         const store = storeCache.get(storeCacheKey) ?? cachedStoreTarget.store;
         storeCache.set(storeCacheKey, store);
-        const target = resolveGatewaySessionStoreTarget({
-          cfg,
-          key,
-          agentId: requestedAgent.agentId,
-          store,
-        });
+        const target = resolveGatewaySessionStoreTarget({ cfg, key, agentId: requestedAgent.agentId, store });
         const entry = resolveCanonicalSessionEntryFromStoreKeys(store, target.storeKeys);
-        if (!entry?.sessionId || roleVisibilityFilter?.(target.canonicalKey, entry) === false) {
-          previews.push({ key, status: "missing", items: [] });
-          continue;
-        }
-        const items = readSessionPreviewItemsFromTranscript(
-          {
-            agentId: target.agentId,
-            sessionEntry: entry,
-            sessionId: entry.sessionId,
-            sessionKey: target.canonicalKey,
-            storePath: target.storePath,
-          },
-          limit,
-          maxChars,
-        );
+        if (!entry?.sessionId || roleVisibilityFilter?.(target.canonicalKey, entry) === false) { previews.push({ key, status: "missing", items: [] }); continue; }
+        const items = readSessionPreviewItemsFromTranscript({ agentId: target.agentId, sessionEntry: entry, sessionId: entry.sessionId, sessionKey: target.canonicalKey, storePath: target.storePath }, limit, maxChars);
         previews.push({ key, status: items.length > 0 ? "ok" : "empty", items });
-      } catch {
-        previews.push({ key, status: "error", items: [] });
-      }
+      } catch { previews.push({ key, status: "error", items: [] }); }
     }
-
     respond(true, { ts: Date.now(), previews } satisfies SessionsPreviewResult, undefined);
   },
   "sessions.describe": ({ params, respond, context }) => {

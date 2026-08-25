@@ -21,6 +21,13 @@ vi.mock("./session-accessor.js", async (importOriginal) => {
       }
       return actual.applySessionEntryLifecycleMutation(params);
     }),
+  };
+});
+
+vi.mock("./session-history-eviction.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./session-history-eviction.js")>();
+  return {
+    ...actual,
     enforceSqliteSessionHistoryDiskBudget: vi.fn(async (params) => {
       if (
         partialTestMock.postLifecycleFailPathFragment &&
@@ -65,6 +72,7 @@ describe("sessions cleanup partial failure", () => {
 
     partialTestMock.failPathFragment = "/work/";
 
+    let caughtError: unknown;
     try {
       await runSessionsCleanup({
         cfg: {},
@@ -75,35 +83,36 @@ describe("sessions cleanup partial failure", () => {
         ],
       });
     } catch (error) {
-      expect(error).toBeInstanceOf(SessionsCleanupPartialError);
-      if (error instanceof SessionsCleanupPartialError) {
-        expect(error.appliedSummaries).toHaveLength(1);
-        expect(error.appliedSummaries[0]?.agentId).toBe("main");
-        expect(error.failingTarget.agentId).toBe("work");
-        expect(error.lifecycleCommitted).toBe(false);
-
-        const serialized = serializeSessionCleanupResult({
-          mode: error.mode,
-          dryRun: false,
-          summaries: error.appliedSummaries,
-          partialError: {
-            failingAgentId: error.failingTarget.agentId,
-            failingStorePath: error.failingTarget.storePath,
-            message: error.message,
-            lifecycleCommitted: error.lifecycleCommitted,
-          },
-        });
-        expect(serialized).toEqual(
-          expect.objectContaining({
-            allAgents: true,
-            partialError: expect.objectContaining({
-              failingAgentId: "work",
-              lifecycleCommitted: false,
-            }),
-          }),
-        );
-      }
+      caughtError = error;
     }
+
+    expect(caughtError).toBeInstanceOf(SessionsCleanupPartialError);
+    const error = caughtError as SessionsCleanupPartialError;
+    expect(error.appliedSummaries).toHaveLength(1);
+    expect(error.appliedSummaries[0]?.agentId).toBe("main");
+    expect(error.failingTarget.agentId).toBe("work");
+    expect(error.lifecycleCommitted).toBe(false);
+
+    const serialized = serializeSessionCleanupResult({
+      mode: error.mode,
+      dryRun: false,
+      summaries: error.appliedSummaries,
+      partialError: {
+        failingAgentId: error.failingTarget.agentId,
+        failingStorePath: error.failingTarget.storePath,
+        message: error.message,
+        lifecycleCommitted: error.lifecycleCommitted,
+      },
+    });
+    expect(serialized).toEqual(
+      expect.objectContaining({
+        allAgents: true,
+        partialError: expect.objectContaining({
+          failingAgentId: "work",
+          lifecycleCommitted: false,
+        }),
+      }),
+    );
   });
 
   it("retains completed summaries when a post-lifecycle fault occurs on a store target", async () => {
@@ -122,6 +131,7 @@ describe("sessions cleanup partial failure", () => {
 
     partialTestMock.postLifecycleFailPathFragment = "/work/";
 
+    let caughtError: unknown;
     try {
       await runSessionsCleanup({
         cfg: {},
@@ -132,35 +142,36 @@ describe("sessions cleanup partial failure", () => {
         ],
       });
     } catch (error) {
-      expect(error).toBeInstanceOf(SessionsCleanupPartialError);
-      if (error instanceof SessionsCleanupPartialError) {
-        expect(error.appliedSummaries).toHaveLength(1);
-        expect(error.appliedSummaries[0]?.agentId).toBe("main");
-        expect(error.failingTarget.agentId).toBe("work");
-        expect(error.lifecycleCommitted).toBe(true);
-        expect(error.message).toContain("Injected post-lifecycle disk budget failure");
-
-        const serialized = serializeSessionCleanupResult({
-          mode: error.mode,
-          dryRun: false,
-          summaries: error.appliedSummaries,
-          partialError: {
-            failingAgentId: error.failingTarget.agentId,
-            failingStorePath: error.failingTarget.storePath,
-            message: error.message,
-            lifecycleCommitted: error.lifecycleCommitted,
-          },
-        });
-        expect(serialized).toEqual(
-          expect.objectContaining({
-            allAgents: true,
-            partialError: expect.objectContaining({
-              failingAgentId: "work",
-              lifecycleCommitted: true,
-            }),
-          }),
-        );
-      }
+      caughtError = error;
     }
+
+    expect(caughtError).toBeInstanceOf(SessionsCleanupPartialError);
+    const error = caughtError as SessionsCleanupPartialError;
+    expect(error.appliedSummaries).toHaveLength(1);
+    expect(error.appliedSummaries[0]?.agentId).toBe("main");
+    expect(error.failingTarget.agentId).toBe("work");
+    expect(error.lifecycleCommitted).toBe(true);
+    expect(error.message).toContain("Injected post-lifecycle disk budget failure");
+
+    const serialized = serializeSessionCleanupResult({
+      mode: error.mode,
+      dryRun: false,
+      summaries: error.appliedSummaries,
+      partialError: {
+        failingAgentId: error.failingTarget.agentId,
+        failingStorePath: error.failingTarget.storePath,
+        message: error.message,
+        lifecycleCommitted: error.lifecycleCommitted,
+      },
+    });
+    expect(serialized).toEqual(
+      expect.objectContaining({
+        allAgents: true,
+        partialError: expect.objectContaining({
+          failingAgentId: "work",
+          lifecycleCommitted: true,
+        }),
+      }),
+    );
   });
 });

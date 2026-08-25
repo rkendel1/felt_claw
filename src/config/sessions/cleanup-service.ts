@@ -1,6 +1,3 @@
-// Session cleanup service for store entries and transcript/artifact files.
-// Supports dry-run/apply modes, stale pruning, missing transcript fixes, DM-scope retirement, and disk budgets.
-
 import fs from "node:fs";
 import path from "node:path";
 import { getLogger } from "../../logging/logger.js";
@@ -53,7 +50,6 @@ export type SessionsCleanupOptions = SessionStoreSelectionOptions & {
   fixMissing?: boolean;
   fixDmScope?: boolean;
 };
-
 type SessionCleanupAction =
   | "keep"
   | "archive-dashboard"
@@ -748,12 +744,7 @@ export async function runSessionsCleanup(params: {
     }
   }
 
-  return {
-    mode,
-    dryRun: Boolean(opts.dryRun),
-    previewResults,
-    appliedSummaries,
-  };
+  return { mode, dryRun: Boolean(opts.dryRun), previewResults, appliedSummaries };
 }
 
 /** Purge session store entries for a deleted agent (#65524). Best-effort. */
