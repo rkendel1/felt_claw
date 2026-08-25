@@ -156,8 +156,8 @@ export async function prepareCodexAttemptContext(
     ringZeroActive,
     sandboxed: sandbox?.enabled === true,
   });
-  // A thread keeps the bounded agent-workspace snapshot captured at creation.
-  // Workspace edits take effect only in the next session.
+  // Native discovery owns same-workspace roots while present. If one disappears,
+  // replay the frozen binding snapshot so resume keeps the creation-time instructions.
   const startupBinding = connection.mutable.startupBinding;
   const agentWorkspaceDeveloperInstructions =
     workspaceBootstrapContext.agentWorkspaceDeveloperInstructionsAllowed
@@ -167,7 +167,8 @@ export async function prepareCodexAttemptContext(
       : undefined;
   const currentAgentWorkspaceDeveloperInstructions =
     workspaceBootstrapContext.agentWorkspaceDeveloperInstructionsAllowed
-      ? workspaceBootstrapContext.nativeProjectDocNeedsOpenClawCarrier
+      ? workspaceBootstrapContext.nativeProjectDocNeedsOpenClawCarrier ||
+        workspaceBootstrapContext.threadDeveloperInstructions === undefined
         ? agentWorkspaceDeveloperInstructions
         : workspaceBootstrapContext.threadDeveloperInstructions
       : undefined;

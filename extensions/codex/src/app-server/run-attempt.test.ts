@@ -4092,52 +4092,63 @@ describe("runCodexAppServerAttempt", () => {
     expect(resumedInstructions).not.toContain(updatedGuidance);
   });
 
-  it("replays the frozen root after a same-workspace thread resumes cross-workspace", async () => {
-    const { sessionFile, workspaceDir: agentWorkspaceDir } = createRunPaths();
-    const executionDir = path.join(tempDir, "transition-execution-workspace");
-    const agentsPath = path.join(agentWorkspaceDir, "AGENTS.md");
-    const capturedGuidance = "Keep this root guidance across an execution-workspace transition.";
-    await fs.mkdir(agentWorkspaceDir, { recursive: true });
-    await fs.mkdir(executionDir, { recursive: true });
-    await fs.writeFile(agentsPath, capturedGuidance);
+  it.each([
+    { resumeWorkspace: "same-workspace", crossWorkspace: false },
+    { resumeWorkspace: "cross-workspace", crossWorkspace: true },
+  ])(
+    "replays the frozen root on a $resumeWorkspace resume after source deletion",
+    async ({ crossWorkspace }) => {
+      const { sessionFile, workspaceDir: agentWorkspaceDir } = createRunPaths();
+      const executionDir = path.join(tempDir, "transition-execution-workspace");
+      const agentsPath = path.join(agentWorkspaceDir, "AGENTS.md");
+      const capturedGuidance = "Keep this root guidance across an execution-workspace transition.";
+      await fs.mkdir(agentWorkspaceDir, { recursive: true });
+      await fs.mkdir(executionDir, { recursive: true });
+      await fs.writeFile(agentsPath, capturedGuidance);
 
-    const firstParams = createParams(sessionFile, agentWorkspaceDir);
-    setAgentWorkspaceForTest(firstParams, agentWorkspaceDir);
-    const firstHarness = createStartedThreadHarness();
-    const firstRun = runCodexAppServerAttempt(firstParams);
-    await firstHarness.waitForMethod("turn/start");
-    await firstHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
-    await firstRun;
+      const firstParams = createParams(sessionFile, agentWorkspaceDir);
+      setAgentWorkspaceForTest(firstParams, agentWorkspaceDir);
+      const firstHarness = createStartedThreadHarness();
+      const firstRun = runCodexAppServerAttempt(firstParams);
+      await firstHarness.waitForMethod("turn/start");
+      await firstHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+      await firstRun;
 
-    const threadStart = firstHarness.requests.find((request) => request.method === "thread/start");
-    const startDeveloperInstructions = (
-      threadStart?.params as { developerInstructions?: string } | undefined
-    )?.developerInstructions;
-    expect(startDeveloperInstructions).toContain("native project-doc discovery");
-    expect(startDeveloperInstructions).not.toContain(capturedGuidance);
-    expect(await readCodexAppServerBinding(sessionFile)).toMatchObject({
-      threadId: "thread-1",
-      agentWorkspaceDeveloperInstructions: expect.stringContaining(capturedGuidance),
-    });
+      const threadStart = firstHarness.requests.find(
+        (request) => request.method === "thread/start",
+      );
+      const startDeveloperInstructions = (
+        threadStart?.params as { developerInstructions?: string } | undefined
+      )?.developerInstructions;
+      expect(startDeveloperInstructions).toContain("native project-doc discovery");
+      expect(startDeveloperInstructions).not.toContain(capturedGuidance);
+      expect(await readCodexAppServerBinding(sessionFile)).toMatchObject({
+        threadId: "thread-1",
+        agentWorkspaceDeveloperInstructions: expect.stringContaining(capturedGuidance),
+      });
 
-    await fs.rm(agentsPath);
-    const resumeParams = createParams(sessionFile, executionDir);
-    resumeParams.bootstrapWorkspaceDir = agentWorkspaceDir;
-    setAgentWorkspaceForTest(resumeParams, agentWorkspaceDir);
-    const resumeHarness = createResumeHarness();
-    const resumedRun = runCodexAppServerAttempt(resumeParams);
-    await resumeHarness.waitForMethod("turn/start");
-    await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-2" });
-    await resumedRun;
+      await fs.rm(agentsPath);
+      const resumeParams = createParams(
+        sessionFile,
+        crossWorkspace ? executionDir : agentWorkspaceDir,
+      );
+      resumeParams.bootstrapWorkspaceDir = agentWorkspaceDir;
+      setAgentWorkspaceForTest(resumeParams, agentWorkspaceDir);
+      const resumeHarness = createResumeHarness();
+      const resumedRun = runCodexAppServerAttempt(resumeParams);
+      await resumeHarness.waitForMethod("turn/start");
+      await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-2" });
+      await resumedRun;
 
-    const threadResume = resumeHarness.requests.find(
-      (request) => request.method === "thread/resume",
-    );
-    expect(
-      (threadResume?.params as { developerInstructions?: string } | undefined)
-        ?.developerInstructions,
-    ).toContain(capturedGuidance);
-  });
+      const threadResume = resumeHarness.requests.find(
+        (request) => request.method === "thread/resume",
+      );
+      expect(
+        (threadResume?.params as { developerInstructions?: string } | undefined)
+          ?.developerInstructions,
+      ).toContain(capturedGuidance);
+    },
+  );
 
   it("keeps an empty agent instruction snapshot empty after AGENTS.md is created", async () => {
     const { sessionFile, workspaceDir } = createRunPaths();
