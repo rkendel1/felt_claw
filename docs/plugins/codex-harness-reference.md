@@ -895,10 +895,10 @@ bounded root `AGENTS.md` snapshot itself. The first eligible ordinary turn
 freezes that bounded snapshot in the thread binding, including across resume
 and supervised branch materialization. The short directive is only the current
 same-workspace transport while native discovery can supply the root; if native
-discovery later cannot, OpenClaw replays the frozen snapshot. Codex continues
-to discover project-local and nested `AGENTS.md` files independently. Ring-zero,
-lightweight, message-only, and tool-disabled internal turns suppress both fresh
-and persisted instructions.
+discovery later cannot, OpenClaw replays the frozen snapshot. On ordinary native-
+discovery-capable threads, Codex continues to discover project-local and nested
+`AGENTS.md` files independently. Ring-zero, lightweight, message-only, and tool-
+disabled internal turns suppress both fresh and persisted instructions.
 
 For OpenClaw workspace parity, local tool notes live in the `## Tools` section
 of `AGENTS.md` and normally ride Codex's native project-doc discovery. The

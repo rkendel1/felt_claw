@@ -453,10 +453,11 @@ Ordinary conversation tool-policy restrictions preserve the native project-
 document budget because project instructions are context, not tool authority.
 Their isolated native environment cannot read workspace files, so OpenClaw
 supplies the bounded workspace `AGENTS.md` snapshot as thread-level developer
-instructions. Codex continues to discover project-local and nested `AGENTS.md`
-files independently. Lightweight, ring-zero, message-only, and tool-disabled
-internal turns suppress both fresh and persisted workspace instructions and set
-the native project-document budget to zero instead.
+instructions. On ordinary native-discovery-capable threads, Codex continues to
+discover project-local and nested `AGENTS.md` files independently. Lightweight,
+ring-zero, message-only, and tool-disabled internal turns suppress both fresh
+and persisted workspace instructions and set the native project-document budget
+to zero instead.
 
 This byte budget is separate from the character-based workspace bootstrap
 limits configured through `agents.defaults.bootstrapMaxChars` and
