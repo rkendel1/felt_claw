@@ -575,7 +575,7 @@ describe("Code Mode wait, scope, and suspended runs", () => {
       .execute("code-wait-enum-binding", { runId: "no-such-run" })
       .then(
         () => "",
-        (err: Error) => err.message,
+        (err: unknown) => (err instanceof Error ? err.message : String(err)),
       );
     const processActions = (processSchema.properties.action as { enum?: string[] }).enum ?? [];
     const namedAction = /action "([^"]+)"/.exec(message)?.[1];
