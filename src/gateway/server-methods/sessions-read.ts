@@ -4,6 +4,7 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
 import {
   ErrorCodes,
   errorShape,
+  type SessionsListParams,
   validateSessionsCleanupParams,
   validateSessionsDescribeParams,
   validateSessionsListParams,
@@ -13,8 +14,13 @@ import {
 } from "../../../packages/gateway-protocol/src/index.js";
 import { listAgentIds } from "../../agents/agent-scope-config.js";
 import {
+  isPerAgentSessionStoreConfig,
+  listSessionMembershipKeys,
+  resolveExistingAgentSessionStoreTargetsSync,
+  resolveSessionStorePathCore,
   runSessionsCleanup,
   serializeSessionCleanupResult,
+  type SessionCleanupSummary,
   SessionsCleanupPartialError,
   type SessionEntry,
 } from "../../config/sessions.js";
