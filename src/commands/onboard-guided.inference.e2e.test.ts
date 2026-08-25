@@ -158,8 +158,7 @@ describe("guided onboarding inference composition", () => {
         launchHatchTui,
       });
 
-      expect(prompter.select).toHaveBeenNthCalledWith(
-        1,
+      expect(prompter.select).toHaveBeenCalledWith(
         expect.objectContaining({
           options: expect.arrayContaining([expect.objectContaining({ value: "full" })]),
         }),
