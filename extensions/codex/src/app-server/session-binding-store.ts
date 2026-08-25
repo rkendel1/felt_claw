@@ -1,5 +1,8 @@
 /** Lazy store facade that keeps binding schema/auth code off plugin startup. */
-import type { PluginStateSyncKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
+import type {
+  PluginBlobStore,
+  PluginStateSyncKeyedStore,
+} from "openclaw/plugin-sdk/plugin-state-runtime";
 import {
   createCodexManagedThreadStore,
   type CodexManagedThreadStore,
@@ -8,11 +11,30 @@ import {
 import {
   CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
   CODEX_APP_SERVER_BINDING_NAMESPACE,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_BYTES_PER_ENTRY,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_BYTES_PER_NAMESPACE,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_ENTRIES,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_NAMESPACE,
 } from "./session-binding-meta.js";
-import type { CodexAppServerBindingStore, StoredCodexAppServerBinding } from "./session-binding.js";
+import type {
+  CodexAgentWorkspaceInstructionSnapshotMetadata,
+  CodexAppServerBindingStore,
+  CodexWorkspaceInstructionSnapshotLock,
+  StoredCodexAppServerBinding,
+} from "./session-binding.js";
 
-export { CODEX_APP_SERVER_BINDING_MAX_ENTRIES, CODEX_APP_SERVER_BINDING_NAMESPACE };
-export type { StoredCodexAppServerBinding } from "./session-binding.js";
+export {
+  CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
+  CODEX_APP_SERVER_BINDING_NAMESPACE,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_BYTES_PER_ENTRY,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_BYTES_PER_NAMESPACE,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_ENTRIES,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_NAMESPACE,
+};
+export type {
+  CodexAgentWorkspaceInstructionSnapshotMetadata,
+  StoredCodexAppServerBinding,
+} from "./session-binding.js";
 
 /** Defers schema compilation and auth loading until the first binding operation. */
 export function createLazyCodexAppServerBindingStore(
@@ -24,11 +46,27 @@ export function createLazyCodexAppServerBindingStore(
     PluginStateSyncKeyedStore<StoredCodexManagedThread>,
     "entries" | "registerIfAbsent"
   >,
+  workspaceInstructionBlobs?: Pick<
+    PluginBlobStore<CodexAgentWorkspaceInstructionSnapshotMetadata>,
+    "delete" | "entries" | "lookup" | "registerIfAbsent"
+  >,
+  withWorkspaceInstructionSnapshotLock?: CodexWorkspaceInstructionSnapshotLock,
 ): CodexAppServerBindingStore {
+  if (workspaceInstructionBlobs && !withWorkspaceInstructionSnapshotLock) {
+    throw new Error("Codex workspace instruction blobs require a shared snapshot lock");
+  }
+  if (!workspaceInstructionBlobs && withWorkspaceInstructionSnapshotLock) {
+    throw new Error("Codex workspace instruction snapshot lock requires a blob store");
+  }
   let resolved: Promise<CodexAppServerBindingStore> | undefined;
   const store = () =>
     (resolved ??= import("./session-binding.js").then(({ createCodexAppServerBindingStore }) =>
-      createCodexAppServerBindingStore(state),
+      workspaceInstructionBlobs && withWorkspaceInstructionSnapshotLock
+        ? createCodexAppServerBindingStore(state, {
+            workspaceInstructionBlobs,
+            withWorkspaceInstructionSnapshotLock,
+          })
+        : createCodexAppServerBindingStore(state),
     ));
   const managedThreads: CodexManagedThreadStore | undefined = managedThreadState
     ? createCodexManagedThreadStore(managedThreadState)

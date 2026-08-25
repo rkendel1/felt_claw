@@ -18,6 +18,7 @@ import {
   isJsonObject,
 } from "./protocol.js";
 import {
+  bindingStoreKey,
   createCodexAppServerBindingStore,
   sessionBindingIdentity,
   type CodexAppServerBindingStore,
@@ -25,6 +26,7 @@ import {
 } from "./session-binding.js";
 import {
   createCodexTestBindingStateStore,
+  createCodexTestWorkspaceInstructionBlobs,
   resetCodexTestBindingStore,
   testCodexAppServerBindingStore,
 } from "./session-binding.test-helpers.js";
@@ -3388,6 +3390,181 @@ describe("Codex agent workspace instruction binding", () => {
   afterEach(async () => {
     await fs.rm(tempDir, { recursive: true, force: true });
     vi.restoreAllMocks();
+  });
+
+  it("replays an oversized frozen snapshot byte-for-byte on resume", async () => {
+    const threadId = "thread-oversized-frozen-instructions";
+    const workspaceDir = path.join(tempDir, "workspace-oversized");
+    const params = createThreadLifecycleParams(path.join(tempDir, "session.jsonl"), workspaceDir);
+    const appServer = createThreadLifecycleAppServerOptions();
+    const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+      if (method === "thread/start" || method === "thread/resume") {
+        return threadStartResult(threadId);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+    const common = {
+      client: { request } as never,
+      params,
+      cwd: workspaceDir,
+      dynamicTools: [],
+      appServer,
+      appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+    };
+    const instructions = `# Frozen AGENTS.md\n${"preserve-this-workspace-rule\n".repeat(3_000)}`;
+    expect(new TextEncoder().encode(instructions).byteLength).toBeGreaterThan(65_536);
+
+    await startOrResumeThread({
+      ...common,
+      developerInstructions: instructions,
+      agentWorkspaceDeveloperInstructions: instructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+    const identity = sessionBindingIdentity({
+      sessionId: params.sessionId,
+      sessionKey: params.sessionKey,
+      agentId: params.agentId,
+      config: params.config,
+    });
+    const frozen = await testCodexAppServerBindingStore.read(identity);
+    const frozenInstructions = frozen?.agentWorkspaceDeveloperInstructions;
+    expect(frozenInstructions).toBe(instructions);
+    if (typeof frozenInstructions !== "string") {
+      throw new Error("missing frozen workspace instructions");
+    }
+
+    request.mockClear();
+    const resumed = await startOrResumeThread({
+      ...common,
+      developerInstructions: frozenInstructions,
+      agentWorkspaceDeveloperInstructions: frozenInstructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/resume"]);
+    expect(request.mock.calls[0]?.[1]).toMatchObject({
+      developerInstructions: instructions,
+    });
+    expect(resumed.agentWorkspaceDeveloperInstructions).toBe(instructions);
+    await expect(testCodexAppServerBindingStore.read(identity)).resolves.toMatchObject({
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
+  });
+
+  it("resumes a current-main inline snapshot and upgrades it to a blob reference", async () => {
+    const threadId = "thread-inline-workspace-instructions";
+    const workspaceDir = path.join(tempDir, "workspace-inline");
+    const params = createThreadLifecycleParams(
+      path.join(tempDir, "session-inline.jsonl"),
+      workspaceDir,
+    );
+    const appServer = createThreadLifecycleAppServerOptions();
+    const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+      if (method === "thread/start" || method === "thread/resume") {
+        return threadStartResult(threadId);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+    const state = createCodexTestBindingStateStore();
+    const blobs = createCodexTestWorkspaceInstructionBlobs();
+    const bindingStore = createCodexAppServerBindingStore(state, {
+      workspaceInstructionBlobs: blobs.store,
+      withWorkspaceInstructionSnapshotLock: async (run) => await run(),
+    });
+    const common = {
+      client: { request } as never,
+      params,
+      cwd: workspaceDir,
+      dynamicTools: [],
+      appServer,
+      appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+      bindingStore,
+    };
+    const instructions = "# Frozen AGENTS.md\nPreserve this current-main inline workspace rule.";
+
+    await startOrResumeThreadImpl({
+      ...common,
+      developerInstructions: instructions,
+      agentWorkspaceDeveloperInstructions: instructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+    const identity = sessionBindingIdentity({
+      sessionId: params.sessionId,
+      sessionKey: params.sessionKey,
+      agentId: params.agentId,
+      config: params.config,
+    });
+    const key = bindingStoreKey(identity);
+    const referenced = state.lookup(key);
+    if (referenced?.state !== "active") {
+      throw new Error("missing referenced workspace instruction binding");
+    }
+    const originalRef = referenced.binding.agentWorkspaceDeveloperInstructionsRef;
+    if (!originalRef) {
+      throw new Error("missing workspace instruction snapshot reference");
+    }
+    expect(
+      state.update!(key, (current) => {
+        if (current?.state !== "active") {
+          return undefined;
+        }
+        const { agentWorkspaceDeveloperInstructionsRef: _ref, ...currentMainBinding } =
+          current.binding;
+        return {
+          ...current,
+          binding: {
+            ...currentMainBinding,
+            agentWorkspaceDeveloperInstructions: instructions,
+          },
+        };
+      }),
+    ).toBe(true);
+    await expect(blobs.store.delete(originalRef.key)).resolves.toBe(true);
+    expect(state.lookup(key)).toMatchObject({
+      state: "active",
+      binding: { agentWorkspaceDeveloperInstructions: instructions },
+    });
+    expect(state.lookup(key)).not.toHaveProperty("binding.agentWorkspaceDeveloperInstructionsRef");
+
+    const inline = await bindingStore.read(identity);
+    const inlineInstructions = inline?.agentWorkspaceDeveloperInstructions;
+    expect(inlineInstructions).toBe(instructions);
+    if (typeof inlineInstructions !== "string") {
+      throw new Error("missing inline workspace instructions");
+    }
+    request.mockClear();
+    await startOrResumeThreadImpl({
+      ...common,
+      developerInstructions: inlineInstructions,
+      agentWorkspaceDeveloperInstructions: inlineInstructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/resume"]);
+    expect(request.mock.calls[0]?.[1]).toMatchObject({
+      developerInstructions: instructions,
+    });
+    const upgraded = state.lookup(key);
+    expect(upgraded).toMatchObject({
+      state: "active",
+      binding: {
+        agentWorkspaceDeveloperInstructionsRef: {
+          version: 1,
+          key: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+          digest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+        },
+      },
+    });
+    expect(upgraded).not.toHaveProperty("binding.agentWorkspaceDeveloperInstructions");
+    const upgradedRef =
+      upgraded?.state === "active"
+        ? upgraded.binding.agentWorkspaceDeveloperInstructionsRef
+        : undefined;
+    expect(upgradedRef).toBeDefined();
+    await expect(blobs.store.lookup(upgradedRef!.key)).resolves.toBeDefined();
+    await expect(bindingStore.read(identity)).resolves.toMatchObject({
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
   });
 
   it.each([

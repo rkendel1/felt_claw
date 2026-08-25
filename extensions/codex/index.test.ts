@@ -12,6 +12,7 @@ import {
 } from "./src/app-server/session-binding.js";
 import {
   createCodexTestBindingStateStore,
+  createCodexTestWorkspaceInstructionBlobs,
   testCodexAppServerBindingStore,
 } from "./src/app-server/session-binding.test-helpers.js";
 import { CODEX_SUPERVISION_COMPAT_TOOL_NAMES } from "./src/supervision-tools.js";
@@ -29,9 +30,12 @@ function createCodexTestRuntime(
   current?: () => unknown,
   stateStore = createCodexTestBindingStateStore(),
 ) {
+  const workspaceInstructionBlobs = createCodexTestWorkspaceInstructionBlobs();
   return {
     ...(current ? { config: { current } } : {}),
     state: {
+      resolveStateDir: () => process.cwd(),
+      openBlobStore: () => workspaceInstructionBlobs.store,
       openSyncKeyedStore: () => stateStore,
     },
   } as never;
