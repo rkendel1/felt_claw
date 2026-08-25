@@ -689,7 +689,7 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
     const p = params as { key?: unknown; agentId?: unknown; limit?: unknown };
     const key = typeof p.key === "string" ? p.key.trim() : "";
     if (!key) {
-      respond(false, undefined, errorShape(ErrorCodes.INVALID_PARAMS, "key is required"));
+      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, "key is required"));
       return;
     }
     const limit =
