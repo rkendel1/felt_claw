@@ -586,7 +586,7 @@ async function settleCodeModeResult(params: {
  * wrong surface or reads this as lost work and abandons a command still running.
  * Lifecycle-internal misses keep the plain text; they can only be real Code Mode runs.
  */
-export const CODE_MODE_WAIT_RUN_UNAVAILABLE_MESSAGE =
+const CODE_MODE_WAIT_RUN_UNAVAILABLE_MESSAGE =
   'code mode run is unavailable or expired. This id must be a runId from a suspended code mode run; a background shell sessionId from exec is polled with process (action "poll").';
 
 export async function runWait(params: {

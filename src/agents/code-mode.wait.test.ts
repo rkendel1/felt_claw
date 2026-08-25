@@ -11,7 +11,6 @@ import {
   prepareAgentRunAdmission,
 } from "./admitted-run-context.js";
 import { processSchema } from "./bash-tools.schemas.js";
-import { CODE_MODE_WAIT_RUN_UNAVAILABLE_MESSAGE } from "./code-mode-execution.js";
 import { reserveActiveRunSlot } from "./code-mode-state.js";
 import { applyCodeModeCatalog, createCodeModeTools } from "./code-mode.js";
 import {
@@ -566,12 +565,20 @@ describe("Code Mode wait, scope, and suspended runs", () => {
     await expect(waitCall).rejects.toThrow('polled with process (action "poll")');
   });
 
-  it("only names a continuation action the process tool actually implements", () => {
+  it("only names a continuation action the process tool actually implements", async () => {
     // exec returns the session id but owns no poll action, so guidance that names
-    // the wrong surface reproduces the dead end. Bind the message to the real
-    // process action enum: renaming or dropping "poll" must fail here.
+    // the wrong surface reproduces the dead end. Read the action out of the real
+    // rejection and bind it to the process action enum: renaming or dropping
+    // "poll" must fail here.
+    const { tools: codeModeTools } = createCodeModeHarness();
+    const message = await expectDefined(codeModeTools[1], "codeModeTools[1] test invariant")
+      .execute("code-wait-enum-binding", { runId: "no-such-run" })
+      .then(
+        () => "",
+        (err: Error) => err.message,
+      );
     const processActions = (processSchema.properties.action as { enum?: string[] }).enum ?? [];
-    const namedAction = /action "([^"]+)"/.exec(CODE_MODE_WAIT_RUN_UNAVAILABLE_MESSAGE)?.[1];
+    const namedAction = /action "([^"]+)"/.exec(message)?.[1];
 
     expect(namedAction).toBeDefined();
     expect(processActions).toContain(namedAction);
