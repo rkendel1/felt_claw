@@ -132,6 +132,7 @@ function startFixtureAttempt(fixture: Awaited<ReturnType<typeof createStartupFai
     dynamicTools: [],
     webSearchAllowed: false,
     developerInstructions: undefined,
+    agentWorkspaceDeveloperInstructionsAllowed: false,
     finalConfigPatch: undefined,
     bundleMcpThreadConfig,
     nativeToolSurfaceEnabled: true,
