@@ -212,14 +212,13 @@ function resolveCodeModeSnapshotExpiresAt(now: number, ttlSeconds: number): numb
 }
 
 /**
- * Shared rejection for a runId that is not a live suspended run. The id-space
- * hint is load-bearing: `exec` can return a background shell `sessionId`, and
- * without it the bare expiry text reads as "the work is lost", so the model
- * abandons a command that is still running instead of polling its owner.
- * Names no tool — availability is gated, so a static reference would invent one.
+ * Shared rejection for a runId that is not a live suspended run. Naming the
+ * process poll route is load-bearing: `exec` hands back a background sessionId
+ * but owns no poll action, so without it the model retries the wrong surface or
+ * reads this as lost work and abandons a command that is still running.
  */
 export const CODE_MODE_RUN_UNAVAILABLE_MESSAGE =
-  "code mode run is unavailable or expired. This id must be a runId from a suspended code mode run; a sessionId returned by another tool (for example a backgrounded shell command) belongs to a different id space and must be polled with the tool that returned it.";
+  'code mode run is unavailable or expired. This id must be a runId from a suspended code mode run; a background shell sessionId from exec is polled with process (action "poll").';
 
 function enforceActiveRunLimit(): void {
   removeExpiredRuns();

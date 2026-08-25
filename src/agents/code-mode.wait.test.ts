@@ -10,6 +10,8 @@ import {
   getAdmittedRunDelegatedAuthority,
   prepareAgentRunAdmission,
 } from "./admitted-run-context.js";
+import { processSchema } from "./bash-tools.schemas.js";
+import { CODE_MODE_RUN_UNAVAILABLE_MESSAGE } from "./code-mode-state.js";
 import { applyCodeModeCatalog, createCodeModeTools } from "./code-mode.js";
 import {
   resetCodeModeTestState,
@@ -549,21 +551,29 @@ describe("Code Mode wait, scope, and suspended runs", () => {
     expect(testing.activeRuns.has("invalid-expiry-run")).toBe(false);
   });
 
-  it("points a backgrounded shell sessionId at its owning tool instead of dead-ending", async () => {
+  it("points a backgrounded shell sessionId at the process poll route", async () => {
     const { tools: codeModeTools } = createCodeModeHarness();
 
     // The reporter's case: exec backgrounds a command and returns
-    // {"status":"running","sessionId":"lucky-glade"}, which the model then hands to wait.
+    // {"status":"running","sessionId":"lucky-glade"}, which the model hands to wait.
     const waitCall = expectDefined(codeModeTools[1], "codeModeTools[1] test invariant").execute(
       "code-wait-shell-session-id",
       { runId: "lucky-glade" },
     );
 
     await expect(waitCall).rejects.toThrow("code mode run is unavailable or expired");
-    // Without a next step the model reads this as "the work is lost" and abandons
-    // a command that is still running.
-    await expect(waitCall).rejects.toThrow("different id space");
-    await expect(waitCall).rejects.toThrow("polled with the tool that returned it");
+    await expect(waitCall).rejects.toThrow('polled with process (action "poll")');
+  });
+
+  it("only names a continuation action the process tool actually implements", () => {
+    // exec returns the session id but owns no poll action, so guidance that names
+    // the wrong surface reproduces the dead end. Bind the message to the real
+    // process action enum: renaming or dropping "poll" must fail here.
+    const processActions = (processSchema.properties.action as { enum?: string[] }).enum ?? [];
+    const namedAction = /action "([^"]+)"/.exec(CODE_MODE_RUN_UNAVAILABLE_MESSAGE)?.[1];
+
+    expect(namedAction).toBeDefined();
+    expect(processActions).toContain(namedAction);
   });
 
   it("rejects wait calls from a different session scope", async () => {
