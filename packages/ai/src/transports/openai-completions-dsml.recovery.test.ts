@@ -372,6 +372,81 @@ describe("openai completions DSML", () => {
     }
   });
 
+  it("recovers doubled-bar DSML streamed as real SSE bytes over HTTP", async () => {
+    // Closes the gap between synthetic chunk objects and provider output: the exact
+    // doubled-bar sequence from the report (U+FF5C U+FF5C) is written to the wire and
+    // split mid-token, so cross-chunk buffering is exercised with the real transport.
+    const head = '<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name="read">{"path":"/tmp/';
+    const tail = 'over-http.md"}</｜｜DSML｜｜invoke></｜｜DSML｜｜tool_calls>';
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        });
+        res.write(`data: ${JSON.stringify(makeCompletionsChunk({ content: head }))}\n\n`);
+        res.write(`data: ${JSON.stringify(makeCompletionsChunk({ content: tail }, "stop"))}\n\n`);
+        res.end("data: [DONE]\n\n");
+      });
+    });
+
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Missing loopback server address");
+      }
+      const model = makeCompletionsModel({
+        ...createDeepSeekCompletionsModel(),
+        baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      });
+      const stream = createOpenAICompletionsTransportStreamFn()(
+        model,
+        {
+          systemPrompt: "system",
+          messages: [{ role: "user", content: "Read the file", timestamp: Date.now() }],
+          tools: [],
+        } as never,
+        { apiKey: "test-key" } as never,
+      );
+
+      const terminalEvents: Array<Record<string, unknown>> = [];
+      for await (const event of stream as AsyncIterable<Record<string, unknown>>) {
+        if (event.type === "done" || event.type === "error") {
+          terminalEvents.push(event);
+        }
+      }
+
+      expect(terminalEvents).toEqual([
+        expect.objectContaining({
+          type: "done",
+          reason: "toolUse",
+          message: expect.objectContaining({
+            provider: "deepseek",
+            // The report's symptom was stopReason "stop" with zero toolCall blocks.
+            stopReason: "toolUse",
+            content: [
+              {
+                type: "toolCall",
+                id: expect.stringMatching(/^call_[0-9a-f]{24}$/),
+                name: "read",
+                arguments: { path: "/tmp/over-http.md" },
+              },
+            ],
+          }),
+        }),
+      ]);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  });
+
   it("parses repeated DeepSeek DSML calls with response-unique ids", async () => {
     // Guards the cached attribute matchers: repeated parses must stay identical
     // apart from invocation identity (no stale RegExp lastIndex).
