@@ -286,11 +286,7 @@ export async function sessionsCleanupCommand(opts: SessionsCleanupOptions, runti
     // The Gateway owns this path. Preserve its syntax because resolving a remote
     // Windows path on a POSIX client (or vice versa) would fabricate a local path.
     const partialErrObj =
-      typeof gatewayCleanup.result === "object" &&
-      gatewayCleanup.result !== null &&
-      "partialError" in gatewayCleanup.result
-        ? gatewayCleanup.result.partialError
-        : null;
+      "partialError" in gatewayCleanup.result ? gatewayCleanup.result.partialError : null;
 
     if (opts.json) {
       writeRuntimeJson(runtime, gatewayCleanup.result);
@@ -306,10 +302,7 @@ export async function sessionsCleanupCommand(opts: SessionsCleanupOptions, runti
       locallyOwned: false,
     });
     if (partialErrObj) {
-      const msg =
-        typeof partialErrObj === "object" && partialErrObj !== null && "message" in partialErrObj
-          ? String(partialErrObj.message)
-          : "Session cleanup failed partially on Gateway.";
+      const msg = partialErrObj.message || "Session cleanup failed partially on Gateway.";
       runtime.error(`[error] ${msg}`);
       process.exitCode = 1;
     }

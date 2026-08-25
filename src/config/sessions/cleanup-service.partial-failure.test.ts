@@ -64,11 +64,11 @@ describe("sessions cleanup partial failure", () => {
     const target2StorePath = path.join(rootDir, "agents", "work", "sessions", "sessions.json");
 
     await replaceSessionEntry(
-      { sessionId: "s1", sessionKey: "agent:main:s1", storePath: target1StorePath },
+      { sessionKey: "agent:main:s1", storePath: target1StorePath },
       { sessionId: "s1", updatedAt: Date.now() - 100_000_000 },
     );
     await replaceSessionEntry(
-      { sessionId: "s2", sessionKey: "agent:work:s2", storePath: target2StorePath },
+      { sessionKey: "agent:work:s2", storePath: target2StorePath },
       { sessionId: "s2", updatedAt: Date.now() - 100_000_000 },
     );
 
@@ -123,11 +123,11 @@ describe("sessions cleanup partial failure", () => {
     const target2StorePath = path.join(rootDir, "agents", "work", "sessions", "sessions.json");
 
     await replaceSessionEntry(
-      { sessionId: "s1", sessionKey: "agent:main:s1", storePath: target1StorePath },
+      { sessionKey: "agent:main:s1", storePath: target1StorePath },
       { sessionId: "s1", updatedAt: Date.now() - 100_000_000 },
     );
     await replaceSessionEntry(
-      { sessionId: "s2", sessionKey: "agent:work:s2", storePath: target2StorePath },
+      { sessionKey: "agent:work:s2", storePath: target2StorePath },
       { sessionId: "s2", updatedAt: Date.now() - 100_000_000 },
     );
 
