@@ -892,11 +892,13 @@ OpenClaw sends only a short developer directive that applies the natively loaded
 file at developer authority. When execution uses another folder or ordinary
 policy restrictions remove native filesystem discovery, OpenClaw sends the
 bounded root `AGENTS.md` snapshot itself. The first eligible ordinary turn
-freezes whichever thread instruction applies, including across resume and
-supervised branch materialization. Codex continues to discover project-local
-and nested `AGENTS.md` files independently. Ring-zero, lightweight,
-message-only, and tool-disabled internal turns suppress both fresh and persisted
-instructions.
+freezes that bounded snapshot in the thread binding, including across resume
+and supervised branch materialization. The short directive is only the current
+same-workspace transport while native discovery can supply the root; if native
+discovery later cannot, OpenClaw replays the frozen snapshot. Codex continues
+to discover project-local and nested `AGENTS.md` files independently. Ring-zero,
+lightweight, message-only, and tool-disabled internal turns suppress both fresh
+and persisted instructions.
 
 For OpenClaw workspace parity, local tool notes live in the `## Tools` section
 of `AGENTS.md` and normally ride Codex's native project-doc discovery. The
