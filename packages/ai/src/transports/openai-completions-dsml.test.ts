@@ -359,6 +359,33 @@ describe("openai completions DSML", () => {
     expect(JSON.stringify(events)).not.toContain("DSML");
   });
 
+  it("does not half-recover a mixed-width DSML delimiter the scanner cannot detect", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    // `<|｜DSML` is neither of the uniform forms the streaming scanner matches.
+    // The block parser must agree: recovering here would produce a tool call for
+    // markup the scanner never framed as a block.
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<|｜DSML|｜tool_calls><|｜DSML|｜invoke name="read">{"path":"/tmp/mixed.md"}</|｜DSML|｜invoke></|｜DSML|｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.stopReason).toBe("stop");
+    expect(output.content.filter((block) => block.type === "toolCall")).toEqual([]);
+  });
+
   it("rejects an oversized DeepSeek DSML block when the crossing chunk contains its close", async () => {
     const model = createDeepSeekCompletionsModel();
     const output = createAssistantOutput(model);

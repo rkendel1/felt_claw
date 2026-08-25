@@ -28,6 +28,19 @@ const DEEPSEEK_DSML_INVOKE_OPEN_PREFIXES = DEEPSEEK_DSML_DELIMITERS.map(
 const DEEPSEEK_DSML_INVOKE_CLOSE_TOKENS = DEEPSEEK_DSML_DELIMITERS.map(
   (bar) => `</${bar}DSML${bar}invoke>`,
 );
+// One delimiter grammar for both matching stages. The streaming scanner only
+// recognizes the uniform tokens above, so the block parser must accept exactly
+// those: a mixed pair like `<|｜DSML` would parse here yet never be detected
+// upstream. Longest-first ordering keeps `||` from matching as a single `|`,
+// and the `\1` backreference forces the same delimiter on both sides.
+const DEEPSEEK_DSML_DELIMITER_GROUP = `(${DEEPSEEK_DSML_DELIMITERS.toSorted(
+  (left, right) => right.length - left.length,
+)
+  .map((delimiter) => delimiter.replaceAll("|", "\\|"))
+  .join("|")})`;
+const DEEPSEEK_DSML_INVOKE_OPEN_TAG_RE = new RegExp(
+  `^<${DEEPSEEK_DSML_DELIMITER_GROUP}DSML\\1invoke\\b[^<>]*>$`,
+);
 const DEEPSEEK_DSML_TOOL_MAX_OPEN_TOKEN_LEN = Math.max(
   ...DEEPSEEK_DSML_TOOL_OPEN_TOKENS.map((token) => token.length),
 );
@@ -179,7 +192,10 @@ export function createDsmlRecoverer() {
 
 function parseDeepSeekDsmlToolCallBlock(body: string): RecoveredDeepSeekDsmlToolCall[] {
   const toolCalls: RecoveredDeepSeekDsmlToolCall[] = [];
-  const invokeOpenRegex = /<[|｜]{1,2}DSML[|｜]{1,2}invoke\b([^<>]*)>/g;
+  const invokeOpenRegex = new RegExp(
+    `<${DEEPSEEK_DSML_DELIMITER_GROUP}DSML\\1invoke\\b([^<>]*)>`,
+    "g",
+  );
   let openMatch: RegExpExecArray | null;
   while ((openMatch = invokeOpenRegex.exec(body)) !== null) {
     const invokeBodyStart = openMatch.index + openMatch[0].length;
@@ -192,7 +208,7 @@ function parseDeepSeekDsmlToolCallBlock(body: string): RecoveredDeepSeekDsmlTool
     }
     const invokeBody = body.slice(invokeBodyStart, invokeBodyStart + invokeClose.index);
     invokeOpenRegex.lastIndex = invokeBodyStart + invokeClose.index + invokeClose.token.length;
-    const invokeName = parseXmlAttribute(openMatch[1] ?? "", "name");
+    const invokeName = parseXmlAttribute(openMatch[2] ?? "", "name");
     if (!invokeName) {
       continue;
     }
@@ -212,15 +228,17 @@ function parseDeepSeekDsmlToolCallBlock(body: string): RecoveredDeepSeekDsmlTool
 
 function parseDeepSeekDsmlInvokeArguments(body: string): Record<string, unknown> | null {
   const args: Record<string, unknown> = {};
-  const parameterRegex =
-    /<[|｜]{1,2}DSML[|｜]{1,2}parameter\b([^>]*)>([\s\S]*?)<\/[|｜]{1,2}DSML[|｜]{1,2}parameter>/g;
+  const parameterRegex = new RegExp(
+    `<${DEEPSEEK_DSML_DELIMITER_GROUP}DSML\\1parameter\\b([^>]*)>([\\s\\S]*?)</\\1DSML\\1parameter>`,
+    "g",
+  );
   let parameterMatch: RegExpExecArray | null;
   while ((parameterMatch = parameterRegex.exec(body)) !== null) {
-    const name = parseXmlAttribute(parameterMatch[1] ?? "", "name");
+    const name = parseXmlAttribute(parameterMatch[2] ?? "", "name");
     if (!name) {
       continue;
     }
-    const rawValue = parameterMatch[2] ?? "";
+    const rawValue = parameterMatch[3] ?? "";
     if (rawValue.length === 0) {
       continue;
     }
@@ -310,7 +328,7 @@ function scanDeepSeekDsmlToolBlock(
         continue;
       }
       const invokeOpenTag = text.slice(state.invokeOpenStart, nextClose + 1);
-      if (!/^<[|｜]{1,2}DSML[|｜]{1,2}invoke\b[^<>]*>$/.test(invokeOpenTag)) {
+      if (!DEEPSEEK_DSML_INVOKE_OPEN_TAG_RE.test(invokeOpenTag)) {
         state.mode = "outer";
         state.offset = state.invokeOpenStart + 1;
         state.invokeOpenStart = -1;
