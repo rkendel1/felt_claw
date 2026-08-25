@@ -686,21 +686,16 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
     respond(true, resolved, undefined);
   },
   "sessions.get": async ({ params, respond, context }) => {
-    const p = params as {
-      key?: unknown;
-      sessionKey?: unknown;
-      limit?: unknown;
-      agentId?: unknown;
-    };
-    const key = requireSessionKey(p.key ?? p.sessionKey, respond);
+    const p = params as { key?: unknown; agentId?: unknown; limit?: unknown };
+    const key = typeof p.key === "string" ? p.key.trim() : "";
     if (!key) {
+      respond(false, undefined, errorShape(ErrorCodes.INVALID_PARAMS, "key is required"));
       return;
     }
     const limit =
       typeof p.limit === "number" && Number.isFinite(p.limit)
         ? Math.max(1, Math.floor(p.limit))
         : 200;
-
     const cfg = context.getRuntimeConfig();
     const requestedAgent = resolveRequestedGlobalAgentId(
       cfg,
@@ -728,11 +723,7 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
         sessionKey: key,
         storePath,
       },
-      {
-        maxMessages: limit,
-        maxLines: limit * 20 + 20,
-        allowResetArchiveFallback: true,
-      },
+      { maxMessages: limit, maxLines: limit * 20 + 20, allowResetArchiveFallback: true },
     );
     respond(true, { messages }, undefined);
   },
