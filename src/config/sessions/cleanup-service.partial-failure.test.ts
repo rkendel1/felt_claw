@@ -15,7 +15,7 @@ vi.mock("./session-accessor.js", async (importOriginal) => {
     applySessionEntryLifecycleMutation: vi.fn(async (params) => {
       if (
         partialTestMock.failPathFragment &&
-        params.storePath.includes(partialTestMock.failPathFragment)
+        path.normalize(params.storePath).includes(path.normalize(partialTestMock.failPathFragment))
       ) {
         throw new Error(`Injected lifecycle failure for ${params.storePath}`);
       }
@@ -31,7 +31,9 @@ vi.mock("./session-history-eviction.js", async (importOriginal) => {
     enforceSqliteSessionHistoryDiskBudget: vi.fn(async (params) => {
       if (
         partialTestMock.postLifecycleFailPathFragment &&
-        params.storePath.includes(partialTestMock.postLifecycleFailPathFragment)
+        path
+          .normalize(params.storePath)
+          .includes(path.normalize(partialTestMock.postLifecycleFailPathFragment))
       ) {
         throw new Error(`Injected post-lifecycle disk budget failure for ${params.storePath}`);
       }
@@ -70,7 +72,7 @@ describe("sessions cleanup partial failure", () => {
       { sessionId: "s2", updatedAt: Date.now() - 100_000_000 },
     );
 
-    partialTestMock.failPathFragment = "/work/";
+    partialTestMock.failPathFragment = "work";
 
     let caughtError: unknown;
     try {
@@ -129,7 +131,7 @@ describe("sessions cleanup partial failure", () => {
       { sessionId: "s2", updatedAt: Date.now() - 100_000_000 },
     );
 
-    partialTestMock.postLifecycleFailPathFragment = "/work/";
+    partialTestMock.postLifecycleFailPathFragment = "work";
 
     let caughtError: unknown;
     try {

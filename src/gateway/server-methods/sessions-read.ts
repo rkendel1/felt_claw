@@ -5,7 +5,6 @@ import {
   ErrorCodes,
   errorShape,
   type SessionsListParams,
-  validateSessionsCleanupParams,
   validateSessionsDescribeParams,
   validateSessionsListParams,
   validateSessionsPreviewParams,
@@ -18,10 +17,6 @@ import {
   listSessionMembershipKeys,
   resolveExistingAgentSessionStoreTargetsSync,
   resolveSessionStorePathCore,
-  runSessionsCleanup,
-  serializeSessionCleanupResult,
-  type SessionCleanupSummary,
-  SessionsCleanupPartialError,
   type SessionEntry,
 } from "../../config/sessions.js";
 import { listSessionEntriesReadOnly } from "../../config/sessions/session-accessor.js";
@@ -76,11 +71,11 @@ import {
   collectTrackedActiveSessionRuns,
   resolveVisibleActiveSessionRunState,
 } from "./session-active-runs.js";
-import { emitSessionsChanged } from "./session-change-event.js";
 import {
   createSessionPlacementBatchProjector,
   readSessionPlacementFields,
 } from "./session-placement-read-projection.js";
+import { handleSessionsCleanupRequest } from "./sessions-cleanup-handler.js";
 import { respondWithCachedSessionList } from "./sessions-list-cache.js";
 import { resolveSessionSearchScope } from "./sessions-search-scope.js";
 import { loadSessionEntriesForTarget, requireSessionKey } from "./sessions-shared.js";
@@ -505,84 +500,73 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
       run,
     });
   },
-  "sessions.cleanup": async ({ params, respond, context }) => {
-    if (!assertValidParams(params, validateSessionsCleanupParams, "sessions.cleanup", respond)) {
+  "sessions.cleanup": (req) => handleSessionsCleanupRequest(req),
+  "sessions.preview": async ({ params, respond, context, client }) => {
+    if (!assertValidParams(params, validateSessionsPreviewParams, "sessions.preview", respond)) {
       return;
     }
-    const notifySummaries = (summaries: SessionCleanupSummary[]) => {
-      for (const summary of summaries) {
-        emitSessionsChanged(context, { reason: "cleanup", sessionKey: undefined });
-        if (summary.wouldMutate) {
-          context.logGateway.debug(
-            `sessions.cleanup applied ${summary.storePath}: ${summary.beforeCount} -> ${summary.afterCount}`,
-          );
-        }
-      }
-    };
-    try {
-      const { mode, appliedSummaries } = await runSessionsCleanup({
-        cfg: context.getRuntimeConfig(),
-        opts: {
-          agent: params.agent,
-          allAgents: params.allAgents,
-          enforce: params.enforce,
-          activeKey: params.activeKey,
-          fixMissing: params.fixMissing,
-          fixDmScope: params.fixDmScope,
-        },
-      });
-      respond(
-        true,
-        serializeSessionCleanupResult({ mode, dryRun: false, summaries: appliedSummaries }),
-      );
-      notifySummaries(appliedSummaries);
-    } catch (error) {
-      if (error instanceof SessionsCleanupPartialError) {
-        const result = serializeSessionCleanupResult({
-          mode: error.mode,
-          dryRun: false,
-          summaries: error.appliedSummaries,
-          partialError: {
-            failingAgentId: error.failingTarget.agentId,
-            failingStorePath: error.failingTarget.storePath,
-            message: error.message,
-            lifecycleCommitted: error.lifecycleCommitted,
-          },
-        });
-        respond(true, result);
-        notifySummaries(error.appliedSummaries);
-        return;
-      }
-      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, formatErrorMessage(error)));
-    }
-  },
-  "sessions.preview": async ({ params, respond, context, client }) => {
-    if (!assertValidParams(params, validateSessionsPreviewParams, "sessions.preview", respond)) { return; }
-    const keys = (Array.isArray(params.keys) ? params.keys : []).map((key) => normalizeOptionalString(key ?? "")).filter((key): key is string => Boolean(key)).slice(0, 64);
+    const keys = (Array.isArray(params.keys) ? params.keys : [])
+      .map((key) => normalizeOptionalString(key ?? ""))
+      .filter((key): key is string => Boolean(key))
+      .slice(0, 64);
     const limit = params.limit ?? 12;
     const maxChars = params.maxChars ?? 240;
-    if (keys.length === 0) { respond(true, { ts: Date.now(), previews: [] } satisfies SessionsPreviewResult, undefined); return; }
+    if (keys.length === 0) {
+      respond(true, { ts: Date.now(), previews: [] } satisfies SessionsPreviewResult, undefined);
+      return;
+    }
 
     const cfg = context.getRuntimeConfig();
-    const roleVisibilityFilter = hasOperatorBoundary(client, cfg) ? createSessionListEntryFilter({ client, cfg }) : undefined;
+    const roleVisibilityFilter = hasOperatorBoundary(client, cfg)
+      ? createSessionListEntryFilter({ client, cfg })
+      : undefined;
     const storeCache = new Map<string, Record<string, SessionEntry>>();
     const previews: SessionsPreviewEntry[] = [];
 
     for (const key of keys) {
-      if (previews.length > 0) { await yieldToEventLoop(); }
+      if (previews.length > 0) {
+        await yieldToEventLoop();
+      }
       const requestedAgent = resolveRequestedGlobalAgentId(cfg, key);
-      if (!requestedAgent.ok) { respond(false, undefined, requestedAgent.error); return; }
+      if (!requestedAgent.ok) {
+        respond(false, undefined, requestedAgent.error);
+        return;
+      }
       try {
-        const cachedStoreTarget = resolveGatewaySessionStoreTargetWithStore({ cfg, key, agentId: requestedAgent.agentId });
+        const cachedStoreTarget = resolveGatewaySessionStoreTargetWithStore({
+          cfg,
+          key,
+          agentId: requestedAgent.agentId,
+        });
         const storeCacheKey = `${cachedStoreTarget.agentId}\u0000${cachedStoreTarget.storePath}`;
         const store = storeCache.get(storeCacheKey) ?? cachedStoreTarget.store;
         storeCache.set(storeCacheKey, store);
-        const target = resolveGatewaySessionStoreTarget({ cfg, key, agentId: requestedAgent.agentId, store });
+        const target = resolveGatewaySessionStoreTarget({
+          cfg,
+          key,
+          agentId: requestedAgent.agentId,
+          store,
+        });
         const entry = resolveCanonicalSessionEntryFromStoreKeys(store, target.storeKeys);
-        if (!entry?.sessionId || roleVisibilityFilter?.(target.canonicalKey, entry) === false) { previews.push({ key, status: "missing", items: [] }); continue; }
-        const items = readSessionPreviewItemsFromTranscript({ agentId: target.agentId, sessionEntry: entry, sessionId: entry.sessionId, sessionKey: target.canonicalKey, storePath: target.storePath }, limit, maxChars);
+        if (!entry?.sessionId || roleVisibilityFilter?.(target.canonicalKey, entry) === false) {
+          previews.push({ key, status: "missing", items: [] });
+          continue;
+        }
+        const items = readSessionPreviewItemsFromTranscript(
+          {
+            agentId: target.agentId,
+            sessionEntry: entry,
+            sessionId: entry.sessionId,
+            sessionKey: target.canonicalKey,
+            storePath: target.storePath,
+          },
+          limit,
+          maxChars,
+        );
         previews.push({ key, status: items.length > 0 ? "ok" : "empty", items });
-      } catch { previews.push({ key, status: "error", items: [] }); }
+      } catch {
+        previews.push({ key, status: "error", items: [] });
+      }
     }
     respond(true, { ts: Date.now(), previews } satisfies SessionsPreviewResult, undefined);
   },
