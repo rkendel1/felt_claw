@@ -13,7 +13,8 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../../plugins/current-plugin-metadata-snapshot.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../../plugins/current-plugin-metadata-snapshot.js")>();
+  const actual =
+    await importOriginal<typeof import("../../plugins/current-plugin-metadata-snapshot.js")>();
   return {
     ...actual,
     getCurrentPluginMetadataSnapshot: () => undefined,

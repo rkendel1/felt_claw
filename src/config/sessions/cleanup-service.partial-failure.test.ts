@@ -43,7 +43,8 @@ vi.mock("./session-history-eviction.js", async (importOriginal) => {
 });
 
 vi.mock("./session-accessor.sqlite-archive-store.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./session-accessor.sqlite-archive-store.js")>();
+  const actual =
+    await importOriginal<typeof import("./session-accessor.sqlite-archive-store.js")>();
   return {
     ...actual,
     publishSessionStateArchives: vi.fn(async (scope, archives) => {
