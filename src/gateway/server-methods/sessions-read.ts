@@ -1,24 +1,8 @@
 // Read-only session queries.
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
-import {
-  ErrorCodes,
-  errorShape,
-  type SessionsListParams,
-  validateSessionsCleanupParams,
-  validateSessionsDescribeParams,
-  validateSessionsListParams,
-  validateSessionsPreviewParams,
-  validateSessionsResolveParams,
-  validateSessionsSearchParams,
-} from "../../../packages/gateway-protocol/src/index.js";
 import { listAgentIds } from "../../agents/agent-scope-config.js";
 import {
-  isPerAgentSessionStoreConfig,
-  listSessionMembershipKeys,
-  resolveExistingAgentSessionStoreTargetsSync,
-  resolveSessionStorePathCore,
   runSessionsCleanup,
   serializeSessionCleanupResult,
   SessionsCleanupPartialError,
@@ -32,6 +16,16 @@ import {
   measureDiagnosticsTimelineSpanSync,
 } from "../../infra/diagnostics-timeline.js";
 import { formatErrorMessage } from "../../infra/errors.js";
+import {
+  ErrorCodes,
+  errorShape,
+  validateSessionsCleanupParams,
+  validateSessionsDescribeParams,
+  validateSessionsListParams,
+  validateSessionsPreviewParams,
+  validateSessionsResolveParams,
+  validateSessionsSearchParams,
+} from "../../protocol/gateway-protocol.js";
 import {
   isIncognitoSessionKey,
   normalizeAgentId,
@@ -509,6 +503,16 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
     if (!assertValidParams(params, validateSessionsCleanupParams, "sessions.cleanup", respond)) {
       return;
     }
+    const notifySummaries = (summaries: SessionCleanupSummary[]) => {
+      for (const summary of summaries) {
+        emitSessionsChanged(context, { reason: "cleanup", sessionKey: undefined });
+        if (summary.wouldMutate) {
+          context.logGateway.debug(
+            `sessions.cleanup applied ${summary.storePath}: ${summary.beforeCount} -> ${summary.afterCount}`,
+          );
+        }
+      }
+    };
     try {
       const { mode, appliedSummaries } = await runSessionsCleanup({
         cfg: context.getRuntimeConfig(),
@@ -521,20 +525,11 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
           fixDmScope: params.fixDmScope,
         },
       });
-      const result = serializeSessionCleanupResult({
-        mode,
-        dryRun: false,
-        summaries: appliedSummaries,
-      });
-      respond(true, result, undefined);
-      for (const summary of appliedSummaries) {
-        emitSessionsChanged(context, { reason: "cleanup", sessionKey: undefined });
-        if (summary.wouldMutate) {
-          context.logGateway.debug(
-            `sessions.cleanup applied ${summary.storePath}: ${summary.beforeCount} -> ${summary.afterCount}`,
-          );
-        }
-      }
+      respond(
+        true,
+        serializeSessionCleanupResult({ mode, dryRun: false, summaries: appliedSummaries }),
+      );
+      notifySummaries(appliedSummaries);
     } catch (error) {
       if (error instanceof SessionsCleanupPartialError) {
         const result = serializeSessionCleanupResult({
@@ -547,15 +542,8 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
             message: error.message,
           },
         });
-        respond(true, result, undefined);
-        for (const summary of error.appliedSummaries) {
-          emitSessionsChanged(context, { reason: "cleanup", sessionKey: undefined });
-          if (summary.wouldMutate) {
-            context.logGateway.debug(
-              `sessions.cleanup applied ${summary.storePath}: ${summary.beforeCount} -> ${summary.afterCount}`,
-            );
-          }
-        }
+        respond(true, result);
+        notifySummaries(error.appliedSummaries);
         return;
       }
       respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, formatErrorMessage(error)));
