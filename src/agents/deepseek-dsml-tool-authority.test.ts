@@ -86,9 +86,10 @@ async function runRecoveredDsmlTurn(payload: string) {
   activeServer = server;
 
   // A real handler standing in for final tool I/O; the spy is the authority assertion.
-  const execute = vi.fn(async () => ({
-    content: [{ type: "text" as const, text: "read ok" }],
-  }));
+  const execute = vi.fn(async (_toolCallId: string, args: { path: string }) => {
+    void args;
+    return { content: [{ type: "text" as const, text: "read ok" }] };
+  });
   const readTool = {
     name: "read",
     label: "read",
@@ -102,7 +103,7 @@ async function runRecoveredDsmlTurn(payload: string) {
     { systemPrompt: "test", messages: [], tools: [readTool] },
     {
       model: { ...DEEPSEEK_MODEL, baseUrl },
-      convertToLlm: (agentMessages) => agentMessages as never,
+      convertToLlm: (agentMessages: unknown[]) => agentMessages as never,
       getApiKey: async () => "test-key",
     } as never,
     () => {},
