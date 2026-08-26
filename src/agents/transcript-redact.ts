@@ -70,6 +70,25 @@ function isPlainTranscriptObject(value: object): value is Record<string, unknown
   return prototype === Object.prototype || prototype === null;
 }
 
+function isCodeModeSourcePayload(
+  source: Record<string, unknown>,
+  key: string,
+  item: unknown,
+  location: TranscriptValueLocation,
+): boolean {
+  if (
+    location !== "assistant-content-block" ||
+    source.name !== "exec" ||
+    !item ||
+    typeof item !== "object" ||
+    !isPlainTranscriptObject(item) ||
+    typeof item.code !== "string"
+  ) {
+    return false;
+  }
+  return source.type === "toolCall" && key === "arguments";
+}
+
 type TranscriptValueLocation =
   | "root"
   | "assistant-content-array"
@@ -668,7 +687,8 @@ function redactTranscriptStructuredValue(
         : "nested",
       currentAssistantRoute,
       modelVisibleToolResult ||
-        (location === "root" && source.role === "toolResult" && key === "content"),
+        (location === "root" && source.role === "toolResult" && key === "content") ||
+        isCodeModeSourcePayload(source, key, item, location),
     );
     if (redacted === item) {
       continue;
