@@ -70,6 +70,7 @@
     "features.goals": false,
     "features.standalone_web_search": false,
     "project_doc_max_bytes": 131072,
+    "suppress_unstable_features_warning": true,
     "tools.update_plan.enabled": false,
     "web_search": "cached"
   },
@@ -114,6 +115,7 @@
     "features.goals": false,
     "features.standalone_web_search": false,
     "project_doc_max_bytes": 131072,
+    "suppress_unstable_features_warning": true,
     "tools.update_plan.enabled": false,
     "web_search": "cached"
   },
@@ -230,8 +232,8 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the 
     "roughTokens": 0
   },
   "dynamicToolsJson": {
-    "chars": 54893,
-    "roughTokens": 13724
+    "chars": 54985,
+    "roughTokens": 13747
   },
   "openClawDeveloperInstructions": {
     "chars": 3390,
@@ -242,8 +244,8 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the 
     "roughTokens": 6834
   },
   "totalWithDynamicToolsJson": {
-    "chars": 82231,
-    "roughTokens": 20558
+    "chars": 82323,
+    "roughTokens": 20581
   },
   "userInputText": {
     "chars": 863,

@@ -7,7 +7,8 @@ const getCurrentPluginMetadataSnapshotMock = vi.hoisted(() => vi.fn());
 const getActivePluginRegistryWorkspaceDirFromStateMock = vi.hoisted(() => vi.fn());
 const normalizeProviderModelIdWithRuntimeMock = vi.hoisted(() => vi.fn());
 
-vi.mock("../plugins/current-plugin-metadata-snapshot.js", () => ({
+vi.mock("../plugins/current-plugin-metadata-snapshot.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../plugins/current-plugin-metadata-snapshot.js")>()),
   getCurrentPluginMetadataSnapshot: getCurrentPluginMetadataSnapshotMock,
 }));
 
@@ -329,6 +330,52 @@ describe("configured model manifest workspace scope", () => {
     ).toEqual({ provider: "custom", model: "workspace-custom/ops" });
     expect(loadManifestMetadataSnapshotMock.mock.calls.length).toBe(1);
     expect(normalizeProviderModelIdWithRuntimeMock.mock.calls.length).toBe(1);
+  });
+
+  it.each([
+    {
+      name: "default-provider first",
+      models: [
+        ["openai/legacy", { alias: "Legacy" }],
+        ["custom/ops", { alias: "Operations" }],
+      ],
+    },
+    {
+      name: "provider-owned first",
+      models: [
+        ["custom/ops", { alias: "Operations" }],
+        ["openai/legacy", { alias: "Legacy" }],
+      ],
+    },
+  ])("normalizes mixed aliases consistently with $name", async ({ models }) => {
+    loadManifestMetadataSnapshotMock.mockReturnValue({
+      plugins: [
+        {
+          modelIdNormalization: {
+            providers: {
+              custom: { prefixWhenBare: "workspace-custom" },
+              openai: { aliases: { legacy: "normalized" } },
+            },
+          },
+        },
+      ],
+    });
+    const { buildModelAliasIndex } = await import("./model-selection-shared.js");
+    const cfg = {
+      agents: { defaults: { models: Object.fromEntries(models) } },
+    } as unknown as OpenClawConfig;
+
+    const aliases = buildModelAliasIndex({ cfg, defaultProvider: "openai" });
+
+    expect(aliases.byAlias.get("legacy")?.ref).toEqual({
+      provider: "openai",
+      model: "normalized",
+    });
+    expect(aliases.byAlias.get("operations")?.ref).toEqual({
+      provider: "custom",
+      model: "workspace-custom/ops",
+    });
+    expect(loadManifestMetadataSnapshotMock).toHaveBeenCalledTimes(1);
   });
 
   it("preserves manifest discovery for default-provider configured API-owner mappings", async () => {
