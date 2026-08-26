@@ -68,6 +68,12 @@ export async function handleSessionsCleanupRequest({
       });
       respond(true, result);
       notifySummaries(error.appliedSummaries);
+      if (error.lifecycleCommitted) {
+        emitSessionsChanged(context, { reason: "cleanup", sessionKey: undefined });
+        context.logGateway.debug(
+          `sessions.cleanup applied ${error.failingTarget.storePath} (failing publication)`,
+        );
+      }
       return;
     }
     respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, formatErrorMessage(error)));
