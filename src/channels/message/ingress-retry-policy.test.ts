@@ -6,6 +6,7 @@ import {
   DEFAULT_INGRESS_RETRY_MAX_ATTEMPTS,
   resolveIngressFailureDisposition,
   resolveIngressRetryDelayMs,
+  resolveIngressRetryLaneGates,
   shouldDeadLetterRetryableIngressEvent,
 } from "./ingress-retry-policy.js";
 
@@ -161,6 +162,49 @@ describe("ingress retry policy", () => {
       kind: "fail",
       reason: "retry-limit-exceeded",
       attempt: DEFAULT_INGRESS_RETRY_MAX_ATTEMPTS,
+    });
+  });
+
+  describe("lane gates", () => {
+    const NOW = 10_000;
+    const delayed = (id: string, laneKey: string, receivedAt: number) => ({
+      id,
+      laneKey,
+      receivedAt,
+      attempts: 1,
+      lastAttemptAt: NOW,
+      lastError: "boom",
+    });
+    const eligible = (id: string, laneKey: string, receivedAt: number) => ({
+      id,
+      laneKey,
+      receivedAt,
+      attempts: 0,
+    });
+    const gatesFor = (pending: Array<{ id: string; laneKey: string; receivedAt: number }>) =>
+      resolveIngressRetryLaneGates(pending, (event) => event.laneKey, { baseMs: 60_000 }, NOW);
+
+    it("holds a lane only when its oldest pending row is delayed", () => {
+      const gates = gatesFor([delayed("a1", "user:A", 1), eligible("a2", "user:A", 2)]);
+      expect([...gates.delayedLaneKeys]).toEqual(["user:A"]);
+      expect([...gates.delayedEventIds]).toEqual(["a1"]);
+    });
+
+    it("frees a lane whose delayed row sits behind an eligible head", () => {
+      const gates = gatesFor([eligible("a1", "user:A", 1), delayed("a2", "user:A", 2)]);
+      expect([...gates.delayedLaneKeys]).toEqual([]);
+      // The delayed tail still never becomes a claim candidate.
+      expect([...gates.delayedEventIds]).toEqual(["a2"]);
+    });
+
+    it("gates each lane independently", () => {
+      const gates = gatesFor([
+        delayed("a1", "user:A", 1),
+        eligible("b1", "user:B", 2),
+        delayed("b2", "user:B", 3),
+      ]);
+      expect([...gates.delayedLaneKeys]).toEqual(["user:A"]);
+      expect([...gates.delayedEventIds]).toEqual(["a1", "b2"]);
     });
   });
 });

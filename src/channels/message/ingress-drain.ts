@@ -40,7 +40,7 @@ import {
   DEFAULT_INGRESS_RETRY_BASE_MS,
   DEFAULT_INGRESS_RETRY_MAX_MS,
   resolveIngressFailureDisposition,
-  resolveIngressRetryDelayMs,
+  resolveIngressRetryLaneGates,
   type IngressNonRetryableFailure,
   type IngressRetryPolicyConfig,
 } from "./ingress-retry-policy.js";
@@ -704,20 +704,19 @@ export function createChannelIngressDrain<
           resolveLaneKey(claim, options.deriveLaneKey, options.reconcileStoredLaneKey),
         ),
     );
-    const retryDelayedLaneKeys = new Set<string>();
-    for (const event of pending) {
-      if (resolveIngressRetryDelayMs(event, options.retryPolicy, now()) > 0) {
-        retryDelayedLaneKeys.add(
-          resolveLaneKey(event, options.deriveLaneKey, options.reconcileStoredLaneKey),
-        );
-      }
-    }
+    // listPending and claimNext share one order, so lane heads resolve identically.
+    const { delayedEventIds, delayedLaneKeys } = resolveIngressRetryLaneGates(
+      pending,
+      (event) => resolveLaneKey(event, options.deriveLaneKey, options.reconcileStoredLaneKey),
+      options.retryPolicy,
+      now(),
+    );
 
     // Deterministic blocked set for claimNext lane serialization.
     const blockedLaneKeys = new Set<string>([
       ...sortedKeys(activeLaneKeys),
       ...sortedKeys(claimedLaneKeys),
-      ...sortedKeys(retryDelayedLaneKeys),
+      ...sortedKeys(delayedLaneKeys),
     ]);
 
     // Optional supersede scan: pending events may abort unadopted same-lane work.
@@ -732,7 +731,11 @@ export function createChannelIngressDrain<
       }
     }
 
-    const candidateIds = new Set(pending.map((event) => event.id));
+    // Delayed rows leave this pass so one cannot be claimed early when a sibling
+    // drainer settles its lane head between the snapshot and the claim.
+    const candidateIds = new Set(
+      pending.filter((event) => !delayedEventIds.has(event.id)).map((event) => event.id),
+    );
     let started = 0;
     while (started < startLimit) {
       if (shouldStop()) {
