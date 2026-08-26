@@ -82,6 +82,32 @@ describe("createEmbeddedLobsterRunner", () => {
     });
   });
 
+  it("rejects an embedded result that exceeds maxStdoutBytes", async () => {
+    const runtime = {
+      runToolRequest: vi.fn().mockResolvedValue({
+        ok: true,
+        protocolVersion: 1,
+        status: "ok",
+        output: [{ payload: "x".repeat(2048) }],
+        requiresApproval: null,
+      }),
+      resumeToolRequest: vi.fn(),
+    };
+    const runner = createEmbeddedLobsterRunner({
+      loadRuntime: vi.fn().mockResolvedValue(runtime),
+    });
+
+    await expect(
+      runner.run({
+        action: "run",
+        pipeline: "exec --json=true echo hi",
+        cwd: process.cwd(),
+        timeoutMs: 2000,
+        maxStdoutBytes: 1024,
+      }),
+    ).rejects.toThrow("lobster runtime result exceeded maxStdoutBytes");
+  });
+
   it.each([
     "exec --json=true cat data.json",
     "exec --json=true cat config.yaml",
@@ -495,7 +521,7 @@ describe("createEmbeddedLobsterRunner", () => {
         pipeline: "commands.list",
         cwd: process.cwd(),
         timeoutMs: 2000,
-        maxStdoutBytes: 4096,
+        maxStdoutBytes: 512_000,
       }),
     ).resolves.toMatchObject({ ok: true, status: "ok" });
   });

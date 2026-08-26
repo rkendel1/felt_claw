@@ -25,6 +25,7 @@ function createRunFlowParams(
 ): Parameters<typeof runManagedLobsterFlow>[0] {
   return {
     taskFlow,
+    config: {} as Parameters<typeof runManagedLobsterFlow>[0]["config"],
     runner,
     runnerParams: {
       action: "run",
@@ -44,6 +45,7 @@ function createResumeFlowParams(
 ): Parameters<typeof resumeManagedLobsterFlow>[0] {
   return {
     taskFlow,
+    config: {} as Parameters<typeof resumeManagedLobsterFlow>[0]["config"],
     runner,
     flowId: "flow-1",
     expectedRevision: 4,
@@ -224,5 +226,78 @@ describe("resumeManagedLobsterFlow", () => {
         resumeToken: "resume-2",
       },
     });
+  });
+
+  it("cancels the managed flow when Lobster reports a cancelled resume", async () => {
+    const taskFlow = createFakeTaskFlow({
+      cancel: vi.fn().mockResolvedValue({
+        found: true,
+        cancelled: true,
+        flow: { flowId: "flow-1", revision: 7, status: "cancelled" },
+        tasks: [],
+      }),
+    });
+    const runner = createRunner({
+      ok: true,
+      status: "cancelled",
+      output: [],
+      requiresApproval: null,
+    });
+    const params = createResumeFlowParams(taskFlow, runner);
+
+    const result = await resumeManagedLobsterFlow(params);
+
+    expect(result.ok).toBe(true);
+    expect(taskFlow.cancel).toHaveBeenCalledWith({ flowId: "flow-1", cfg: params.config });
+    expect(taskFlow.finish).not.toHaveBeenCalled();
+    expect(result.mutation).toMatchObject({
+      cancelled: true,
+      flow: { flowId: "flow-1", status: "cancelled" },
+    });
+  });
+
+  it("does not report success when managed flow cancellation cannot settle", async () => {
+    const taskFlow = createFakeTaskFlow({
+      cancel: vi.fn().mockResolvedValue({
+        found: true,
+        cancelled: false,
+        reason: "One or more child tasks are still active.",
+        tasks: [],
+      }),
+    });
+    const runner = createRunner({
+      ok: true,
+      status: "cancelled",
+      output: [],
+      requiresApproval: null,
+    });
+
+    const result = expectManagedFlowFailure(
+      await resumeManagedLobsterFlow(createResumeFlowParams(taskFlow, runner)),
+    );
+
+    expect(result.error.message).toMatch(/cancellation failed/u);
+    expect(taskFlow.finish).not.toHaveBeenCalled();
+    expect(taskFlow.fail).not.toHaveBeenCalled();
+  });
+
+  it("does not mark a cancelled resume as failed when taskFlow.cancel rejects", async () => {
+    const taskFlow = createFakeTaskFlow({
+      cancel: vi.fn().mockRejectedValue(new Error("cancel transport error")),
+    });
+    const runner = createRunner({
+      ok: true,
+      status: "cancelled",
+      output: [],
+      requiresApproval: null,
+    });
+
+    const result = expectManagedFlowFailure(
+      await resumeManagedLobsterFlow(createResumeFlowParams(taskFlow, runner)),
+    );
+
+    expect(result.error.message).toBe("cancel transport error");
+    expect(taskFlow.finish).not.toHaveBeenCalled();
+    expect(taskFlow.fail).not.toHaveBeenCalled();
   });
 });
