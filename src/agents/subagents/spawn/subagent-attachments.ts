@@ -10,6 +10,7 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
 import { privateFileStore } from "../../../infra/private-file-store.js";
 import { resolveAgentWorkspaceDir } from "../../agent-scope.js";
+export { cleanupMaterializedSubagentAttachments } from "../subagent-attachment-cleanup.js";
 import {
   hasPromptUnsafeControlCharacter,
   wrapUntrustedPromptDataBlock,
@@ -80,6 +81,7 @@ type MaterializeSubagentAttachmentsResult =
       receipt: SubagentAttachmentReceipt;
       absDir: string;
       rootDir: string;
+      workspaceDir: string;
       retainOnSessionKeep: boolean;
       systemPromptSuffix: string;
     }
@@ -335,6 +337,7 @@ export async function materializeSubagentAttachments(params: {
   const absRootDir = path.join(childWorkspaceDir, ".openclaw", "attachments");
   const relDir = path.posix.join(".openclaw", "attachments", attachmentId);
   const absDir = path.join(absRootDir, attachmentId);
+  let store: ReturnType<typeof privateFileStore> | undefined;
 
   try {
     const prepared = prepareSubagentAttachments({
@@ -346,18 +349,21 @@ export async function materializeSubagentAttachments(params: {
       relDir,
       prepared.attachments.map((attachment) => attachment.name),
     );
-    await fs.mkdir(absDir, { recursive: true, mode: 0o700 });
-    const store = privateFileStore(absDir);
+    // The configured workspace may itself be a symlink, but attachment descendants must
+    // stay under its real root so a sandbox cannot redirect writes through .openclaw.
+    await fs.mkdir(childWorkspaceDir, { recursive: true, mode: 0o700 });
+    const workspaceStore = privateFileStore(await fs.realpath(childWorkspaceDir));
+    store = workspaceStore;
 
     const files: SubagentAttachmentReceiptFile[] = [];
     const writeJobs: Array<{ outPath: string; buf: Buffer }> = [];
     for (const { name, buf, bytes } of prepared.attachments) {
       const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-      writeJobs.push({ outPath: name, buf });
+      writeJobs.push({ outPath: path.posix.join(relDir, name), buf });
       files.push({ name, bytes, sha256 });
     }
 
-    await Promise.all(writeJobs.map(({ outPath, buf }) => store.writeText(outPath, buf)));
+    await Promise.all(writeJobs.map(({ outPath, buf }) => workspaceStore.writeText(outPath, buf)));
 
     const manifest = {
       relDir,
@@ -365,7 +371,9 @@ export async function materializeSubagentAttachments(params: {
       totalBytes: prepared.totalBytes,
       files,
     };
-    await store.writeJson(".manifest.json", manifest, { trailingNewline: true });
+    await workspaceStore.writeJson(path.posix.join(relDir, ".manifest.json"), manifest, {
+      trailingNewline: true,
+    });
 
     return {
       status: "ok",
@@ -377,6 +385,7 @@ export async function materializeSubagentAttachments(params: {
       },
       absDir,
       rootDir: absRootDir,
+      workspaceDir: childWorkspaceDir,
       retainOnSessionKeep: request.limits.retainOnSessionKeep,
       // File-consuming tools reject directories. List each already-validated
       // workspace-relative path so the child does not pass `${relDir}` to image/media loaders.
@@ -386,10 +395,12 @@ export async function materializeSubagentAttachments(params: {
         (params.mountPathHint ? `\nRequested mountPath hint: ${params.mountPathHint}.\n` : ""),
     };
   } catch (err) {
-    try {
-      await fs.rm(absDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort cleanup only.
+    if (store) {
+      try {
+        await store.remove(relDir);
+      } catch {
+        // Best-effort cleanup only.
+      }
     }
     return {
       status: "error",
