@@ -315,7 +315,9 @@ export function readPluginSdkSurfaceBudgets(env: NodeJS.ProcessEnv = process.env
       // +2: embedded foreground prompt context builder and its public context type.
       // +2: webhook body reader that leaves the response able to carry its own
       //     limit rejection, plus its webhook-ingress re-export.
-      4344,
+      // +1: canonical post-response request closer, so bundled webhook endpoints stop
+      //     shadowing it with their own teardown.
+      4345,
       env,
     ),
     publicFunctionExports: readPluginSdkSurfaceBudgetEnv(
@@ -410,7 +412,9 @@ export function readPluginSdkSurfaceBudgets(env: NodeJS.ProcessEnv = process.env
       // +1: embedded foreground prompt context builder.
       // +2: webhook body reader that leaves the response able to carry its own
       //     limit rejection, plus its webhook-ingress re-export.
-      2584,
+      // +1: canonical post-response request closer, so bundled webhook endpoints stop
+      //     shadowing it with their own teardown.
+      2585,
       env,
     ),
     publicDeprecatedExports: readPluginSdkSurfaceBudgetEnv(

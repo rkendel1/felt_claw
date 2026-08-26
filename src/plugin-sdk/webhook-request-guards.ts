@@ -20,6 +20,7 @@ export { resolveAcceptedBrowserOrigin } from "../gateway/origin-check.js";
 export type WebhookBodyReadProfile = "pre-auth" | "post-auth";
 
 export {
+  closeRequestAfterResponse,
   installRequestBodyLimitGuard,
   isRequestBodyLimitError,
   readJsonBodyWithLimit,
