@@ -62,6 +62,8 @@ test("sessions.cleanup handler emits sessions.changed on lifecycle-committed par
     req: {} as never,
     params: { allAgents: true, enforce: true },
     respond,
+    client: null,
+    isWebchatConnect: () => false,
     context: {
       broadcastToConnIds,
       getSessionEventSubscriberConnIds: () => new Set(["conn-1"]),
@@ -89,6 +91,8 @@ test("sessions.cleanup handler emits sessions.changed on lifecycle-committed par
   );
 
   expect(logDebug).toHaveBeenCalledWith(
-    expect.stringContaining("sessions.cleanup applied /tmp/fake/main/sessions.sqlite (failing publication)"),
+    expect.stringContaining(
+      "sessions.cleanup applied /tmp/fake/main/sessions.sqlite (failing publication)",
+    ),
   );
 });

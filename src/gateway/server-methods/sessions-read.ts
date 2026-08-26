@@ -511,6 +511,7 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
       .slice(0, 64);
     const limit = params.limit ?? 12;
     const maxChars = params.maxChars ?? 240;
+
     if (keys.length === 0) {
       respond(true, { ts: Date.now(), previews: [] } satisfies SessionsPreviewResult, undefined);
       return;
@@ -538,6 +539,8 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
           key,
           agentId: requestedAgent.agentId,
         });
+        // Fixed stores share a legacy path but resolve to owner-specific SQLite databases. Keep
+        // synthetic misses from poisoning another agent's real store entry in this batch.
         const storeCacheKey = `${cachedStoreTarget.agentId}\u0000${cachedStoreTarget.storePath}`;
         const store = storeCache.get(storeCacheKey) ?? cachedStoreTarget.store;
         storeCache.set(storeCacheKey, store);
@@ -568,6 +571,7 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
         previews.push({ key, status: "error", items: [] });
       }
     }
+
     respond(true, { ts: Date.now(), previews } satisfies SessionsPreviewResult, undefined);
   },
   "sessions.describe": ({ params, respond, context }) => {
@@ -629,16 +633,21 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
     respond(true, resolved, undefined);
   },
   "sessions.get": async ({ params, respond, context }) => {
-    const p = params as { key?: unknown; agentId?: unknown; limit?: unknown };
-    const key = typeof p.key === "string" ? p.key.trim() : "";
+    const p = params as {
+      key?: unknown;
+      sessionKey?: unknown;
+      limit?: unknown;
+      agentId?: unknown;
+    };
+    const key = requireSessionKey(p.key ?? p.sessionKey, respond);
     if (!key) {
-      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, "key is required"));
       return;
     }
     const limit =
       typeof p.limit === "number" && Number.isFinite(p.limit)
         ? Math.max(1, Math.floor(p.limit))
         : 200;
+
     const cfg = context.getRuntimeConfig();
     const requestedAgent = resolveRequestedGlobalAgentId(
       cfg,
@@ -666,7 +675,11 @@ export const sessionReadHandlers: GatewayRequestHandlers = {
         sessionKey: key,
         storePath,
       },
-      { maxMessages: limit, maxLines: limit * 20 + 20, allowResetArchiveFallback: true },
+      {
+        maxMessages: limit,
+        maxLines: limit * 20 + 20,
+        allowResetArchiveFallback: true,
+      },
     );
     respond(true, { messages }, undefined);
   },
