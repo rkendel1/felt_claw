@@ -47,7 +47,7 @@
 
 import os from "node:os";
 import path from "node:path";
-import { minimatch } from "minimatch";
+import { Minimatch, minimatch } from "minimatch";
 import { mutateConfigFile } from "openclaw/plugin-sdk/config-mutation";
 import { getRuntimeConfig } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import {
@@ -139,6 +139,61 @@ function normalizeGlobs(patterns: string[] | undefined): string[] {
   return patterns
     .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
     .map((p) => expandTilde(p.trim()));
+}
+
+/** True when `pattern` carries glob magic per minimatch's own definition —
+ * a bare literal path is not a glob and matches only its own string.
+ *
+ * `magicalBraces: true` is required so brace-only patterns such as
+ * `/vault/{alpha,beta}` count as magic. minimatch's default `hasMagic()`
+ * returns false for them, which would let `findBareAncestorAllowEntry`
+ * treat them as bare literals and suggest `/vault/{alpha,beta}/**` — a
+ * pattern that brace-expands to `/vault/alpha/**` + `/vault/beta/**`,
+ * silently broadening the grant beyond the operator's intent. The
+ * matchesAny / matchesAnyDeny paths below preserve brace semantics via
+ * minimatch's default expansion, so this keeps magic detection aligned. */
+function hasGlobMagic(pattern: string): boolean {
+  return new Minimatch(pattern, { magicalBraces: true }).hasMagic();
+}
+
+/** Collapse trailing separators and normalize backslashes for prefix/glob
+ * math, so "/data/" and "/data" compare identically to "/data/x". */
+function directoryGlobForm(pattern: string): string {
+  return pattern.replace(/\\/gu, "/").replace(/[\\/]+$/u, "");
+}
+
+/**
+ * Return the bare-literal allow entry that is a strict ancestor prefix of a
+ * denied path, if any. Such an entry looks like it should cover the path but
+ * matches only its own literal string.
+ *
+ * `isMarkedDirectory` is true only when the operator wrote a trailing slash
+ * (or backslash) on the entry — the one string-level signal of directory
+ * intent. The policy layer runs before node preflight and has no filesystem
+ * type information, so `/Users/x/Desktop` (intended as a directory) and
+ * `/etc/hosts` (intended as a single file) are indistinguishable without it.
+ * The caller uses this flag to decide whether to emit an unconditional
+ * recursive-glob recommendation (directory case) or a conditional one with
+ * an exact-file guard (ambiguous case), so a child-shaped request below an
+ * exact-file grant is never broadened by default.
+ */
+type BareAncestorMatch = { entry: string; isMarkedDirectory: boolean };
+
+function findBareAncestorAllowEntry(target: string, patterns: string[]): BareAncestorMatch | null {
+  const normalizedTarget = target.replace(/\\/gu, "/");
+  for (const pattern of patterns) {
+    if (hasGlobMagic(pattern)) {
+      continue;
+    }
+    const normalizedPattern = directoryGlobForm(pattern);
+    if (
+      normalizedTarget !== normalizedPattern &&
+      normalizedTarget.startsWith(`${normalizedPattern}/`)
+    ) {
+      return { entry: pattern, isMarkedDirectory: /[/\\]$/.test(pattern) };
+    }
+  }
+  return null;
 }
 
 function matchesAny(target: string, patterns: string[]): boolean {
@@ -296,11 +351,21 @@ export function evaluateFilePolicy(input: {
   }
 
   // 4. No allow match. Either askable on miss or hard-deny.
+  const allowMissReason = `path does not match any allow${input.kind === "read" ? "Read" : "Write"}Paths pattern`;
+  const bareAncestor = findBareAncestorAllowEntry(input.path, allowPatterns);
+  // Unmarked literals are ambiguous (directory vs exact-file grant): offer the
+  // /** fix conditionally so a single-file grant is never broadened by default.
+  const missReasonWithHint =
+    bareAncestor === null
+      ? allowMissReason
+      : bareAncestor.isMarkedDirectory
+        ? `${allowMissReason}; note: entry "${bareAncestor.entry}" has no glob suffix and matches only its literal path — use "${directoryGlobForm(bareAncestor.entry)}/**" to allow files inside the directory`
+        : `${allowMissReason}; note: entry "${bareAncestor.entry}" is a literal path and matches only its own string; if it was intended as a directory, use "${directoryGlobForm(bareAncestor.entry)}/**" to allow files inside it (do not broaden an exact-file grant like "/etc/hosts")`;
   if (askMode === "on-miss") {
     return {
       ok: false,
       code: "POLICY_DENIED",
-      reason: `path does not match any allow${input.kind === "read" ? "Read" : "Write"}Paths pattern`,
+      reason: missReasonWithHint,
       askable: true,
       askMode,
       maxBytes,
@@ -314,7 +379,7 @@ export function evaluateFilePolicy(input: {
     reason:
       allowPatterns.length === 0
         ? `no allow${input.kind === "read" ? "Read" : "Write"}Paths configured`
-        : `path does not match any allow${input.kind === "read" ? "Read" : "Write"}Paths pattern`,
+        : missReasonWithHint,
     askable: false,
     askMode,
     maxBytes,
