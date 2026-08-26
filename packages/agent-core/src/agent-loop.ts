@@ -31,6 +31,8 @@ import {
   appendInterruptedTurnMessage,
   createFailureMessage,
   createInterruptedTurnMessage,
+  isAcceptedYieldToolAbort,
+  isHandoffAbortError,
   isTurnHandoffAbort,
   normalizeCoreContextMessages,
 } from "./turn-interruption.js";
@@ -1581,8 +1583,17 @@ async function finalizeExecutedToolCall(
         isError = afterResult.isError ?? isError;
       }
     } catch (error) {
-      result = createErrorToolResult(coerceErrorMessage(error));
-      isError = true;
+      // Preserve an accepted handoff only for a causally identified abort:
+      // the hook threw the signal's own reason object (e.g., via
+      // signal.throwIfAborted()) or an Error wrapping it as cause. A genuine
+      // hook failure or an unrelated AbortError must remain an error.
+      if (
+        !isAcceptedYieldToolAbort(signal, prepared.toolCall.name) ||
+        !isHandoffAbortError(error, signal)
+      ) {
+        result = createErrorToolResult(coerceErrorMessage(error));
+        isError = true;
+      }
     }
   }
 
@@ -1640,6 +1651,15 @@ async function finalizeToolCallOutcome(
       isError: afterResult.isError ?? finalized.isError,
     };
   } catch (error) {
+    // An accepted handoff must keep the finalized outcome intact, but only
+    // for a causally identified abort; a genuine hook failure or an unrelated
+    // AbortError stays an error.
+    if (
+      isAcceptedYieldToolAbort(signal, finalized.toolCall.name) &&
+      isHandoffAbortError(error, signal)
+    ) {
+      return finalized;
+    }
     const errorResult = createErrorToolResult(coerceErrorMessage(error));
     return {
       ...finalized,
