@@ -232,8 +232,8 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the 
     "roughTokens": 0
   },
   "dynamicToolsJson": {
-    "chars": 54985,
-    "roughTokens": 13747
+    "chars": 55116,
+    "roughTokens": 13779
   },
   "openClawDeveloperInstructions": {
     "chars": 3390,
@@ -244,8 +244,8 @@ This is the deterministic model-bound layer stack OpenClaw can snapshot for the 
     "roughTokens": 6834
   },
   "totalWithDynamicToolsJson": {
-    "chars": 82323,
-    "roughTokens": 20581
+    "chars": 82454,
+    "roughTokens": 20614
   },
   "userInputText": {
     "chars": 863,
@@ -608,6 +608,7 @@ Full JSON: `codex-dynamic-tools.telegram-direct.json`
           "type": "string"
         },
         "channel": {
+          "description": "Name of one configured messaging provider, or \"all\" for broadcast; not a channel or conversation ID.",
           "type": "string"
         },
         "contentType": {
