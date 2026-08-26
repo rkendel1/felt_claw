@@ -182,6 +182,9 @@ export function createFeishuBroadcastIngressSettlement(params: {
             lane.status = "deferred";
             defer();
           },
+          // Liveness from a lane that is still queued behind an active turn must
+          // reach the transport claim, or its pre-adoption window never re-arms.
+          onDeferredHeartbeat: () => params.lifecycle?.onDeferredHeartbeat?.(),
           onAdoptionFinalizing: beginFinalizing,
           onAbandoned: async () => {
             if (
