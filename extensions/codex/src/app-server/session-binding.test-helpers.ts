@@ -1,15 +1,86 @@
 /** In-memory binding store helpers for Codex app-server tests. */
 export * from "./session-binding.js";
-import type { PluginStateSyncKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
+import type {
+  PluginBlobStore,
+  PluginStateSyncKeyedStore,
+} from "openclaw/plugin-sdk/plugin-state-runtime";
 import { resolveCodexSupervisionAppServerRuntimeOptions } from "./config.js";
 import { buildCodexAppServerConnectionFingerprint } from "./plugin-app-cache-key.js";
 import {
   bindingStoreKey,
   createCodexAppServerBindingStore,
+  type CodexAgentWorkspaceInstructionSnapshotMetadata,
   type CodexAppServerBindingStore,
   type CodexAppServerThreadBinding,
   type StoredCodexAppServerBinding,
 } from "./session-binding.js";
+
+type TestWorkspaceInstructionBlobStore = Pick<
+  PluginBlobStore<CodexAgentWorkspaceInstructionSnapshotMetadata>,
+  "delete" | "entries" | "lookup" | "registerIfAbsent"
+>;
+
+function createCodexTestWorkspaceInstructionSnapshotLock() {
+  let tail = Promise.resolve();
+  return async <T>(run: () => Promise<T>): Promise<T> => {
+    const previous = tail;
+    let release!: () => void;
+    tail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await run();
+    } finally {
+      release();
+    }
+  };
+}
+
+export function createCodexTestWorkspaceInstructionBlobs(): {
+  clear: () => void;
+  store: TestWorkspaceInstructionBlobStore;
+} {
+  const values = new Map<
+    string,
+    { bytes: Uint8Array; metadata: CodexAgentWorkspaceInstructionSnapshotMetadata }
+  >();
+  return {
+    clear: () => values.clear(),
+    store: {
+      async registerIfAbsent(key, bytes, metadata) {
+        if (values.has(key)) {
+          return false;
+        }
+        values.set(key, { bytes: Uint8Array.from(bytes), metadata });
+        return true;
+      },
+      async lookup(key) {
+        const value = values.get(key);
+        return value
+          ? {
+              key,
+              bytes: Uint8Array.from(value.bytes),
+              metadata: value.metadata,
+              sizeBytes: value.bytes.byteLength,
+              createdAt: 0,
+            }
+          : undefined;
+      },
+      async entries() {
+        return [...values].map(([key, value]) => ({
+          key,
+          metadata: value.metadata,
+          sizeBytes: value.bytes.byteLength,
+          createdAt: 0,
+        }));
+      },
+      async delete(key) {
+        return values.delete(key);
+      },
+    },
+  };
+}
 
 export function createCodexTestBindingStateStore(): PluginStateSyncKeyedStore<StoredCodexAppServerBinding> {
   const values = new Map<string, StoredCodexAppServerBinding>();
@@ -45,7 +116,11 @@ export function createCodexTestBindingStateStore(): PluginStateSyncKeyedStore<St
 }
 
 export function createCodexTestBindingStore(): CodexAppServerBindingStore {
-  return createCodexAppServerBindingStore(createCodexTestBindingStateStore());
+  const blobs = createCodexTestWorkspaceInstructionBlobs();
+  return createCodexAppServerBindingStore(createCodexTestBindingStateStore(), {
+    workspaceInstructionBlobs: blobs.store,
+    withWorkspaceInstructionSnapshotLock: createCodexTestWorkspaceInstructionSnapshotLock(),
+  });
 }
 
 export function buildCodexSupervisionTestConnectionFingerprint(
@@ -61,7 +136,11 @@ export function buildCodexSupervisionTestConnectionFingerprint(
 }
 
 const sharedStateStore = createCodexTestBindingStateStore();
-export const testCodexAppServerBindingStore = createCodexAppServerBindingStore(sharedStateStore);
+const sharedWorkspaceInstructionBlobs = createCodexTestWorkspaceInstructionBlobs();
+export const testCodexAppServerBindingStore = createCodexAppServerBindingStore(sharedStateStore, {
+  workspaceInstructionBlobs: sharedWorkspaceInstructionBlobs.store,
+  withWorkspaceInstructionSnapshotLock: createCodexTestWorkspaceInstructionSnapshotLock(),
+});
 const testSessionIdentities = new Map<
   string,
   { agentId: string; sessionId: string; sessionKey?: string }
@@ -69,6 +148,7 @@ const testSessionIdentities = new Map<
 
 export function resetCodexTestBindingStore(): void {
   sharedStateStore.clear();
+  sharedWorkspaceInstructionBlobs.clear();
   testSessionIdentities.clear();
 }
 

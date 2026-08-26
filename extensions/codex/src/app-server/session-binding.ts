@@ -13,7 +13,10 @@ import {
   type AuthProfileStore,
 } from "openclaw/plugin-sdk/agent-runtime";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import type { PluginStateSyncKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
+import type {
+  PluginBlobStore,
+  PluginStateSyncKeyedStore,
+} from "openclaw/plugin-sdk/plugin-state-runtime";
 import { getSessionEntry, resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
 import { asOptionalRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { z } from "zod";
@@ -26,6 +29,9 @@ const CODEX_APP_SERVER_NATIVE_AUTH_PROVIDER = "openai";
 const PUBLIC_OPENAI_MODEL_PROVIDER = "openai";
 const BINDING_LEASE_RETRY_INTERVAL_MS = 1_000;
 const BOUNDED_BINDING_FINGERPRINT_PATTERN = /^sha256:[a-f0-9]{64}$/i;
+const WORKSPACE_INSTRUCTION_SNAPSHOT_DIGEST_PATTERN = /^sha256:[a-f0-9]{64}$/;
+// Bound dead-peer orphan retention without rescanning both 50k-entry stores on every resume.
+const WORKSPACE_INSTRUCTION_ORPHAN_SWEEP_INTERVAL_MS = 5 * 60_000;
 
 export {
   CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
@@ -125,6 +131,16 @@ const optionalTimestampSchema = z
   .refine((value) => Number.isFinite(Date.parse(value)))
   .optional()
   .catch(undefined);
+const agentWorkspaceInstructionSnapshotRefSchema = z
+  .object({
+    version: z.literal(1),
+    key: z.string().regex(WORKSPACE_INSTRUCTION_SNAPSHOT_DIGEST_PATTERN),
+    digest: z.string().regex(WORKSPACE_INSTRUCTION_SNAPSHOT_DIGEST_PATTERN),
+  })
+  .strict()
+  .refine((value) => value.key === value.digest, {
+    message: "workspace instruction snapshot key must match its digest",
+  });
 const pendingSupervisionBranchSchema = z
   .object({
     sourceThreadId: z.string().trim().min(1),
@@ -210,9 +226,12 @@ const threadBindingSchema = z
     connectionScope: z.literal("supervision").optional(),
     supervisionSourceThreadId: z.string().trim().min(1).optional(),
     authProfileId: optionalStringSchema,
-    // Freeze OpenClaw-carried AGENTS.md at thread creation; bootstrap refreshes
-    // must not mutate the inherited policy of a resumed native session.
-    agentWorkspaceDeveloperInstructions: optionalNonBlankStringSchema,
+    // Freeze agent-workspace AGENTS.md at thread creation. Null records an
+    // intentionally empty snapshot; undefined identifies a legacy binding.
+    agentWorkspaceDeveloperInstructions: optionalNonBlankStringSchema.nullable(),
+    // Persisted bindings keep non-empty snapshot bytes in the plugin blob store.
+    // This internal reference is hydrated before the binding leaves the store.
+    agentWorkspaceDeveloperInstructionsRef: agentWorkspaceInstructionSnapshotRefSchema.optional(),
     model: optionalStringSchema,
     // Codex App Server owns selection for supervised and adopted threads. Keep
     // this marker across resumes so OpenClaw never substitutes a default or fallback.
@@ -281,6 +300,15 @@ const threadBindingSchema = z
       .catch(undefined),
   })
   .superRefine((binding, context) => {
+    if (
+      binding.agentWorkspaceDeveloperInstructions !== undefined &&
+      binding.agentWorkspaceDeveloperInstructionsRef !== undefined
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "workspace instructions must be stored inline or by reference, not both",
+      });
+    }
     if (binding.connectionScope === "supervision") {
       if (!binding.supervisionSourceThreadId) {
         context.addIssue({
@@ -344,6 +372,13 @@ const threadBindingSchema = z
 
 /** Durable Codex thread facts. Storage identity and schema stay outside this domain value. */
 export type CodexAppServerThreadBinding = z.infer<typeof threadBindingSchema>;
+export type CodexAgentWorkspaceInstructionSnapshotRef = z.infer<
+  typeof agentWorkspaceInstructionSnapshotRefSchema
+>;
+export type CodexAgentWorkspaceInstructionSnapshotMetadata = {
+  version: 1;
+  digest: string;
+};
 /** Persisted source snapshot and orphan-cleanup state for a supervised native branch. */
 export type CodexAppServerPendingSupervisionBranch = z.infer<typeof pendingSupervisionBranchSchema>;
 
@@ -556,6 +591,7 @@ type BindingStateStore = Pick<
 type BindingLeaseOwner = {
   token: string;
   failure?: Error;
+  retainCleared?: boolean;
 };
 
 function bindingLeaseLostError(key: string, cause?: unknown): Error {
@@ -674,9 +710,24 @@ export async function reclaimCurrentCodexSessionGeneration(params: {
 }
 
 /** Creates the single binding facade owned by the Codex plugin runtime. */
-export function createCodexAppServerBindingStore(
+type RawCodexAppServerBindingStore = CodexAppServerBindingStore & {
+  /** Internal permit that preserves mutation results while enforcing lease-before-snapshot-lock. */
+  withMutationLease<T>(
+    identity: CodexAppServerBindingIdentity,
+    run: () => Promise<T>,
+    options?: { shouldRetainCleared?: () => boolean },
+  ): Promise<T>;
+  /** Internal permit that leaves a missing binding missing and returns the caller's absent result. */
+  withExistingMutationLease<T>(
+    identity: CodexAppServerBindingIdentity,
+    run: () => Promise<T>,
+    onAbsent: () => T | Promise<T>,
+  ): Promise<T>;
+};
+
+function createRawCodexAppServerBindingStore(
   state: BindingStateStore,
-): CodexAppServerBindingStore {
+): RawCodexAppServerBindingStore {
   const update = state.update?.bind(state);
   if (!update) {
     throw new Error("Codex app-server bindings require atomic plugin-state updates");
@@ -814,6 +865,147 @@ export function createCodexAppServerBindingStore(
         throw new Error(`Timed out waiting for Codex binding lease: ${key}`);
       }
       await sleep(BINDING_LEASE_RETRY_INTERVAL_MS);
+    }
+  };
+
+  const withBindingLease = async <T>(
+    identity: CodexAppServerBindingIdentity,
+    run: () => Promise<T>,
+    options: {
+      allowRetired?: boolean;
+      requireExisting?: boolean;
+      shouldRetainCleared?: () => boolean;
+      onAbsent?: () => T | Promise<T>;
+    } = {},
+  ): Promise<T> => {
+    const key = bindingStoreKey(identity);
+    const owned = leaseContext.getStore();
+    const existingOwner = owned?.get(key);
+    if (existingOwner) {
+      const failureBeforeRun = existingOwner.failure;
+      if (failureBeforeRun) {
+        throw failureBeforeRun;
+      }
+      try {
+        const result = await run();
+        const failureAfterRun = existingOwner.failure;
+        if (failureAfterRun) {
+          throw failureAfterRun;
+        }
+        return result;
+      } finally {
+        if (options.shouldRetainCleared?.()) {
+          existingOwner.retainCleared = true;
+        }
+      }
+    }
+    const token = randomUUID();
+    let retainExistingCleared = false;
+    const acquisition = await transactKey(key, (current) => {
+      if (!current && options.requireExisting) {
+        return { result: "absent" as const };
+      }
+      if (current?.state === "cleared" && key.startsWith("conversation:legacy-")) {
+        retainExistingCleared = true;
+      }
+      if (
+        !options.allowRetired &&
+        current?.state === "cleared" &&
+        current.retired === true &&
+        ownsStoredSessionGeneration(identity, current)
+      ) {
+        return { result: "retired" as const };
+      }
+      const lease = { token, expiresAt: Date.now() + BINDING_LEASE_STALE_MS };
+      if (current?.state === "active") {
+        return {
+          result: "acquired" as const,
+          next: { ...current, ...preservedSessionGeneration(identity, current), lease },
+        };
+      }
+      if (current?.state === "cleared" && current.retired === true) {
+        return { result: "acquired" as const, next: { ...current, lease } };
+      }
+      return {
+        result: "acquired" as const,
+        next: {
+          version: 1,
+          state: "cleared",
+          ...preservedSessionGeneration(identity, current),
+          lease,
+        },
+      };
+    });
+    if (acquisition === "absent") {
+      if (!options.onAbsent) {
+        throw new Error(`Codex binding lease requires an existing row: ${key}`);
+      }
+      return await options.onAbsent();
+    }
+    if (acquisition === "retired") {
+      throw new Error(`Codex binding generation was retired: ${key}`);
+    }
+    const owner: BindingLeaseOwner = {
+      token,
+      ...(retainExistingCleared ? { retainCleared: true } : {}),
+    };
+    const nested = new Map(owned);
+    nested.set(key, owner);
+    // Long app-server RPCs can outlive the stale-owner window. Renew with an
+    // exact-token CAS so live work stays serialized while a replaced owner remains fenced.
+    const heartbeat = setInterval(() => renewLease(key, owner), BINDING_LEASE_RENEW_INTERVAL_MS);
+    heartbeat.unref();
+    try {
+      const result = await leaseContext.run(nested, run);
+      if (owner.failure) {
+        throw owner.failure;
+      }
+      return result;
+    } finally {
+      clearInterval(heartbeat);
+      if (options.shouldRetainCleared?.()) {
+        owner.retainCleared = true;
+      }
+      try {
+        const removeOwnedLease = (
+          raw: unknown,
+          matches: (current: StoredCodexAppServerBinding) => boolean,
+        ) => {
+          const current = readStoredCodexAppServerBinding(raw);
+          if (!current || !matches(current) || current.lease?.token !== token) {
+            return undefined;
+          }
+          const { lease: _lease, ...released } = current;
+          return released;
+        };
+        const releasedActive = update(key, (raw) =>
+          removeOwnedLease(raw, (current) => current.state === "active"),
+        );
+        if (!releasedActive) {
+          const releasedRetired = update(
+            key,
+            (raw) =>
+              removeOwnedLease(
+                raw,
+                (current) => current.state === "cleared" && current.retired === true,
+              ),
+            key.startsWith("session:") ? { ttlMs: PHYSICAL_SESSION_RETIRE_TTL_MS } : undefined,
+          );
+          if (!releasedRetired) {
+            update(
+              key,
+              (raw) => removeOwnedLease(raw, (current) => current.state === "cleared"),
+              owner.retainCleared ? undefined : { ttlMs: 1 },
+            );
+          }
+        }
+      } catch (error) {
+        // The bounded lease expires after a crashed or disconnected owner.
+        embeddedAgentLog.warn("failed to release codex app-server binding lease", {
+          key,
+          error,
+        });
+      }
     }
   };
 
@@ -1150,111 +1342,363 @@ export function createCodexAppServerBindingStore(
       }
     },
 
-    async withLease(identity, run) {
-      const key = bindingStoreKey(identity);
-      const owned = leaseContext.getStore();
-      const existingOwner = owned?.get(key);
-      if (existingOwner) {
-        const failureBeforeRun = existingOwner.failure;
-        if (failureBeforeRun) {
-          throw failureBeforeRun;
-        }
-        const result = await run();
-        const failureAfterRun = existingOwner.failure;
-        if (failureAfterRun) {
-          throw failureAfterRun;
-        }
-        return result;
-      }
-      const token = randomUUID();
-      const acquired = await transactKey(key, (current) => {
-        if (
-          current?.state === "cleared" &&
-          current.retired === true &&
-          ownsStoredSessionGeneration(identity, current)
-        ) {
-          return { result: false };
-        }
-        const lease = { token, expiresAt: Date.now() + BINDING_LEASE_STALE_MS };
-        if (current?.state === "active") {
-          return {
-            result: true,
-            next: { ...current, ...preservedSessionGeneration(identity, current), lease },
-          };
-        }
-        if (current?.state === "cleared" && current.retired === true) {
-          return { result: true, next: { ...current, lease } };
-        }
-        return {
-          result: true,
-          next: {
-            version: 1,
-            state: "cleared",
-            ...preservedSessionGeneration(identity, current),
-            lease,
-          },
-        };
+    withMutationLease: (identity, run, options) =>
+      withBindingLease(identity, run, {
+        allowRetired: true,
+        ...(options?.shouldRetainCleared
+          ? { shouldRetainCleared: options.shouldRetainCleared }
+          : {}),
+      }),
+    withExistingMutationLease: (identity, run, onAbsent) =>
+      withBindingLease(identity, run, {
+        allowRetired: true,
+        requireExisting: true,
+        onAbsent,
+      }),
+    withLease: (identity, run) => withBindingLease(identity, run),
+  };
+}
+
+type CodexWorkspaceInstructionBlobs = Pick<
+  PluginBlobStore<CodexAgentWorkspaceInstructionSnapshotMetadata>,
+  "delete" | "entries" | "lookup" | "registerIfAbsent"
+>;
+
+export type CodexWorkspaceInstructionSnapshotLock = <T>(run: () => Promise<T>) => Promise<T>;
+
+export type CodexAppServerBindingStoreOptions =
+  | {
+      workspaceInstructionBlobs?: undefined;
+      withWorkspaceInstructionSnapshotLock?: undefined;
+    }
+  | {
+      workspaceInstructionBlobs: CodexWorkspaceInstructionBlobs;
+      withWorkspaceInstructionSnapshotLock: CodexWorkspaceInstructionSnapshotLock;
+    };
+
+function hashWorkspaceInstructionSnapshot(bytes: Uint8Array): string {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+function readWorkspaceInstructionSnapshotRef(
+  value: unknown,
+  bindingKey: string,
+): CodexAgentWorkspaceInstructionSnapshotRef | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const stored = readStoredCodexAppServerBinding(value);
+  if (!stored) {
+    throw new Error(`Invalid Codex app-server binding row: ${bindingKey}`);
+  }
+  return stored?.state === "active"
+    ? stored.binding.agentWorkspaceDeveloperInstructionsRef
+    : undefined;
+}
+
+function stateReferencesWorkspaceInstructionSnapshot(
+  state: BindingStateStore,
+  key: string,
+): boolean {
+  return state
+    .entries()
+    .some(
+      ({ key: bindingKey, value }) =>
+        readWorkspaceInstructionSnapshotRef(value, bindingKey)?.key === key,
+    );
+}
+
+async function hydrateWorkspaceInstructionSnapshot(params: {
+  binding: CodexAppServerThreadBinding;
+  blobs: CodexWorkspaceInstructionBlobs;
+}): Promise<CodexAppServerThreadBinding> {
+  const ref = params.binding.agentWorkspaceDeveloperInstructionsRef;
+  if (!ref) {
+    return params.binding;
+  }
+  const entry = await params.blobs.lookup(ref.key);
+  if (!entry) {
+    throw new Error(`Missing Codex workspace instruction snapshot: ${ref.key}`);
+  }
+  const digest = hashWorkspaceInstructionSnapshot(entry.bytes);
+  if (
+    digest !== ref.digest ||
+    entry.metadata.version !== 1 ||
+    entry.metadata.digest !== ref.digest
+  ) {
+    throw new Error(`Corrupt Codex workspace instruction snapshot: ${ref.key}`);
+  }
+  let instructions: string;
+  try {
+    instructions = new TextDecoder("utf-8", { fatal: true }).decode(entry.bytes);
+  } catch (error) {
+    throw new Error(`Invalid UTF-8 Codex workspace instruction snapshot: ${ref.key}`, {
+      cause: error,
+    });
+  }
+  if (!instructions.trim()) {
+    throw new Error(`Empty Codex workspace instruction snapshot: ${ref.key}`);
+  }
+  const { agentWorkspaceDeveloperInstructionsRef: _ref, ...binding } = params.binding;
+  return {
+    ...binding,
+    agentWorkspaceDeveloperInstructions: instructions,
+  };
+}
+
+async function persistWorkspaceInstructionFields(params: {
+  fields: Partial<CodexAppServerThreadBinding>;
+  blobs: CodexWorkspaceInstructionBlobs;
+}): Promise<{
+  fields: Partial<CodexAppServerThreadBinding>;
+  createdKey?: string;
+}> {
+  if (!Object.hasOwn(params.fields, "agentWorkspaceDeveloperInstructions")) {
+    return { fields: params.fields };
+  }
+  const instructions = params.fields.agentWorkspaceDeveloperInstructions;
+  const fields: Partial<CodexAppServerThreadBinding> = {
+    ...params.fields,
+    agentWorkspaceDeveloperInstructionsRef: undefined,
+  };
+  if (typeof instructions !== "string") {
+    return { fields };
+  }
+  const bytes = new TextEncoder().encode(instructions);
+  const digest = hashWorkspaceInstructionSnapshot(bytes);
+  const ref: CodexAgentWorkspaceInstructionSnapshotRef = {
+    version: 1,
+    key: digest,
+    digest,
+  };
+  const created = await params.blobs.registerIfAbsent(ref.key, bytes, {
+    version: 1,
+    digest,
+  });
+  return {
+    fields: {
+      ...fields,
+      agentWorkspaceDeveloperInstructions: undefined,
+      agentWorkspaceDeveloperInstructionsRef: ref,
+    },
+    ...(created ? { createdKey: ref.key } : {}),
+  };
+}
+
+async function persistWorkspaceInstructionMutation(params: {
+  mutation: CodexAppServerBindingMutation;
+  blobs: CodexWorkspaceInstructionBlobs;
+}): Promise<{ mutation: CodexAppServerBindingMutation; createdKey?: string }> {
+  const { mutation, blobs } = params;
+  if (mutation.kind === "set" || mutation.kind === "replace-thread") {
+    const prepared = await persistWorkspaceInstructionFields({ fields: mutation.binding, blobs });
+    return {
+      mutation: {
+        ...mutation,
+        binding: validateBindingForWrite(prepared.fields),
+      },
+      ...(prepared.createdKey ? { createdKey: prepared.createdKey } : {}),
+    };
+  }
+  if (mutation.kind === "patch" || mutation.kind === "commit-pending-supervision-branch") {
+    const prepared = await persistWorkspaceInstructionFields({ fields: mutation.patch, blobs });
+    return {
+      mutation: { ...mutation, patch: prepared.fields },
+      ...(prepared.createdKey ? { createdKey: prepared.createdKey } : {}),
+    };
+  }
+  return { mutation };
+}
+
+function mutationPublishesWorkspaceInstructionSnapshot(
+  mutation: CodexAppServerBindingMutation,
+): boolean {
+  if (mutation.kind === "set" || mutation.kind === "replace-thread") {
+    return typeof mutation.binding.agentWorkspaceDeveloperInstructions === "string";
+  }
+  if (mutation.kind === "patch" || mutation.kind === "commit-pending-supervision-branch") {
+    return typeof mutation.patch.agentWorkspaceDeveloperInstructions === "string";
+  }
+  return false;
+}
+
+/**
+ * Creates the binding facade and optionally moves frozen workspace instructions
+ * behind content-addressed plugin blobs before any bounded state-row write.
+ */
+export function createCodexAppServerBindingStore(
+  state: BindingStateStore,
+  options: CodexAppServerBindingStoreOptions = {},
+): CodexAppServerBindingStore {
+  const raw = createRawCodexAppServerBindingStore(state);
+  const blobs = options.workspaceInstructionBlobs;
+  const withSnapshotMutationLock = options.withWorkspaceInstructionSnapshotLock;
+  if (Boolean(blobs) !== Boolean(withSnapshotMutationLock)) {
+    throw new Error(
+      "Codex workspace instruction blobs and shared snapshot lock are required together",
+    );
+  }
+  if (!blobs) {
+    return raw;
+  }
+  if (!withSnapshotMutationLock) {
+    throw new Error("Codex workspace instruction snapshot lock is unavailable");
+  }
+
+  let lastSuccessfulOrphanSweepAt: number | undefined;
+  const cleanupIfUnreferenced = async (key: string | undefined): Promise<boolean> => {
+    if (!key || stateReferencesWorkspaceInstructionSnapshot(state, key)) {
+      return true;
+    }
+    try {
+      await blobs.delete(key);
+      return true;
+    } catch (error) {
+      lastSuccessfulOrphanSweepAt = undefined;
+      embeddedAgentLog.warn("failed to clean codex workspace instruction snapshot", {
+        key,
+        error,
       });
-      if (!acquired) {
-        throw new Error(`Codex binding generation was retired: ${key}`);
-      }
-      const owner: BindingLeaseOwner = { token };
-      const nested = new Map(owned);
-      nested.set(key, owner);
-      // Long app-server RPCs can outlive the stale-owner window. Renew with an
-      // exact-token CAS so live work stays serialized while a replaced owner remains fenced.
-      const heartbeat = setInterval(() => renewLease(key, owner), BINDING_LEASE_RENEW_INTERVAL_MS);
-      heartbeat.unref();
-      try {
-        const result = await leaseContext.run(nested, run);
-        if (owner.failure) {
-          throw owner.failure;
-        }
-        return result;
-      } finally {
-        clearInterval(heartbeat);
+      return false;
+    }
+  };
+
+  const ensureOrphansSwept = async (): Promise<void> => {
+    const now = Date.now();
+    if (
+      lastSuccessfulOrphanSweepAt !== undefined &&
+      now >= lastSuccessfulOrphanSweepAt &&
+      now - lastSuccessfulOrphanSweepAt < WORKSPACE_INSTRUCTION_ORPHAN_SWEEP_INTERVAL_MS
+    ) {
+      return;
+    }
+    // Clear the completion marker before scanning so any listing or deletion
+    // failure makes the next operation retry instead of poisoning this facade.
+    lastSuccessfulOrphanSweepAt = undefined;
+    let cleanupFailed = false;
+    const referencedKeys = new Set(
+      state
+        .entries()
+        .map(({ key, value }) => readWorkspaceInstructionSnapshotRef(value, key)?.key)
+        .filter((key): key is string => key !== undefined),
+    );
+    for (const entry of await blobs.entries()) {
+      if (!referencedKeys.has(entry.key)) {
         try {
-          const removeOwnedLease = (
-            raw: unknown,
-            matches: (current: StoredCodexAppServerBinding) => boolean,
-          ) => {
-            const current = readStoredCodexAppServerBinding(raw);
-            if (!current || !matches(current) || current.lease?.token !== token) {
-              return undefined;
-            }
-            const { lease: _lease, ...released } = current;
-            return released;
-          };
-          const releasedActive = update(key, (raw) =>
-            removeOwnedLease(raw, (current) => current.state === "active"),
-          );
-          if (!releasedActive) {
-            const releasedRetired = update(
-              key,
-              (raw) =>
-                removeOwnedLease(
-                  raw,
-                  (current) => current.state === "cleared" && current.retired === true,
-                ),
-              key.startsWith("session:") ? { ttlMs: PHYSICAL_SESSION_RETIRE_TTL_MS } : undefined,
-            );
-            if (!releasedRetired) {
-              update(
-                key,
-                (raw) => removeOwnedLease(raw, (current) => current.state === "cleared"),
-                { ttlMs: 1 },
-              );
-            }
-          }
+          await blobs.delete(entry.key);
         } catch (error) {
-          // The bounded lease expires after a crashed or disconnected owner.
-          embeddedAgentLog.warn("failed to release codex app-server binding lease", {
-            key,
+          cleanupFailed = true;
+          embeddedAgentLog.warn("failed to clean orphaned codex workspace instruction snapshot", {
+            key: entry.key,
             error,
           });
         }
       }
+    }
+    if (!cleanupFailed) {
+      lastSuccessfulOrphanSweepAt = Date.now();
+    }
+  };
+
+  const withSnapshotStoreLock = async <T>(run: () => Promise<T>): Promise<T> =>
+    await withSnapshotMutationLock(async () => {
+      await ensureOrphansSwept();
+      return await run();
+    });
+
+  const mutateAndCleanup = async (
+    identity: CodexAppServerBindingIdentity,
+    mutation: CodexAppServerBindingMutation,
+  ): Promise<boolean> => {
+    const key = bindingStoreKey(identity);
+    let mutationApplied = false;
+    return await raw.withMutationLease(
+      identity,
+      async () =>
+        withSnapshotStoreLock(async () => {
+          const previousRef = readWorkspaceInstructionSnapshotRef(state.lookup(key), key);
+          const publishesSnapshot = mutationPublishesWorkspaceInstructionSnapshot(mutation);
+          const previousSuccessfulSweepAt = lastSuccessfulOrphanSweepAt;
+          if (publishesSnapshot) {
+            // Registration and the bounded-row update are separate durable writes. Re-arm
+            // reconciliation before registration so a throw after the blob commit cannot
+            // leave this long-lived facade believing its orphan scan is still current.
+            lastSuccessfulOrphanSweepAt = undefined;
+          }
+          const prepared = await persistWorkspaceInstructionMutation({ mutation, blobs });
+          let applied: boolean;
+          try {
+            applied = await raw.mutate(identity, prepared.mutation);
+            mutationApplied = applied;
+          } catch (error) {
+            await cleanupIfUnreferenced(prepared.createdKey);
+            throw error;
+          }
+          const nextRef = readWorkspaceInstructionSnapshotRef(state.lookup(key), key);
+          let cleanupSucceeded = true;
+          if (previousRef?.key !== nextRef?.key) {
+            cleanupSucceeded = await cleanupIfUnreferenced(previousRef?.key);
+          }
+          if (!applied) {
+            cleanupSucceeded =
+              (await cleanupIfUnreferenced(prepared.createdKey)) && cleanupSucceeded;
+          }
+          if (publishesSnapshot && applied && cleanupSucceeded) {
+            // Preserve the prior sweep time instead of refreshing it: a peer may have
+            // crashed since that scan, and the bounded periodic retry must still mature.
+            lastSuccessfulOrphanSweepAt = previousSuccessfulSweepAt;
+          }
+          return applied;
+        }),
+      {
+        shouldRetainCleared: () =>
+          mutationApplied && mutation.kind === "clear" && key.startsWith("conversation:legacy-"),
+      },
+    );
+  };
+
+  const clearGenerationAndCleanup = async <T>(
+    identity: Extract<CodexAppServerBindingIdentity, { kind: "session" }>,
+    clear: () => Promise<T>,
+    absentResult: T,
+  ): Promise<T> => {
+    const key = bindingStoreKey(identity);
+    return await raw.withExistingMutationLease(
+      identity,
+      async () =>
+        withSnapshotStoreLock(async () => {
+          const previousRef = readWorkspaceInstructionSnapshotRef(state.lookup(key), key);
+          const result = await clear();
+          const nextRef = readWorkspaceInstructionSnapshotRef(state.lookup(key), key);
+          if (previousRef?.key !== nextRef?.key) {
+            await cleanupIfUnreferenced(previousRef?.key);
+          }
+          return result;
+        }),
+      () => absentResult,
+    );
+  };
+
+  return {
+    ...(raw.managedThreads ? { managedThreads: raw.managedThreads } : {}),
+    async read(identity) {
+      return await withSnapshotStoreLock(async () => {
+        const binding = await raw.read(identity);
+        return binding ? await hydrateWorkspaceInstructionSnapshot({ binding, blobs }) : undefined;
+      });
     },
+    hasOtherThreadOwner: (threadId, currentIdentity) =>
+      raw.hasOtherThreadOwner(threadId, currentIdentity),
+    mutate: mutateAndCleanup,
+    prepareSessionGenerationReclaim: (identity) => raw.prepareSessionGenerationReclaim(identity),
+    adoptSessionGeneration: (identity, expectedPreviousSessionId) =>
+      raw.adoptSessionGeneration(identity, expectedPreviousSessionId),
+    resetSessionGeneration: (identity) =>
+      clearGenerationAndCleanup(identity, () => raw.resetSessionGeneration(identity), "absent"),
+    retireSessionGeneration: (identity) =>
+      clearGenerationAndCleanup(identity, () => raw.retireSessionGeneration(identity), "absent"),
+    withThreadArchiveFence: (run) => raw.withThreadArchiveFence(run),
+    withLease: (identity, run) => raw.withLease(identity, run),
   };
 }
 
@@ -1372,9 +1816,7 @@ function ownsStoredSessionGeneration(
   );
 }
 
-function validateBindingForWrite(
-  binding: CodexAppServerThreadBinding,
-): CodexAppServerThreadBinding {
+function validateBindingForWrite(binding: unknown): CodexAppServerThreadBinding {
   const validated = readCodexAppServerThreadBinding(binding);
   if (!validated) {
     throw new Error("Invalid Codex app-server thread binding");

@@ -2,9 +2,15 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { PluginStateSyncKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import type {
+  PluginBlobStore,
+  PluginStateSyncKeyedStore,
+} from "openclaw/plugin-sdk/plugin-state-runtime";
 import {
+  createPluginBlobStoreForTests,
   createPluginStateSyncKeyedStoreForTests,
+  resetPluginBlobStoreForTests,
   resetPluginStateStoreForTests,
 } from "openclaw/plugin-sdk/plugin-state-test-runtime";
 import { upsertSessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
@@ -17,8 +23,37 @@ import {
   hashCodexAppServerBindingFingerprint,
   readCodexAppServerThreadBinding,
   reclaimCurrentCodexSessionGeneration,
+  type CodexAgentWorkspaceInstructionSnapshotMetadata,
   type StoredCodexAppServerBinding,
 } from "./session-binding.js";
+import { useAutoCleanupTempDirTracker } from "./test-support.js";
+import {
+  createCodexWorkspaceInstructionSnapshotLock,
+  resolveCodexWorkspaceInstructionSnapshotLockTarget,
+} from "./workspace-instruction-snapshot-lock.js";
+
+type TestWorkspaceInstructionBlobs = Pick<
+  PluginBlobStore<CodexAgentWorkspaceInstructionSnapshotMetadata>,
+  "delete" | "entries" | "lookup" | "registerIfAbsent"
+>;
+
+function gateWorkspaceInstructionRegistration(params: {
+  blobs: TestWorkspaceInstructionBlobs;
+  registered: ReturnType<typeof createDeferred<void>>;
+  release: ReturnType<typeof createDeferred<void>>;
+}): TestWorkspaceInstructionBlobs {
+  return {
+    delete: (key) => params.blobs.delete(key),
+    entries: () => params.blobs.entries(),
+    lookup: (key) => params.blobs.lookup(key),
+    async registerIfAbsent(key, bytes, metadata, options) {
+      const created = await params.blobs.registerIfAbsent(key, bytes, metadata, options);
+      params.registered.resolve();
+      await params.release.promise;
+      return created;
+    },
+  };
+}
 
 function createStateStore() {
   const values = new Map<string, StoredCodexAppServerBinding>();
@@ -54,12 +89,29 @@ function createStateStore() {
   return { state, values };
 }
 
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+
 afterEach(() => {
   vi.useRealTimers();
+  resetPluginBlobStoreForTests({ closeDatabase: false });
   resetPluginStateStoreForTests();
 });
 
 describe("Codex app-server binding store", () => {
+  it("requires workspace instruction blobs and their shared lock together", () => {
+    const { state } = createStateStore();
+    expect(() =>
+      createCodexAppServerBindingStore(state, {
+        workspaceInstructionBlobs: {},
+      } as never),
+    ).toThrow("blobs and shared snapshot lock are required together");
+    expect(() =>
+      createCodexAppServerBindingStore(state, {
+        withWorkspaceInstructionSnapshotLock: async (run: () => Promise<unknown>) => await run(),
+      } as never),
+    ).toThrow("blobs and shared snapshot lock are required together");
+  });
+
   it("normalizes the retired approval policy in persisted bindings", () => {
     expect(
       readCodexAppServerThreadBinding({
@@ -621,6 +673,609 @@ describe("Codex app-server binding store", () => {
       resetPluginStateStoreForTests();
       fs.rmSync(stateDir, { recursive: true, force: true });
     }
+  });
+
+  it("keeps oversized frozen instructions behind one shared durable reference", async () => {
+    const stateDir = tempDirs.make("openclaw-codex-binding-blob-");
+    const env = { ...process.env, OPENCLAW_STATE_DIR: stateDir };
+    try {
+      const state = createPluginStateSyncKeyedStoreForTests<StoredCodexAppServerBinding>("codex", {
+        namespace: "app-server-thread-bindings-blob-test",
+        maxEntries: CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
+        env,
+      });
+      const blobs = createPluginBlobStoreForTests<CodexAgentWorkspaceInstructionSnapshotMetadata>(
+        "codex",
+        {
+          namespace: "app-server-workspace-instructions-test",
+          maxEntries: 50_000,
+          maxBytesPerEntry: 100 * 1024 * 1024,
+          maxBytesPerNamespace: 512 * 1024 * 1024,
+          overflowPolicy: "reject-new",
+        },
+        env,
+      );
+      const orphanKey = `sha256:${"f".repeat(64)}`;
+      await blobs.register(orphanKey, new TextEncoder().encode("orphaned snapshot"), {
+        version: 1,
+        digest: orphanKey,
+      });
+      const withRealLock = createCodexWorkspaceInstructionSnapshotLock(
+        resolveCodexWorkspaceInstructionSnapshotLockTarget(stateDir),
+      );
+      const store = createCodexAppServerBindingStore(state, {
+        workspaceInstructionBlobs: blobs,
+        withWorkspaceInstructionSnapshotLock: withRealLock,
+      });
+      const missing = {
+        kind: "session" as const,
+        agentId: "main",
+        sessionId: "missing-blob-binding",
+      };
+      await expect(store.resetSessionGeneration(missing)).resolves.toBe("absent");
+      await expect(store.retireSessionGeneration(missing)).resolves.toBe("absent");
+      expect(state.lookup(bindingStoreKey(missing))).toBeUndefined();
+      const instructions = `# Frozen AGENTS.md\n${"workspace-rule\n".repeat(6_000)}`;
+      expect(Buffer.byteLength(instructions, "utf8")).toBeGreaterThan(65_536);
+      const first = { kind: "conversation" as const, bindingId: "oversized-first" };
+      const second = { kind: "conversation" as const, bindingId: "oversized-second" };
+
+      for (const [identity, threadId] of [
+        [first, "thread-first"],
+        [second, "thread-second"],
+      ] as const) {
+        await expect(
+          store.mutate(identity, {
+            kind: "set",
+            binding: {
+              threadId,
+              cwd: "/repo",
+              agentWorkspaceDeveloperInstructions: instructions,
+            },
+          }),
+        ).resolves.toBe(true);
+      }
+
+      const stored = state.lookup(bindingStoreKey(first));
+      expect(JSON.stringify(stored).length).toBeLessThan(1_024);
+      expect(stored).toMatchObject({
+        state: "active",
+        binding: {
+          agentWorkspaceDeveloperInstructionsRef: {
+            version: 1,
+            key: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+            digest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+          },
+        },
+      });
+      expect(stored).not.toHaveProperty("binding.agentWorkspaceDeveloperInstructions");
+      const ref =
+        stored?.state === "active"
+          ? stored.binding.agentWorkspaceDeveloperInstructionsRef
+          : undefined;
+      expect(ref).toBeDefined();
+      await expect(blobs.lookup(orphanKey)).resolves.toBeUndefined();
+      await expect(blobs.entries()).resolves.toHaveLength(1);
+      await expect(store.read(first)).resolves.toMatchObject({
+        agentWorkspaceDeveloperInstructions: instructions,
+      });
+      await expect(store.read(second)).resolves.toMatchObject({
+        agentWorkspaceDeveloperInstructions: instructions,
+      });
+
+      await expect(store.mutate(first, { kind: "clear" })).resolves.toBe(true);
+      await expect(blobs.lookup(ref!.key)).resolves.toBeDefined();
+      await expect(store.read(second)).resolves.toMatchObject({
+        agentWorkspaceDeveloperInstructions: instructions,
+      });
+
+      await expect(store.mutate(second, { kind: "clear" })).resolves.toBe(true);
+      await expect(blobs.lookup(ref!.key)).resolves.toBeUndefined();
+
+      const legacy = { kind: "conversation" as const, bindingId: "legacy-oversized" };
+      await expect(
+        store.mutate(legacy, {
+          kind: "set",
+          binding: {
+            threadId: "thread-legacy-oversized",
+            cwd: "/repo",
+            agentWorkspaceDeveloperInstructions: instructions,
+          },
+        }),
+      ).resolves.toBe(true);
+      await store.withLease(legacy, async () => {
+        await expect(store.mutate(legacy, { kind: "clear" })).resolves.toBe(true);
+      });
+      expect(state.lookup(bindingStoreKey(legacy))).toEqual({ version: 1, state: "cleared" });
+      await expect(blobs.lookup(ref!.key)).resolves.toBeUndefined();
+      const now = Date.now();
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+      await expect(
+        store.mutate(legacy, {
+          kind: "patch",
+          threadId: "missing-thread",
+          patch: { model: "should-not-expire-provenance" },
+        }),
+      ).resolves.toBe(false);
+      vi.advanceTimersByTime(2);
+      expect(state.lookup(bindingStoreKey(legacy))).toEqual({ version: 1, state: "cleared" });
+
+      const missingLegacy = {
+        kind: "conversation" as const,
+        bindingId: "legacy-missing-oversized",
+      };
+      await expect(
+        store.mutate(missingLegacy, {
+          kind: "patch",
+          threadId: "missing-thread",
+          patch: { model: "should-not-persist" },
+        }),
+      ).resolves.toBe(false);
+      vi.advanceTimersByTime(2);
+      expect(state.lookup(bindingStoreKey(missingLegacy))).toBeUndefined();
+
+      let rejectNextUpdate = false;
+      const failingState: Pick<
+        PluginStateSyncKeyedStore<StoredCodexAppServerBinding>,
+        "entries" | "lookup" | "update"
+      > = {
+        entries: () => state.entries(),
+        lookup: (key) => state.lookup(key),
+        update(key, updateValue, options) {
+          if (rejectNextUpdate) {
+            rejectNextUpdate = false;
+            throw new Error("forced binding update failure");
+          }
+          return state.update!(key, updateValue, options);
+        },
+      };
+      const rejectingStore = createCodexAppServerBindingStore(failingState, {
+        workspaceInstructionBlobs: blobs,
+        withWorkspaceInstructionSnapshotLock: async (run) =>
+          withRealLock(async () => {
+            rejectNextUpdate = true;
+            return await run();
+          }),
+      });
+      const rejectedLegacy = {
+        kind: "conversation" as const,
+        bindingId: "legacy-rejected-clear",
+      };
+      await expect(rejectingStore.mutate(rejectedLegacy, { kind: "clear" })).rejects.toThrow(
+        "forced binding update failure",
+      );
+      vi.advanceTimersByTime(2);
+      expect(state.lookup(bindingStoreKey(rejectedLegacy))).toBeUndefined();
+    } finally {
+      resetPluginBlobStoreForTests();
+      resetPluginStateStoreForTests();
+    }
+  });
+
+  it("fails closed on malformed snapshot references without deleting their blobs", async () => {
+    const stateDir = tempDirs.make("openclaw-codex-binding-malformed-ref-");
+    const env = { ...process.env, OPENCLAW_STATE_DIR: stateDir };
+    try {
+      const state = createPluginStateSyncKeyedStoreForTests<StoredCodexAppServerBinding>("codex", {
+        namespace: "app-server-thread-bindings-malformed-ref-test",
+        maxEntries: CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
+        env,
+      });
+      const blobs = createPluginBlobStoreForTests<CodexAgentWorkspaceInstructionSnapshotMetadata>(
+        "codex",
+        {
+          namespace: "app-server-workspace-instructions-malformed-ref-test",
+          maxEntries: 50_000,
+          maxBytesPerEntry: 100 * 1024 * 1024,
+          maxBytesPerNamespace: 512 * 1024 * 1024,
+          overflowPolicy: "reject-new",
+        },
+        env,
+      );
+      const snapshotKey = `sha256:${"a".repeat(64)}`;
+      await blobs.register(snapshotKey, new TextEncoder().encode("protected snapshot"), {
+        version: 1,
+        digest: snapshotKey,
+      });
+      const identity = { kind: "conversation" as const, bindingId: "malformed-ref" };
+      state.register(bindingStoreKey(identity), {
+        version: 1,
+        state: "active",
+        binding: {
+          threadId: "thread-malformed-ref",
+          cwd: "/repo",
+          agentWorkspaceDeveloperInstructionsRef: {
+            version: 1,
+            key: snapshotKey,
+            digest: `sha256:${"b".repeat(64)}`,
+          },
+        },
+      } as never);
+      const store = createCodexAppServerBindingStore(state, {
+        workspaceInstructionBlobs: blobs,
+        withWorkspaceInstructionSnapshotLock: createCodexWorkspaceInstructionSnapshotLock(
+          resolveCodexWorkspaceInstructionSnapshotLockTarget(stateDir),
+        ),
+      });
+
+      await expect(store.read(identity)).rejects.toThrow(
+        `Invalid Codex app-server binding row: ${bindingStoreKey(identity)}`,
+      );
+      await expect(blobs.lookup(snapshotKey)).resolves.toBeDefined();
+      await expect(blobs.entries()).resolves.toHaveLength(1);
+    } finally {
+      resetPluginBlobStoreForTests();
+      resetPluginStateStoreForTests();
+    }
+  });
+
+  it("retries interrupted-publication cleanup and periodically reconciles peer orphans", async () => {
+    const stateDir = tempDirs.make("openclaw-codex-binding-orphan-retry-");
+    const env = { ...process.env, OPENCLAW_STATE_DIR: stateDir };
+    try {
+      const state = createPluginStateSyncKeyedStoreForTests<StoredCodexAppServerBinding>("codex", {
+        namespace: "app-server-thread-bindings-orphan-retry-test",
+        maxEntries: CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
+        env,
+      });
+      const blobs = createPluginBlobStoreForTests<CodexAgentWorkspaceInstructionSnapshotMetadata>(
+        "codex",
+        {
+          namespace: "app-server-workspace-instructions-orphan-retry-test",
+          maxEntries: 50_000,
+          maxBytesPerEntry: 100 * 1024 * 1024,
+          maxBytesPerNamespace: 512 * 1024 * 1024,
+          overflowPolicy: "reject-new",
+        },
+        env,
+      );
+      let interruptedPublicationKey: string | undefined;
+      let failAfterRegistration = true;
+      let failedOrphanDeleteAttempts = 0;
+      const retryingBlobs: TestWorkspaceInstructionBlobs = {
+        async delete(key) {
+          if (key === interruptedPublicationKey) {
+            failedOrphanDeleteAttempts += 1;
+            if (failedOrphanDeleteAttempts === 1) {
+              throw new Error("forced transient orphan cleanup failure");
+            }
+          }
+          return await blobs.delete(key);
+        },
+        entries: () => blobs.entries(),
+        lookup: (key) => blobs.lookup(key),
+        async registerIfAbsent(key, bytes, metadata, options) {
+          const created = await blobs.registerIfAbsent(key, bytes, metadata, options);
+          if (failAfterRegistration) {
+            failAfterRegistration = false;
+            interruptedPublicationKey = key;
+            throw new Error("forced interruption after blob registration");
+          }
+          return created;
+        },
+      };
+      const store = createCodexAppServerBindingStore(state, {
+        workspaceInstructionBlobs: retryingBlobs,
+        withWorkspaceInstructionSnapshotLock: createCodexWorkspaceInstructionSnapshotLock(
+          resolveCodexWorkspaceInstructionSnapshotLockTarget(stateDir),
+        ),
+      });
+      const probe = { kind: "conversation" as const, bindingId: "orphan-retry-probe" };
+      await expect(store.read(probe)).resolves.toBeUndefined();
+
+      const interrupted = { kind: "conversation" as const, bindingId: "orphan-interrupted" };
+      const interruptedInstructions = `# Frozen AGENTS.md\n${"same-facade-retry ".repeat(4_300)}`;
+      expect(new TextEncoder().encode(interruptedInstructions).byteLength).toBeGreaterThan(65_536);
+      await expect(
+        store.mutate(interrupted, {
+          kind: "set",
+          binding: {
+            threadId: "thread-orphan-interrupted",
+            cwd: "/repo",
+            agentWorkspaceDeveloperInstructions: interruptedInstructions,
+          },
+        }),
+      ).rejects.toThrow("forced interruption after blob registration");
+      expect(interruptedPublicationKey).toMatch(/^sha256:[a-f0-9]{64}$/);
+      if (!interruptedPublicationKey) {
+        throw new Error("missing interrupted publication key");
+      }
+      await expect(blobs.lookup(interruptedPublicationKey)).resolves.toBeDefined();
+      expect(state.lookup(bindingStoreKey(interrupted))?.state).not.toBe("active");
+
+      await expect(store.read(probe)).resolves.toBeUndefined();
+      expect(failedOrphanDeleteAttempts).toBe(1);
+      await expect(blobs.lookup(interruptedPublicationKey)).resolves.toBeDefined();
+
+      await expect(store.read(probe)).resolves.toBeUndefined();
+      expect(failedOrphanDeleteAttempts).toBe(2);
+      await expect(blobs.lookup(interruptedPublicationKey)).resolves.toBeUndefined();
+
+      const peerState = createPluginStateSyncKeyedStoreForTests<StoredCodexAppServerBinding>(
+        "codex",
+        {
+          namespace: "app-server-thread-bindings-orphan-retry-test",
+          maxEntries: CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
+          env,
+        },
+      );
+      const peerBlobs =
+        createPluginBlobStoreForTests<CodexAgentWorkspaceInstructionSnapshotMetadata>(
+          "codex",
+          {
+            namespace: "app-server-workspace-instructions-orphan-retry-test",
+            maxEntries: 50_000,
+            maxBytesPerEntry: 100 * 1024 * 1024,
+            maxBytesPerNamespace: 512 * 1024 * 1024,
+            overflowPolicy: "reject-new",
+          },
+          env,
+        );
+      let peerOrphanKey: string | undefined;
+      const interruptedPeerPublisher = createCodexAppServerBindingStore(peerState, {
+        workspaceInstructionBlobs: {
+          delete: (key) => peerBlobs.delete(key),
+          entries: () => peerBlobs.entries(),
+          lookup: (key) => peerBlobs.lookup(key),
+          async registerIfAbsent(key, bytes, metadata, options) {
+            await peerBlobs.registerIfAbsent(key, bytes, metadata, options);
+            peerOrphanKey = key;
+            throw new Error("forced peer exit after blob registration");
+          },
+        },
+        withWorkspaceInstructionSnapshotLock: createCodexWorkspaceInstructionSnapshotLock(
+          resolveCodexWorkspaceInstructionSnapshotLockTarget(stateDir),
+        ),
+      });
+      const peerInterrupted = { kind: "conversation" as const, bindingId: "peer-interrupted" };
+      const peerInterruptedInstructions = `# Frozen AGENTS.md\n${"peer-crash ".repeat(6_100)}`;
+      expect(new TextEncoder().encode(peerInterruptedInstructions).byteLength).toBeGreaterThan(
+        65_536,
+      );
+      await expect(
+        interruptedPeerPublisher.mutate(peerInterrupted, {
+          kind: "set",
+          binding: {
+            threadId: "thread-peer-interrupted",
+            cwd: "/repo",
+            agentWorkspaceDeveloperInstructions: peerInterruptedInstructions,
+          },
+        }),
+      ).rejects.toThrow("forced peer exit after blob registration");
+      expect(peerOrphanKey).toMatch(/^sha256:[a-f0-9]{64}$/);
+      if (!peerOrphanKey) {
+        throw new Error("missing peer orphan key");
+      }
+      await expect(blobs.lookup(peerOrphanKey)).resolves.toBeDefined();
+
+      const now = Date.now();
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(now + 5 * 60_000 + 1);
+      try {
+        await expect(store.read(probe)).resolves.toBeUndefined();
+      } finally {
+        nowSpy.mockRestore();
+      }
+      await expect(blobs.lookup(peerOrphanKey)).resolves.toBeUndefined();
+
+      const target = { kind: "conversation" as const, bindingId: "orphan-retry-target" };
+      const instructions = "# Frozen AGENTS.md\nRecover cleanup before the next publication.";
+      await expect(
+        store.mutate(target, {
+          kind: "set",
+          binding: {
+            threadId: "thread-orphan-retry",
+            cwd: "/repo",
+            agentWorkspaceDeveloperInstructions: instructions,
+          },
+        }),
+      ).resolves.toBe(true);
+      await expect(store.read(target)).resolves.toMatchObject({
+        agentWorkspaceDeveloperInstructions: instructions,
+      });
+      await expect(blobs.entries()).resolves.toHaveLength(1);
+    } finally {
+      resetPluginBlobStoreForTests();
+      resetPluginStateStoreForTests();
+    }
+  });
+
+  it("serializes first-use orphan sweeping behind oversized snapshot publication", async () => {
+    const stateDir = tempDirs.make("openclaw-codex-binding-publish-race-");
+    const env = { ...process.env, OPENCLAW_STATE_DIR: stateDir };
+    const openState = () =>
+      createPluginStateSyncKeyedStoreForTests<StoredCodexAppServerBinding>("codex", {
+        namespace: "app-server-thread-bindings-publish-race-test",
+        maxEntries: CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
+        env,
+      });
+    const openBlobs = () =>
+      createPluginBlobStoreForTests<CodexAgentWorkspaceInstructionSnapshotMetadata>(
+        "codex",
+        {
+          namespace: "app-server-workspace-instructions-publish-race-test",
+          maxEntries: 50_000,
+          maxBytesPerEntry: 100 * 1024 * 1024,
+          maxBytesPerNamespace: 512 * 1024 * 1024,
+          overflowPolicy: "reject-new",
+        },
+        env,
+      );
+    const stateA = openState();
+    const stateB = openState();
+    const blobsA = openBlobs();
+    const blobsB = openBlobs();
+    const registered = createDeferred<void>();
+    const releasePublisher = createDeferred<void>();
+    const lockAttempted = createDeferred<void>();
+    const withRealLock = createCodexWorkspaceInstructionSnapshotLock(
+      resolveCodexWorkspaceInstructionSnapshotLockTarget(stateDir),
+    );
+    const publisher = createCodexAppServerBindingStore(stateA, {
+      workspaceInstructionBlobs: gateWorkspaceInstructionRegistration({
+        blobs: blobsA,
+        registered,
+        release: releasePublisher,
+      }),
+      withWorkspaceInstructionSnapshotLock: withRealLock,
+    });
+    const sweepingBlobs: TestWorkspaceInstructionBlobs = {
+      delete: async (key) => {
+        const deleted = await blobsB.delete(key);
+        lockAttempted.resolve();
+        return deleted;
+      },
+      entries: () => blobsB.entries(),
+      lookup: (key) => blobsB.lookup(key),
+      registerIfAbsent: (key, bytes, metadata, options) =>
+        blobsB.registerIfAbsent(key, bytes, metadata, options),
+    };
+    const sweeper = createCodexAppServerBindingStore(stateB, {
+      workspaceInstructionBlobs: sweepingBlobs,
+      withWorkspaceInstructionSnapshotLock: async (run) => {
+        lockAttempted.resolve();
+        return await withRealLock(run);
+      },
+    });
+    const instructions = `# Frozen AGENTS.md\n${"atomic-publication-rule\n".repeat(4_000)}`;
+    expect(new TextEncoder().encode(instructions).byteLength).toBeGreaterThan(65_536);
+    const target = { kind: "conversation" as const, bindingId: "publish-race-target" };
+    const probe = { kind: "conversation" as const, bindingId: "publish-race-probe" };
+
+    const publishing = publisher.mutate(target, {
+      kind: "set",
+      binding: {
+        threadId: "thread-publish-race",
+        cwd: "/repo",
+        agentWorkspaceDeveloperInstructions: instructions,
+      },
+    });
+    await registered.promise;
+    const sweeping = sweeper.read(probe);
+    await lockAttempted.promise;
+    try {
+      await expect(blobsB.entries()).resolves.toHaveLength(1);
+    } finally {
+      releasePublisher.resolve();
+    }
+
+    await expect(publishing).resolves.toBe(true);
+    await expect(sweeping).resolves.toBeUndefined();
+    const resumed = await sweeper.read(target);
+    const resumedInstructions = resumed?.agentWorkspaceDeveloperInstructions;
+    if (typeof resumedInstructions !== "string") {
+      throw new Error("missing oversized instructions after serialized orphan sweep");
+    }
+    expect(new TextEncoder().encode(resumedInstructions)).toEqual(
+      new TextEncoder().encode(instructions),
+    );
+  });
+
+  it("serializes last-owner cleanup behind same-digest snapshot republication", async () => {
+    const stateDir = tempDirs.make("openclaw-codex-binding-republish-race-");
+    const env = { ...process.env, OPENCLAW_STATE_DIR: stateDir };
+    const openState = () =>
+      createPluginStateSyncKeyedStoreForTests<StoredCodexAppServerBinding>("codex", {
+        namespace: "app-server-thread-bindings-republish-race-test",
+        maxEntries: CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
+        env,
+      });
+    const openBlobs = () =>
+      createPluginBlobStoreForTests<CodexAgentWorkspaceInstructionSnapshotMetadata>(
+        "codex",
+        {
+          namespace: "app-server-workspace-instructions-republish-race-test",
+          maxEntries: 50_000,
+          maxBytesPerEntry: 100 * 1024 * 1024,
+          maxBytesPerNamespace: 512 * 1024 * 1024,
+          overflowPolicy: "reject-new",
+        },
+        env,
+      );
+    const stateA = openState();
+    const stateB = openState();
+    const stateC = openState();
+    const blobsA = openBlobs();
+    const blobsB = openBlobs();
+    const blobsC = openBlobs();
+    const withRealLock = createCodexWorkspaceInstructionSnapshotLock(
+      resolveCodexWorkspaceInstructionSnapshotLockTarget(stateDir),
+    );
+    const owner = createCodexAppServerBindingStore(stateA, {
+      workspaceInstructionBlobs: blobsA,
+      withWorkspaceInstructionSnapshotLock: withRealLock,
+    });
+    const instructions = `# Frozen AGENTS.md\n${"same-digest-republication-rule\n".repeat(3_000)}`;
+    expect(new TextEncoder().encode(instructions).byteLength).toBeGreaterThan(65_536);
+    const first = { kind: "conversation" as const, bindingId: "republish-race-first" };
+    const second = { kind: "conversation" as const, bindingId: "republish-race-second" };
+    await expect(
+      owner.mutate(first, {
+        kind: "set",
+        binding: {
+          threadId: "thread-republish-first",
+          cwd: "/repo",
+          agentWorkspaceDeveloperInstructions: instructions,
+        },
+      }),
+    ).resolves.toBe(true);
+
+    const registered = createDeferred<void>();
+    const releasePublisher = createDeferred<void>();
+    const clearLockAttempted = createDeferred<void>();
+    const publisher = createCodexAppServerBindingStore(stateB, {
+      workspaceInstructionBlobs: gateWorkspaceInstructionRegistration({
+        blobs: blobsB,
+        registered,
+        release: releasePublisher,
+      }),
+      withWorkspaceInstructionSnapshotLock: withRealLock,
+    });
+    const clearingBlobs: TestWorkspaceInstructionBlobs = {
+      delete: async (key) => {
+        const deleted = await blobsC.delete(key);
+        clearLockAttempted.resolve();
+        return deleted;
+      },
+      entries: () => blobsC.entries(),
+      lookup: (key) => blobsC.lookup(key),
+      registerIfAbsent: (key, bytes, metadata, options) =>
+        blobsC.registerIfAbsent(key, bytes, metadata, options),
+    };
+    const clearer = createCodexAppServerBindingStore(stateC, {
+      workspaceInstructionBlobs: clearingBlobs,
+      withWorkspaceInstructionSnapshotLock: async (run) => {
+        clearLockAttempted.resolve();
+        return await withRealLock(run);
+      },
+    });
+    const publishing = publisher.mutate(second, {
+      kind: "set",
+      binding: {
+        threadId: "thread-republish-second",
+        cwd: "/repo",
+        agentWorkspaceDeveloperInstructions: instructions,
+      },
+    });
+    await registered.promise;
+    const clearing = clearer.mutate(first, { kind: "clear" });
+    await clearLockAttempted.promise;
+    try {
+      await expect(blobsC.entries()).resolves.toHaveLength(1);
+    } finally {
+      releasePublisher.resolve();
+    }
+
+    await expect(publishing).resolves.toBe(true);
+    await expect(clearing).resolves.toBe(true);
+    const resumed = await clearer.read(second);
+    const resumedInstructions = resumed?.agentWorkspaceDeveloperInstructions;
+    if (typeof resumedInstructions !== "string") {
+      throw new Error("missing oversized instructions after serialized last-owner cleanup");
+    }
+    expect(new TextEncoder().encode(resumedInstructions)).toEqual(
+      new TextEncoder().encode(instructions),
+    );
   });
 
   it("keeps a replacement thread when a stale clear completes later", async () => {

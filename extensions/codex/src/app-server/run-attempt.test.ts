@@ -432,7 +432,12 @@ async function buildCodexTurnContextForTest(
     memoryToolNames,
     ringZeroActive: false,
   });
-  const threadDeveloperInstructions = testing.buildDeveloperInstructions(params, { dynamicTools });
+  const threadDeveloperInstructions = [
+    testing.buildDeveloperInstructions(params, { dynamicTools }),
+    workspaceBootstrapContext.threadDeveloperInstructions,
+  ]
+    .filter((section) => section?.trim())
+    .join("\n\n");
   const openClawPromptContext = buildCodexOpenClawPromptContext({
     params,
     workspacePromptContext: workspaceBootstrapContext.promptContext,
@@ -3793,7 +3798,7 @@ describe("runCodexAppServerAttempt", () => {
     expect(secondInputText).toContain("continue from there");
   });
 
-  it("routes AGENTS.md natively and MEMORY.md through tools", async () => {
+  it("references native AGENTS.md once and routes MEMORY.md through tools", async () => {
     const { sessionFile, workspaceDir } = createRunPaths();
     const agentsGuidance = "Follow AGENTS guidance.";
     const soulGuidance = "Soul voice goes here.";
@@ -3826,7 +3831,8 @@ describe("runCodexAppServerAttempt", () => {
     expect(threadDeveloperInstructions).not.toContain(identityGuidance);
     expect(threadDeveloperInstructions).not.toContain(userProfile);
     expect(threadDeveloperInstructions).not.toContain(memorySummary);
-    expect(threadDeveloperInstructions).not.toContain("Codex loads AGENTS.md natively");
+    expect(threadDeveloperInstructions).toContain("native project-doc discovery");
+    expect(threadDeveloperInstructions).toContain("OpenClaw Agent Workspace Instructions");
     expect(threadDeveloperInstructions).not.toContain(agentsGuidance);
     expect(collaborationInstructions).toContain("# Collaboration Mode: Default");
     expect(collaborationInstructions).toContain("request_user_input availability");
@@ -3893,7 +3899,6 @@ describe("runCodexAppServerAttempt", () => {
     });
     expect(fileStats.get("AGENTS.md")).toMatchObject({
       rawChars: agentsGuidance.length,
-      injectionStatus: "native_unverified",
       injectedChars: null,
       truncated: null,
     });
@@ -3979,6 +3984,10 @@ describe("runCodexAppServerAttempt", () => {
       developerInstructions?: string;
     };
     expect(threadStartParams.config?.instructions).toBeUndefined();
+    expect(threadStartParams.developerInstructions).toContain(
+      "OpenClaw Agent Workspace Instructions",
+    );
+    expect(threadStartParams.developerInstructions).toContain("native project-doc discovery");
     expect(threadStartParams.developerInstructions).not.toContain(agentsGuidance);
     expect(threadStartParams.developerInstructions).not.toContain(soulGuidance);
     expect(threadStartParams.developerInstructions).not.toContain(identityGuidance);
@@ -4081,6 +4090,235 @@ describe("runCodexAppServerAttempt", () => {
       (threadResume.params as { developerInstructions?: string }).developerInstructions ?? "";
     expect(resumedInstructions).toContain(agentsGuidance);
     expect(resumedInstructions).not.toContain(updatedGuidance);
+  });
+
+  it.each([
+    { resumeWorkspace: "same-workspace", crossWorkspace: false },
+    { resumeWorkspace: "cross-workspace", crossWorkspace: true },
+  ])(
+    "replays the frozen root on a $resumeWorkspace resume after source deletion",
+    async ({ crossWorkspace }) => {
+      const { sessionFile, workspaceDir: agentWorkspaceDir } = createRunPaths();
+      const executionDir = path.join(tempDir, "transition-execution-workspace");
+      const agentsPath = path.join(agentWorkspaceDir, "AGENTS.md");
+      const capturedGuidance = "Keep this root guidance across an execution-workspace transition.";
+      await fs.mkdir(agentWorkspaceDir, { recursive: true });
+      await fs.mkdir(executionDir, { recursive: true });
+      await fs.writeFile(agentsPath, capturedGuidance);
+
+      const firstParams = createParams(sessionFile, agentWorkspaceDir);
+      setAgentWorkspaceForTest(firstParams, agentWorkspaceDir);
+      const firstHarness = createStartedThreadHarness();
+      const firstRun = runCodexAppServerAttempt(firstParams);
+      await firstHarness.waitForMethod("turn/start");
+      await firstHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+      await firstRun;
+
+      const threadStart = firstHarness.requests.find(
+        (request) => request.method === "thread/start",
+      );
+      const startDeveloperInstructions = (
+        threadStart?.params as { developerInstructions?: string } | undefined
+      )?.developerInstructions;
+      expect(startDeveloperInstructions).toContain("native project-doc discovery");
+      expect(startDeveloperInstructions).not.toContain(capturedGuidance);
+      expect(await readCodexAppServerBinding(sessionFile)).toMatchObject({
+        threadId: "thread-1",
+        agentWorkspaceDeveloperInstructions: expect.stringContaining(capturedGuidance),
+      });
+
+      await fs.rm(agentsPath);
+      const resumeParams = createParams(
+        sessionFile,
+        crossWorkspace ? executionDir : agentWorkspaceDir,
+      );
+      resumeParams.bootstrapWorkspaceDir = agentWorkspaceDir;
+      setAgentWorkspaceForTest(resumeParams, agentWorkspaceDir);
+      const resumeHarness = createResumeHarness();
+      const resumedRun = runCodexAppServerAttempt(resumeParams);
+      await resumeHarness.waitForMethod("turn/start");
+      await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-2" });
+      await resumedRun;
+
+      const threadResume = resumeHarness.requests.find(
+        (request) => request.method === "thread/resume",
+      );
+      expect(
+        (threadResume?.params as { developerInstructions?: string } | undefined)
+          ?.developerInstructions,
+      ).toContain(capturedGuidance);
+    },
+  );
+
+  it("keeps an empty agent instruction snapshot empty after AGENTS.md is created", async () => {
+    const { sessionFile, workspaceDir } = createRunPaths();
+    await fs.mkdir(workspaceDir, { recursive: true });
+    const firstHarness = createStartedThreadHarness();
+    const firstRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await firstHarness.waitForMethod("turn/start");
+    await firstHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await firstRun;
+
+    const lateGuidance = "This guidance belongs only to a new session.";
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), lateGuidance);
+    const resumeHarness = createResumeHarness();
+    const resumedRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await resumeHarness.waitForMethod("turn/start");
+    await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-2" });
+    await resumedRun;
+
+    const threadResume = resumeHarness.requests.find(
+      (request) => request.method === "thread/resume",
+    );
+    expect(
+      (threadResume?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).not.toContain(lateGuidance);
+  });
+
+  it.each(["removed", "blanked"] as const)(
+    "keeps a nonempty agent instruction snapshot after AGENTS.md is %s",
+    async (change) => {
+      const { sessionFile, workspaceDir: executionDir } = createRunPaths();
+      const agentWorkspaceDir = path.join(tempDir, `frozen-agent-workspace-${change}`);
+      const agentsPath = path.join(agentWorkspaceDir, "AGENTS.md");
+      const capturedGuidance = "This guidance stays frozen for the existing session.";
+      await fs.mkdir(executionDir, { recursive: true });
+      await fs.mkdir(agentWorkspaceDir, { recursive: true });
+      await fs.writeFile(agentsPath, capturedGuidance);
+      const createCrossWorkspaceParams = () => {
+        const params = createParams(sessionFile, executionDir);
+        params.bootstrapWorkspaceDir = agentWorkspaceDir;
+        setAgentWorkspaceForTest(params, agentWorkspaceDir);
+        return params;
+      };
+
+      const firstHarness = createStartedThreadHarness();
+      const firstRun = runCodexAppServerAttempt(createCrossWorkspaceParams());
+      await firstHarness.waitForMethod("turn/start");
+      await firstHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+      await firstRun;
+
+      if (change === "removed") {
+        await fs.rm(agentsPath);
+      } else {
+        await fs.writeFile(agentsPath, "\n");
+      }
+
+      const resumeHarness = createResumeHarness();
+      const resumedRun = runCodexAppServerAttempt(createCrossWorkspaceParams());
+      await resumeHarness.waitForMethod("turn/start");
+      await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-2" });
+      await resumedRun;
+
+      const threadResume = resumeHarness.requests.find(
+        (request) => request.method === "thread/resume",
+      );
+      expect(
+        (threadResume?.params as { developerInstructions?: string } | undefined)
+          ?.developerInstructions,
+      ).toContain(capturedGuidance);
+    },
+  );
+
+  it("lets an ordinary tools-unsupported turn capture after a tool-disabled first run", async () => {
+    const { sessionFile, workspaceDir } = createRunPaths();
+    const capturedGuidance = "Capture these instructions on the first eligible ordinary turn.";
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), capturedGuidance);
+
+    const isolatedHarness = createStartedThreadHarness();
+    const isolatedParams = createParams(sessionFile, workspaceDir);
+    isolatedParams.disableTools = true;
+    const isolatedRun = runCodexAppServerAttempt(isolatedParams);
+    await isolatedHarness.waitForMethod("turn/start");
+    await isolatedHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await isolatedRun;
+
+    const isolatedStart = isolatedHarness.requests.find(
+      (request) => request.method === "thread/start",
+    );
+    expect(
+      (isolatedStart?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).not.toContain(capturedGuidance);
+    const isolatedBinding = await readCodexAppServerBinding(sessionFile);
+    expect(isolatedBinding).toMatchObject({ threadId: "thread-1" });
+    expect(isolatedBinding).not.toHaveProperty("agentWorkspaceDeveloperInstructions");
+
+    const ordinaryHarness = createStartedThreadHarness(async (method) =>
+      method === "thread/start" ? threadStartResult("thread-2") : undefined,
+    );
+    const ordinaryRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await ordinaryHarness.waitForMethod("turn/start");
+    await ordinaryHarness.completeTurn({ threadId: "thread-2", turnId: "turn-2" });
+    await ordinaryRun;
+
+    expect(ordinaryHarness.requests.map((request) => request.method)).toContain("thread/start");
+    const ordinaryStart = ordinaryHarness.requests.find(
+      (request) => request.method === "thread/start",
+    );
+    expect(
+      (ordinaryStart?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).toContain("native project-doc discovery");
+    expect(
+      (ordinaryStart?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).not.toContain(capturedGuidance);
+  });
+
+  it("keeps a captured snapshot out of a tool-disabled transient thread", async () => {
+    const { sessionFile, workspaceDir: executionDir } = createRunPaths();
+    const agentWorkspaceDir = path.join(tempDir, "isolated-agent-workspace");
+    const capturedGuidance = "Ordinary session instructions must not cross isolation.";
+    await fs.mkdir(executionDir, { recursive: true });
+    await fs.mkdir(agentWorkspaceDir, { recursive: true });
+    await fs.writeFile(path.join(agentWorkspaceDir, "AGENTS.md"), capturedGuidance);
+    const createCrossWorkspaceParams = () => {
+      const params = createParams(sessionFile, executionDir);
+      params.bootstrapWorkspaceDir = agentWorkspaceDir;
+      setAgentWorkspaceForTest(params, agentWorkspaceDir);
+      return params;
+    };
+
+    const ordinaryHarness = createStartedThreadHarness();
+    const ordinaryRun = runCodexAppServerAttempt(createCrossWorkspaceParams());
+    await ordinaryHarness.waitForMethod("turn/start");
+    await ordinaryHarness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await ordinaryRun;
+
+    const isolatedHarness = createStartedThreadHarness(async (method) =>
+      method === "thread/start" ? threadStartResult("thread-isolated") : undefined,
+    );
+    const isolatedParams = createCrossWorkspaceParams();
+    isolatedParams.disableTools = true;
+    const isolatedRun = runCodexAppServerAttempt(isolatedParams);
+    await isolatedHarness.waitForMethod("turn/start");
+    await isolatedHarness.completeTurn({ threadId: "thread-isolated", turnId: "turn-2" });
+    await isolatedRun;
+
+    const isolatedStart = isolatedHarness.requests.find(
+      (request) => request.method === "thread/start",
+    );
+    expect(
+      (isolatedStart?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).not.toContain(capturedGuidance);
+    expect(await readCodexAppServerBinding(sessionFile)).toMatchObject({
+      threadId: "thread-1",
+      agentWorkspaceDeveloperInstructions: expect.stringContaining(capturedGuidance),
+    });
+
+    const resumeHarness = createResumeHarness();
+    const resumedRun = runCodexAppServerAttempt(createCrossWorkspaceParams());
+    await resumeHarness.waitForMethod("turn/start");
+    await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-3" });
+    await resumedRun;
+    const resume = resumeHarness.requests.find((request) => request.method === "thread/resume");
+    expect(
+      (resume?.params as { developerInstructions?: string } | undefined)?.developerInstructions,
+    ).toContain(capturedGuidance);
   });
 
   it("injects bounded MEMORY.md when memory tools are unavailable", async () => {
@@ -4365,7 +4603,9 @@ describe("runCodexAppServerAttempt", () => {
   ])("keeps $name out of Codex heartbeat context", async ({ contents }) => {
     const { sessionFile, workspaceDir } = createRunPaths();
     const heartbeatPath = path.join(workspaceDir, "HEARTBEAT.md");
+    const agentGuidance = "Follow lightweight heartbeat AGENTS guidance.";
     await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), agentGuidance);
     await fs.writeFile(heartbeatPath, contents);
     const harness = createStartedThreadHarness();
     const params = createParams(sessionFile, workspaceDir);
@@ -4392,6 +4632,7 @@ describe("runCodexAppServerAttempt", () => {
     };
     const collaborationInstructions =
       turnStartParams.collaborationMode?.settings?.developer_instructions ?? "";
+    expect(threadStartParams.developerInstructions ?? "").not.toContain(agentGuidance);
     expect(collaborationInstructions).not.toContain("This is an OpenClaw heartbeat turn");
     expect(collaborationInstructions).not.toContain("HEARTBEAT.md exists");
     expect(collaborationInstructions).not.toContain(heartbeatPath);
@@ -4401,6 +4642,9 @@ describe("runCodexAppServerAttempt", () => {
       expect(turnStartParams.input?.[0]?.text ?? "").not.toContain(legacyContent);
       expect(collaborationInstructions).not.toContain(legacyContent);
     }
+    const binding = await readCodexAppServerBinding(sessionFile);
+    expect(binding).toMatchObject({ threadId: "thread-1" });
+    expect(binding).not.toHaveProperty("agentWorkspaceDeveloperInstructions");
   });
   it("keeps lightweight cron Codex turns out of OpenClaw bootstrap context", async () => {
     const { sessionFile, workspaceDir } = createRunPaths();
@@ -4442,6 +4686,22 @@ describe("runCodexAppServerAttempt", () => {
     expect(turnStartParams.input?.[0]?.text).toBe(exactCommand);
     expect(result.systemPromptReport?.skills).toMatchObject({ promptChars: 0, entries: [] });
     expect(result.systemPromptReport?.skills.hash).toMatch(/^[a-f0-9]{64}$/u);
+    const resumeHarness = createResumeHarness();
+    const resumedRun = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await resumeHarness.waitForMethod("turn/start");
+    await resumeHarness.completeTurn({ threadId: "thread-1", turnId: "turn-2" });
+    await resumedRun;
+    const threadResume = resumeHarness.requests.find(
+      (request) => request.method === "thread/resume",
+    );
+    expect(
+      (threadResume?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).toContain("native project-doc discovery");
+    expect(
+      (threadResume?.params as { developerInstructions?: string } | undefined)
+        ?.developerInstructions,
+    ).not.toContain("Follow AGENTS guidance.");
   });
 
   it("keeps lightweight cron delivery hints byte-for-byte without OpenClaw prompt context", async () => {

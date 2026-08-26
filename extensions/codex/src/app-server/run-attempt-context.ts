@@ -142,6 +142,9 @@ export async function prepareCodexAttemptContext(
     historyState.messages = (await readFencedHistory()) ?? historyState.messages;
   }
   const memoryToolNames = getCodexWorkspaceMemoryToolNames(toolBridge.availableSpecs);
+  const ringZeroActive =
+    isHostScopedAgentToolActive("openclaw") &&
+    isSystemAgentOnlyCodexDynamicToolAllowlist(runtimeParams.toolsAllow);
   const workspaceBootstrapContext = await buildCodexWorkspaceBootstrapContext({
     params: runtimeParams,
     resolvedWorkspace: runtimeParams.bootstrapWorkspaceDir ?? resolvedWorkspace,
@@ -150,22 +153,30 @@ export async function prepareCodexAttemptContext(
     sessionKey: contextSessionKey,
     sessionAgentId,
     memoryToolNames,
-    ringZeroActive:
-      isHostScopedAgentToolActive("openclaw") &&
-      isSystemAgentOnlyCodexDynamicToolAllowlist(runtimeParams.toolsAllow),
+    ringZeroActive,
     sandboxed: sandbox?.enabled === true,
   });
-  // A thread keeps the bounded agent-workspace snapshot captured at creation.
-  // Workspace edits take effect only in the next session.
-  const agentWorkspaceDeveloperInstructions = workspaceBootstrapContext.threadDeveloperInstructions
-    ? (connection.mutable.startupBinding?.agentWorkspaceDeveloperInstructions ??
-      workspaceBootstrapContext.threadDeveloperInstructions)
-    : undefined;
+  // Native discovery owns same-workspace roots while present. If one disappears,
+  // replay the frozen binding snapshot so resume keeps the creation-time instructions.
+  const startupBinding = connection.mutable.startupBinding;
+  const agentWorkspaceDeveloperInstructions =
+    workspaceBootstrapContext.agentWorkspaceDeveloperInstructionsAllowed
+      ? startupBinding?.agentWorkspaceDeveloperInstructions !== undefined
+        ? (startupBinding.agentWorkspaceDeveloperInstructions ?? undefined)
+        : workspaceBootstrapContext.agentWorkspaceDeveloperInstructions
+      : undefined;
+  const currentAgentWorkspaceDeveloperInstructions =
+    workspaceBootstrapContext.agentWorkspaceDeveloperInstructionsAllowed
+      ? workspaceBootstrapContext.nativeProjectDocNeedsOpenClawCarrier ||
+        workspaceBootstrapContext.threadDeveloperInstructions === undefined
+        ? agentWorkspaceDeveloperInstructions
+        : workspaceBootstrapContext.threadDeveloperInstructions
+      : undefined;
   const baseDeveloperInstructions = joinPresentSections(
     buildDeveloperInstructions(runtimeParams, {
       dynamicTools: toolBridge.availableSpecs,
     }),
-    agentWorkspaceDeveloperInstructions,
+    currentAgentWorkspaceDeveloperInstructions,
   );
   const openClawPromptContext = buildCodexOpenClawPromptContext({
     params: runtimeParams,

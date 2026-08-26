@@ -60,6 +60,8 @@ export type CodexStartOrResumeThreadParams = {
   appServer: CodexAppServerRuntimeOptions;
   developerInstructions?: string;
   agentWorkspaceDeveloperInstructions?: string;
+  /** Shared context-owner policy for capturing or replaying the workspace snapshot. */
+  agentWorkspaceDeveloperInstructionsAllowed?: boolean;
   config?: JsonObject;
   shellEnvironment?: Readonly<Record<string, string>>;
   disableLoginShell?: boolean;

@@ -10,7 +10,10 @@ import {
   resolveLivePluginConfigObject,
 } from "openclaw/plugin-sdk/plugin-config-runtime";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import type { PluginStateSyncKeyedStore } from "openclaw/plugin-sdk/plugin-state-runtime";
+import type {
+  PluginBlobStore,
+  PluginStateSyncKeyedStore,
+} from "openclaw/plugin-sdk/plugin-state-runtime";
 import { registerCodexCliMetadata } from "./cli-metadata.js";
 import {
   createCodexAppServerAgentHarness,
@@ -29,7 +32,12 @@ import {
 import {
   CODEX_APP_SERVER_BINDING_MAX_ENTRIES,
   CODEX_APP_SERVER_BINDING_NAMESPACE,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_BYTES_PER_ENTRY,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_BYTES_PER_NAMESPACE,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_ENTRIES,
+  CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_NAMESPACE,
   createLazyCodexAppServerBindingStore,
+  type CodexAgentWorkspaceInstructionSnapshotMetadata,
   type StoredCodexAppServerBinding,
 } from "./src/app-server/session-binding-store.js";
 import { retireSharedCodexAppServerClientsBeforeDesktopGeneration } from "./src/app-server/shared-client.js";
@@ -125,6 +133,9 @@ export default definePluginEntry({
       );
     }
     let bindingStateStore: PluginStateSyncKeyedStore<StoredCodexAppServerBinding> | undefined;
+    let workspaceInstructionBlobStore:
+      | PluginBlobStore<CodexAgentWorkspaceInstructionSnapshotMetadata>
+      | undefined;
     let managedThreadStateStore: PluginStateSyncKeyedStore<StoredCodexManagedThread> | undefined;
     const openBindingStateStore = () =>
       (bindingStateStore ??= api.runtime.state.openSyncKeyedStore<StoredCodexAppServerBinding>({
@@ -146,6 +157,44 @@ export default definePluginEntry({
         return store.update?.bind(store);
       },
     };
+    const openWorkspaceInstructionBlobStore = () =>
+      (workspaceInstructionBlobStore ??=
+        api.runtime.state.openBlobStore<CodexAgentWorkspaceInstructionSnapshotMetadata>({
+          namespace: CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_NAMESPACE,
+          maxEntries: CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_ENTRIES,
+          maxBytesPerEntry: CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_BYTES_PER_ENTRY,
+          maxBytesPerNamespace: CODEX_APP_SERVER_WORKSPACE_INSTRUCTION_MAX_BYTES_PER_NAMESPACE,
+          overflowPolicy: "reject-new",
+        }));
+    const lazyWorkspaceInstructionBlobStore: Pick<
+      PluginBlobStore<CodexAgentWorkspaceInstructionSnapshotMetadata>,
+      "delete" | "entries" | "lookup" | "registerIfAbsent"
+    > = {
+      delete: (key) => openWorkspaceInstructionBlobStore().delete(key),
+      entries: () => openWorkspaceInstructionBlobStore().entries(),
+      lookup: (key) => openWorkspaceInstructionBlobStore().lookup(key),
+      registerIfAbsent: (key, bytes, metadata, options) =>
+        openWorkspaceInstructionBlobStore().registerIfAbsent(key, bytes, metadata, options),
+    };
+    type WorkspaceInstructionSnapshotLock = <T>(run: () => Promise<T>) => Promise<T>;
+    let workspaceInstructionSnapshotLock: Promise<WorkspaceInstructionSnapshotLock> | undefined;
+    const withWorkspaceInstructionSnapshotLock = async <T>(run: () => Promise<T>): Promise<T> => {
+      workspaceInstructionSnapshotLock ??=
+        import("./src/app-server/workspace-instruction-snapshot-lock.js").then(
+          ({
+            createCodexWorkspaceInstructionSnapshotLock,
+            resolveCodexWorkspaceInstructionSnapshotLockTarget,
+          }) =>
+            createCodexWorkspaceInstructionSnapshotLock(
+              resolveCodexWorkspaceInstructionSnapshotLockTarget(
+                api.runtime.state.resolveStateDir(process.env),
+              ),
+            ),
+        );
+      return await (
+        await workspaceInstructionSnapshotLock
+      )(run);
+    };
     const openManagedThreadStateStore = () =>
       (managedThreadStateStore ??= api.runtime.state.openSyncKeyedStore<StoredCodexManagedThread>({
         namespace: CODEX_MANAGED_THREAD_NAMESPACE,
@@ -164,6 +213,8 @@ export default definePluginEntry({
     const bindingStore = createLazyCodexAppServerBindingStore(
       lazyBindingStateStore,
       lazyManagedThreadStateStore,
+      lazyWorkspaceInstructionBlobStore,
+      withWorkspaceInstructionSnapshotLock,
     );
     registerCodexCliMetadata(api);
     const sessionCatalogControlFactory = createCodexSessionCatalogControl({

@@ -18,6 +18,7 @@ import {
   isJsonObject,
 } from "./protocol.js";
 import {
+  bindingStoreKey,
   createCodexAppServerBindingStore,
   sessionBindingIdentity,
   type CodexAppServerBindingStore,
@@ -25,10 +26,11 @@ import {
 } from "./session-binding.js";
 import {
   createCodexTestBindingStateStore,
+  createCodexTestWorkspaceInstructionBlobs,
   resetCodexTestBindingStore,
   testCodexAppServerBindingStore,
 } from "./session-binding.test-helpers.js";
-import { createCodexTestModel } from "./test-support.js";
+import { createCodexTestModel, useAutoCleanupTempDirTracker } from "./test-support.js";
 import {
   buildDeveloperInstructions,
   buildTurnCollaborationMode,
@@ -50,6 +52,7 @@ type CodexThreadLifecycleTimingLogger = NonNullable<
 
 const PROGRESS_CARD_SYSTEM_PROMPT =
   "During multi-step work, keep your progress card current with the progress_card tool; the user follows it instead of reading the transcript.";
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 describe("Codex incognito thread persistence", () => {
   it("marks only incognito-shaped harness sessions ephemeral", () => {
@@ -3375,6 +3378,407 @@ describe("Codex app-server adopted thread lifecycle", () => {
 
     expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/read"]);
     expect(reserveResumeThread).not.toHaveBeenCalled();
+  });
+});
+
+describe("Codex agent workspace instruction binding", () => {
+  beforeEach(async () => {
+    tempDir = tempDirs.make("openclaw-codex-agent-instructions-");
+    resetCodexTestBindingStore();
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it("replays an oversized frozen snapshot byte-for-byte on resume", async () => {
+    const threadId = "thread-oversized-frozen-instructions";
+    const workspaceDir = path.join(tempDir, "workspace-oversized");
+    const params = createThreadLifecycleParams(path.join(tempDir, "session.jsonl"), workspaceDir);
+    const appServer = createThreadLifecycleAppServerOptions();
+    const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+      if (method === "thread/start" || method === "thread/resume") {
+        return threadStartResult(threadId);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+    const common = {
+      client: { request } as never,
+      params,
+      cwd: workspaceDir,
+      dynamicTools: [],
+      appServer,
+      appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+    };
+    const instructions = `# Frozen AGENTS.md\n${"preserve-this-workspace-rule\n".repeat(3_000)}`;
+    expect(new TextEncoder().encode(instructions).byteLength).toBeGreaterThan(65_536);
+
+    await startOrResumeThread({
+      ...common,
+      developerInstructions: instructions,
+      agentWorkspaceDeveloperInstructions: instructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+    const identity = sessionBindingIdentity({
+      sessionId: params.sessionId,
+      sessionKey: params.sessionKey,
+      agentId: params.agentId,
+      config: params.config,
+    });
+    const frozen = await testCodexAppServerBindingStore.read(identity);
+    const frozenInstructions = frozen?.agentWorkspaceDeveloperInstructions;
+    expect(frozenInstructions).toBe(instructions);
+    if (typeof frozenInstructions !== "string") {
+      throw new Error("missing frozen workspace instructions");
+    }
+
+    request.mockClear();
+    const resumed = await startOrResumeThread({
+      ...common,
+      developerInstructions: frozenInstructions,
+      agentWorkspaceDeveloperInstructions: frozenInstructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/resume"]);
+    expect(request.mock.calls[0]?.[1]).toMatchObject({
+      developerInstructions: instructions,
+    });
+    expect(resumed.agentWorkspaceDeveloperInstructions).toBe(instructions);
+    await expect(testCodexAppServerBindingStore.read(identity)).resolves.toMatchObject({
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
+  });
+
+  it("resumes a current-main inline snapshot and upgrades it to a blob reference", async () => {
+    const threadId = "thread-inline-workspace-instructions";
+    const workspaceDir = path.join(tempDir, "workspace-inline");
+    const params = createThreadLifecycleParams(
+      path.join(tempDir, "session-inline.jsonl"),
+      workspaceDir,
+    );
+    const appServer = createThreadLifecycleAppServerOptions();
+    const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+      if (method === "thread/start" || method === "thread/resume") {
+        return threadStartResult(threadId);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+    const state = createCodexTestBindingStateStore();
+    const blobs = createCodexTestWorkspaceInstructionBlobs();
+    const bindingStore = createCodexAppServerBindingStore(state, {
+      workspaceInstructionBlobs: blobs.store,
+      withWorkspaceInstructionSnapshotLock: async (run) => await run(),
+    });
+    const common = {
+      client: { request } as never,
+      params,
+      cwd: workspaceDir,
+      dynamicTools: [],
+      appServer,
+      appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+      bindingStore,
+    };
+    const instructions = "# Frozen AGENTS.md\nPreserve this current-main inline workspace rule.";
+
+    await startOrResumeThreadImpl({
+      ...common,
+      developerInstructions: instructions,
+      agentWorkspaceDeveloperInstructions: instructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+    const identity = sessionBindingIdentity({
+      sessionId: params.sessionId,
+      sessionKey: params.sessionKey,
+      agentId: params.agentId,
+      config: params.config,
+    });
+    const key = bindingStoreKey(identity);
+    const referenced = state.lookup(key);
+    if (referenced?.state !== "active") {
+      throw new Error("missing referenced workspace instruction binding");
+    }
+    const originalRef = referenced.binding.agentWorkspaceDeveloperInstructionsRef;
+    if (!originalRef) {
+      throw new Error("missing workspace instruction snapshot reference");
+    }
+    expect(
+      state.update!(key, (current) => {
+        if (current?.state !== "active") {
+          return undefined;
+        }
+        const { agentWorkspaceDeveloperInstructionsRef: _ref, ...currentMainBinding } =
+          current.binding;
+        return {
+          ...current,
+          binding: {
+            ...currentMainBinding,
+            agentWorkspaceDeveloperInstructions: instructions,
+          },
+        };
+      }),
+    ).toBe(true);
+    await expect(blobs.store.delete(originalRef.key)).resolves.toBe(true);
+    expect(state.lookup(key)).toMatchObject({
+      state: "active",
+      binding: { agentWorkspaceDeveloperInstructions: instructions },
+    });
+    expect(state.lookup(key)).not.toHaveProperty("binding.agentWorkspaceDeveloperInstructionsRef");
+
+    const inline = await bindingStore.read(identity);
+    const inlineInstructions = inline?.agentWorkspaceDeveloperInstructions;
+    expect(inlineInstructions).toBe(instructions);
+    if (typeof inlineInstructions !== "string") {
+      throw new Error("missing inline workspace instructions");
+    }
+    request.mockClear();
+    await startOrResumeThreadImpl({
+      ...common,
+      developerInstructions: inlineInstructions,
+      agentWorkspaceDeveloperInstructions: inlineInstructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/resume"]);
+    expect(request.mock.calls[0]?.[1]).toMatchObject({
+      developerInstructions: instructions,
+    });
+    const upgraded = state.lookup(key);
+    expect(upgraded).toMatchObject({
+      state: "active",
+      binding: {
+        agentWorkspaceDeveloperInstructionsRef: {
+          version: 1,
+          key: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+          digest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
+        },
+      },
+    });
+    expect(upgraded).not.toHaveProperty("binding.agentWorkspaceDeveloperInstructions");
+    const upgradedRef =
+      upgraded?.state === "active"
+        ? upgraded.binding.agentWorkspaceDeveloperInstructionsRef
+        : undefined;
+    expect(upgradedRef).toBeDefined();
+    await expect(blobs.store.lookup(upgradedRef!.key)).resolves.toBeDefined();
+    await expect(bindingStore.read(identity)).resolves.toMatchObject({
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
+  });
+
+  it.each([
+    { kind: "ordinary", supervised: false, expectedMethods: ["thread/resume"] },
+    {
+      kind: "supervised",
+      supervised: true,
+      expectedMethods: ["thread/read", "thread/resume"],
+    },
+  ])(
+    "upgrades a legacy $kind binding with agent workspace instructions on resume",
+    async ({ supervised, expectedMethods }) => {
+      const threadId = supervised ? "thread-supervised" : "thread-ordinary";
+      const sourceThreadId = "thread-source";
+      const workspaceDir = path.join(tempDir, "workspace");
+      const params = createThreadLifecycleParams(path.join(tempDir, "session.jsonl"), workspaceDir);
+      const appServer = createThreadLifecycleAppServerOptions();
+      const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+        if (method === "thread/start") {
+          return threadStartResult(threadId);
+        }
+        if (method === "thread/read") {
+          return { thread: sourceThread({ threadId }) };
+        }
+        if (method === "thread/resume") {
+          return supervised
+            ? nativeThreadResult(threadId, "native-effective", "native-provider")
+            : threadStartResult(threadId);
+        }
+        throw new Error(`unexpected method: ${method}`);
+      });
+      const common = {
+        client: { request } as never,
+        params,
+        cwd: workspaceDir,
+        dynamicTools: [],
+        appServer,
+        appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+      };
+
+      await startOrResumeThread(common);
+      const identity = sessionBindingIdentity({
+        sessionId: params.sessionId,
+        sessionKey: params.sessionKey,
+        agentId: params.agentId,
+        config: params.config,
+      });
+      await expect(
+        testCodexAppServerBindingStore.mutate(identity, {
+          kind: "patch",
+          threadId,
+          patch: {
+            agentWorkspaceDeveloperInstructions: undefined,
+            ...(supervised
+              ? {
+                  connectionScope: "supervision",
+                  supervisionSourceThreadId: sourceThreadId,
+                  preserveNativeModel: true,
+                  model: "native-effective",
+                  modelProvider: "native-provider",
+                  conversationSourceTransferComplete: true,
+                }
+              : {}),
+          },
+        }),
+      ).resolves.toBe(true);
+      request.mockClear();
+      const agentWorkspaceDeveloperInstructions = "Follow the agent workspace AGENTS guidance.";
+
+      const resumed = await startOrResumeThread({
+        ...common,
+        developerInstructions: agentWorkspaceDeveloperInstructions,
+        agentWorkspaceDeveloperInstructions,
+      });
+
+      expect(request.mock.calls.map(([method]) => method)).toEqual(expectedMethods);
+      expect(request.mock.calls.find(([method]) => method === "thread/resume")?.[1]).toMatchObject({
+        developerInstructions: agentWorkspaceDeveloperInstructions,
+      });
+      const supervisionBinding = supervised
+        ? {
+            connectionScope: "supervision",
+            supervisionSourceThreadId: sourceThreadId,
+            preserveNativeModel: true,
+          }
+        : {};
+      expect(resumed).toMatchObject({
+        threadId,
+        ...supervisionBinding,
+        agentWorkspaceDeveloperInstructions,
+        lifecycle: { action: "resumed" },
+      });
+      await expect(testCodexAppServerBindingStore.read(identity)).resolves.toMatchObject({
+        threadId,
+        ...supervisionBinding,
+        agentWorkspaceDeveloperInstructions,
+      });
+    },
+  );
+
+  it("leaves a tool-disabled first start uncaptured so an ordinary resume can freeze instructions", async () => {
+    const threadId = "thread-tool-disabled-first";
+    const workspaceDir = path.join(tempDir, "workspace-tool-disabled-first");
+    const params = createThreadLifecycleParams(path.join(tempDir, "session.jsonl"), workspaceDir);
+    params.config = { tools: { web: { search: { enabled: false } } } };
+    const appServer = createThreadLifecycleAppServerOptions();
+    const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+      if (method === "thread/start" || method === "thread/resume") {
+        return threadStartResult(threadId);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+    const common = {
+      client: { request } as never,
+      params,
+      cwd: workspaceDir,
+      dynamicTools: [],
+      appServer,
+      appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+    };
+
+    const isolated = await startOrResumeThread({
+      ...common,
+      agentWorkspaceDeveloperInstructionsAllowed: false,
+    });
+    const identity = sessionBindingIdentity({
+      sessionId: params.sessionId,
+      sessionKey: params.sessionKey,
+      agentId: params.agentId,
+      config: params.config,
+    });
+    expect(isolated).not.toHaveProperty("agentWorkspaceDeveloperInstructions");
+    const isolatedBinding = await testCodexAppServerBindingStore.read(identity);
+    expect(isolatedBinding).toMatchObject({ threadId });
+    expect(isolatedBinding).not.toHaveProperty("agentWorkspaceDeveloperInstructions");
+
+    params.disableTools = false;
+    request.mockClear();
+    const instructions = "Follow the workspace instructions captured by the ordinary turn.";
+    const resumed = await startOrResumeThread({
+      ...common,
+      developerInstructions: instructions,
+      agentWorkspaceDeveloperInstructions: instructions,
+      agentWorkspaceDeveloperInstructionsAllowed: true,
+    });
+
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/resume"]);
+    expect(request.mock.calls[0]?.[1]).toMatchObject({ developerInstructions: instructions });
+    expect(resumed).toMatchObject({
+      threadId,
+      agentWorkspaceDeveloperInstructions: instructions,
+      lifecycle: { action: "resumed" },
+    });
+    await expect(testCodexAppServerBindingStore.read(identity)).resolves.toMatchObject({
+      threadId,
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
+  });
+
+  it("leaves lightweight cron uncaptured so a later ordinary resume can freeze instructions", async () => {
+    const threadId = "thread-lightweight-cron";
+    const workspaceDir = path.join(tempDir, "workspace-lightweight-cron");
+    const params = createThreadLifecycleParams(path.join(tempDir, "session.jsonl"), workspaceDir);
+    params.bootstrapContextMode = "lightweight";
+    params.bootstrapContextRunKind = "cron";
+    const appServer = createThreadLifecycleAppServerOptions();
+    const request = vi.fn(async (method: string, _requestParams?: unknown) => {
+      if (method === "thread/start" || method === "thread/resume") {
+        return threadStartResult(threadId);
+      }
+      throw new Error(`unexpected method: ${method}`);
+    });
+    const common = {
+      client: { request } as never,
+      params,
+      cwd: workspaceDir,
+      dynamicTools: [],
+      appServer,
+      appServerRuntimeFingerprint: buildCodexAppServerConnectionFingerprint(appServer),
+    };
+
+    const lightweight = await startOrResumeThread(common);
+    const identity = sessionBindingIdentity({
+      sessionId: params.sessionId,
+      sessionKey: params.sessionKey,
+      agentId: params.agentId,
+      config: params.config,
+    });
+    expect(lightweight).not.toHaveProperty("agentWorkspaceDeveloperInstructions");
+    const lightweightBinding = await testCodexAppServerBindingStore.read(identity);
+    expect(lightweightBinding).toMatchObject({ threadId });
+    expect(lightweightBinding).not.toHaveProperty("agentWorkspaceDeveloperInstructions");
+
+    delete params.bootstrapContextMode;
+    delete params.bootstrapContextRunKind;
+    request.mockClear();
+    const instructions = "Follow the workspace instructions captured by the ordinary turn.";
+    const resumed = await startOrResumeThread({
+      ...common,
+      developerInstructions: instructions,
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
+
+    expect(request.mock.calls.map(([method]) => method)).toEqual(["thread/resume"]);
+    expect(request.mock.calls[0]?.[1]).toMatchObject({ developerInstructions: instructions });
+    expect(resumed).toMatchObject({
+      threadId,
+      agentWorkspaceDeveloperInstructions: instructions,
+      lifecycle: { action: "resumed" },
+    });
+    await expect(testCodexAppServerBindingStore.read(identity)).resolves.toMatchObject({
+      threadId,
+      agentWorkspaceDeveloperInstructions: instructions,
+    });
   });
 });
 

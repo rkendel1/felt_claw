@@ -22,6 +22,9 @@ import {
 } from "./attempt-context.js";
 import type { CodexDynamicToolSpec } from "./protocol.js";
 import type { CodexAppServerContextEngineBinding } from "./session-binding.js";
+import { useAutoCleanupTempDirTracker } from "./test-support.js";
+
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -94,6 +97,8 @@ describe("Codex app-server attempt context", () => {
         bootstrapFiles: [],
         contextFiles: [],
         inheritsAgentWorkspace: false,
+        agentWorkspaceDeveloperInstructionsAllowed: true,
+        nativeProjectDocNeedsOpenClawCarrier: false,
         promptContextFiles: [],
       },
       skillsPrompt: "",
@@ -118,11 +123,13 @@ describe("Codex app-server attempt context", () => {
     expect(report.tools.schemaChars).toBe(message?.schemaChars);
   });
 
-  it("keeps MEMORY.md injected when sandbox effective workspace differs", async () => {
-    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-memory-workspace-"));
-    const sandboxWorkspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-memory-sandbox-"));
+  it("remaps same-workspace bootstrap files without duplicating native AGENTS.md", async () => {
+    const workspaceDir = tempDirs.make("codex-memory-workspace-");
+    const sandboxWorkspaceDir = tempDirs.make("codex-memory-sandbox-");
     const memorySummary = "Sandboxed turns need bounded memory fallback.";
+    const agentsGuidance = "Sandboxed turns still follow the agent operating framework.";
     await fs.writeFile(path.join(workspaceDir, "MEMORY.md"), memorySummary);
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), agentsGuidance);
 
     const context = await buildCodexWorkspaceBootstrapContext({
       params: {
@@ -146,6 +153,10 @@ describe("Codex app-server attempt context", () => {
 
     expect(context.memoryReferenceFiles).toEqual([]);
     expect(context.promptContext).toContain(memorySummary);
+    expect(context.threadDeveloperInstructions).toContain("native project-doc discovery");
+    expect(context.threadDeveloperInstructions).not.toContain(agentsGuidance);
+    expect(context.agentWorkspaceDeveloperInstructions).toContain(agentsGuidance);
+    expect(context.threadDeveloperInstructionFiles).toEqual([]);
     expect(context.memoryToolRouted).toBe(false);
   });
 
@@ -200,6 +211,41 @@ describe("Codex app-server attempt context", () => {
     }
   });
 
+  it("references native same-workspace AGENTS.md without duplicating its contents", async () => {
+    const workspaceDir = tempDirs.make("codex-agent-instructions-");
+    const agentsGuidance = "Canonical agent operating instructions";
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), agentsGuidance);
+
+    try {
+      const context = await buildCodexWorkspaceBootstrapContext({
+        params: {
+          sessionId: "session-1",
+          sessionKey: "agent:main:session-1",
+          config: { agents: { defaults: { workspace: workspaceDir } } },
+        } as EmbeddedRunAttemptParams,
+        resolvedWorkspace: workspaceDir,
+        executionWorkspace: workspaceDir,
+        effectiveWorkspace: workspaceDir,
+        sessionKey: "agent:main:session-1",
+        sessionAgentId: "main",
+        memoryToolNames: [],
+        ringZeroActive: false,
+      });
+
+      expect(context.inheritsAgentWorkspace).toBe(false);
+      expect(context.threadDeveloperInstructions).toContain(
+        "OpenClaw Agent Workspace Instructions",
+      );
+      expect(context.threadDeveloperInstructions).toContain("native project-doc discovery");
+      expect(context.threadDeveloperInstructions).not.toContain(agentsGuidance);
+      expect(context.agentWorkspaceDeveloperInstructions).toContain(agentsGuidance);
+      expect(context.threadDeveloperInstructionFiles).toEqual([]);
+      expect(context.promptContext).toBeUndefined();
+    } finally {
+      await fs.rm(workspaceDir, { recursive: true, force: true });
+    }
+  });
+
   it("inherits agent workspace instructions when Codex executes in another folder", async () => {
     const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-agent-workspace-"));
     const executionDir = await fs.mkdtemp(path.join(os.tmpdir(), "codex-execution-workspace-"));
@@ -242,6 +288,46 @@ describe("Codex app-server attempt context", () => {
       await fs.rm(workspaceDir, { recursive: true, force: true });
       await fs.rm(executionDir, { recursive: true, force: true });
     }
+  });
+
+  it.each([
+    {
+      name: "message-only",
+      overrides: {
+        toolsAllow: ["message"],
+        sourceReplyDeliveryMode: "message_tool_only",
+      },
+    },
+    { name: "tool-disabled", overrides: { disableTools: true } },
+    {
+      name: "lightweight heartbeat",
+      overrides: { bootstrapContextMode: "lightweight", bootstrapContextRunKind: "heartbeat" },
+    },
+  ])("keeps $name cross-workspace turns free of agent instructions", async ({ overrides }) => {
+    const workspaceDir = tempDirs.make("codex-isolated-agent-workspace-");
+    const executionDir = tempDirs.make("codex-isolated-execution-workspace-");
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "Ambient agent instructions");
+
+    const context = await buildCodexWorkspaceBootstrapContext({
+      params: {
+        sessionId: "session-1",
+        sessionKey: "agent:main:session-1",
+        config: { agents: { defaults: { workspace: workspaceDir } } },
+        ...overrides,
+      } as EmbeddedRunAttemptParams,
+      resolvedWorkspace: workspaceDir,
+      executionWorkspace: executionDir,
+      effectiveWorkspace: executionDir,
+      sessionKey: "agent:main:session-1",
+      sessionAgentId: "main",
+      memoryToolNames: [],
+      ringZeroActive: false,
+    });
+
+    expect(context.inheritsAgentWorkspace).toBe(true);
+    expect(context.agentWorkspaceDeveloperInstructionsAllowed).toBe(false);
+    expect(context.threadDeveloperInstructions).toBeUndefined();
+    expect(context.threadDeveloperInstructionFiles).toEqual([]);
   });
 
   it("keeps ambient workspace instructions out of overlapping ring-zero restrictions", async () => {

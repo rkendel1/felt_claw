@@ -885,11 +885,20 @@ thread configuration overlaps.
 Codex normally handles `AGENTS.md` itself through native project-doc discovery.
 OpenClaw does not write synthetic Codex project-doc files or depend on Codex
 fallback filenames for persona files, because Codex fallbacks only apply when
-`AGENTS.md` is missing. Ordinary policy-restricted turns have no native
-filesystem environment, so OpenClaw instead sends the bounded workspace
-`AGENTS.md` snapshot as thread-level developer instructions. Ring-zero,
-lightweight, message-only, and tool-disabled internal turns suppress that
-carrier.
+`AGENTS.md` is missing. For every ordinary eligible native Codex thread,
+OpenClaw preserves the configured agent workspace root at developer authority
+without sending its contents twice. When Codex can discover that root natively,
+OpenClaw sends only a short developer directive that applies the natively loaded
+file at developer authority. When execution uses another folder or ordinary
+policy restrictions remove native filesystem discovery, OpenClaw sends the
+bounded root `AGENTS.md` snapshot itself. The first eligible ordinary turn
+freezes that bounded snapshot in the thread binding, including across resume
+and supervised branch materialization. The short directive is only the current
+same-workspace transport while native discovery can supply the root; if native
+discovery later cannot, OpenClaw replays the frozen snapshot. On ordinary native-
+discovery-capable threads, Codex continues to discover project-local and nested
+`AGENTS.md` files independently. Ring-zero, lightweight, message-only, and tool-
+disabled internal turns suppress both fresh and persisted instructions.
 
 For OpenClaw workspace parity, local tool notes live in the `## Tools` section
 of `AGENTS.md` and normally ride Codex's native project-doc discovery. The

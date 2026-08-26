@@ -21,6 +21,23 @@ type StartedThreadContext = {
   userMcpServersFingerprint?: string;
 };
 
+/** Persists one snapshot for eligible turns while leaving isolated runs eligible to upgrade. */
+export function captureAgentInstructions(
+  params: Pick<
+    CodexStartOrResumeThreadParams,
+    "params" | "agentWorkspaceDeveloperInstructions" | "agentWorkspaceDeveloperInstructionsAllowed"
+  >,
+  fallbackInstructions?: string | null,
+) {
+  return params.agentWorkspaceDeveloperInstructionsAllowed === false ||
+    params.params.bootstrapContextMode === "lightweight"
+    ? {}
+    : {
+        agentWorkspaceDeveloperInstructions:
+          params.agentWorkspaceDeveloperInstructions ?? fallbackInstructions ?? null,
+      };
+}
+
 /** Materializes the public lifecycle result after a fresh thread is durably committed. */
 export function buildStartedCodexThreadBinding(input: {
   bindingModelProvider?: string;
@@ -43,7 +60,7 @@ export function buildStartedCodexThreadBinding(input: {
     cwd: params.cwd,
     ...(input.rolloutPath ? { rolloutPath: input.rolloutPath } : {}),
     authProfileId: params.params.authProfileId,
-    agentWorkspaceDeveloperInstructions: params.agentWorkspaceDeveloperInstructions,
+    ...captureAgentInstructions(params),
     model: response.model ?? startParams.model ?? params.params.modelId,
     modelProvider: response.modelProvider ?? input.startModelProvider ?? input.modelProvider,
     dynamicToolsFingerprint: context.dynamicToolsFingerprint,
