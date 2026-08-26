@@ -72,14 +72,24 @@ You can also enable the global rolling-history detectors in **Settings -> Labs**
 | --------- | ------- | ------------------------------------------------------------------------------------------------- |
 | `enabled` | `false` | Master switch for the rolling-history detectors. `false` also disables the post-compaction guard. |
 
-For `exec`, no-progress hashing compares stable command outcomes (status,
-exit code, timed-out flag, output) and ignores volatile runtime metadata such
-as duration, PID, session ID, and working directory. Outbound message-send
-results are hashed with volatile per-call ids (message id, file id, timestamp)
-stripped, so a "sent" result does not look identical to a different "sent"
-result. When a run id is available, history is evaluated only within that run,
-so scheduled heartbeat cycles and fresh runs do not inherit stale loop counts
-from earlier runs.
+For typed terminal `exec` failures only - completed or failed, non-timeout
+results with a finite nonzero exit code and meaningful diagnostics - no-progress
+comparison retains a normalized failure identity across retry output drift. The
+normalization erases only these spans: ISO 8601 and date-only timestamps, times
+with optional microseconds, attempt/retry/iteration counter values (attempt #N,
+retry N, try N, etc.), duration values with their units (ms, us, ns, sec,
+seconds, s, m, h), and process/thread identifiers (pid, ppid, tid, thread
+followed by a number). All other numbers - semantic values like errno codes,
+HTTP status codes, port numbers, and count values - are preserved, so `errno
+111` stays distinct from `errno 113` and HTTP 401 remains different from 403.
+Successful executions, timeouts, and other `exec` outcomes keep their existing
+no-progress comparison behavior; this terminal-failure normalization does not
+apply to them.
+Outbound message-send results are hashed with volatile per-call ids (message id,
+file id, timestamp) stripped, so a "sent" result does not look identical to a
+different "sent" result. When a run id is available, history is evaluated only
+within that run, so scheduled heartbeat cycles and fresh runs do not inherit
+stale loop counts from earlier runs.
 
 ## Recommended setup
 

@@ -26,6 +26,8 @@ export type ToolCallRecord = {
   runId?: string;
   outcomeKind?: "tool-loop-veto" | "terminal-exec-failure";
   resultHash?: string;
+  // This belongs to history so lifecycle operations keep the same terminal failure identity.
+  failureIdentityHash?: string;
   noProgress?: true;
   unknownToolName?: string;
   timestamp: number;

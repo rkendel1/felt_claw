@@ -49,6 +49,7 @@ import {
   wrapToolWithBeforeToolCallHook,
 } from "./agent-tools.before-tool-call.js";
 import { createOpenClawCodingTools } from "./agent-tools.js";
+import { createExecTool } from "./bash-tools.exec-run.js";
 import { createWriteTool } from "./sessions/index.js";
 import type { AnyAgentTool } from "./tools/common.js";
 import { callGatewayTool } from "./tools/gateway.js";
@@ -493,6 +494,87 @@ describe("before_tool_call loop detection behavior", () => {
 
     const result = await tool.execute(`read-${CRITICAL_THRESHOLD}`, params, undefined, undefined);
     expectToolLoopBlockedResult(result, "identical outcomes");
+  });
+
+  it("blocks drifting terminal exec failures across a session-id/session-key alias merge", async () => {
+    const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-exec-loop-merge-"));
+    const sessionId = "exec-loop-merge-session";
+    const sessionKey = "agent:main:exec-loop-merge";
+    const sessionIdAlias = "agent:main:exec-loop-merge-id";
+    const runId = "exec-loop-merge-run";
+    const command = 'printf "retry pid $$\\n" >&2; exit 1';
+    const execDefaults = {
+      host: "gateway" as const,
+      security: "full" as const,
+      ask: "off" as const,
+      cwd: workspace,
+      allowBackground: false,
+    };
+    try {
+      const sessionIdTool = wrapToolWithBeforeToolCallHook(createExecTool(execDefaults), {
+        agentId: "main",
+        sessionId,
+        sessionKey: sessionIdAlias,
+        runId,
+        loopDetection: { enabled: true },
+      });
+      const sessionKeyTool = wrapToolWithBeforeToolCallHook(createExecTool(execDefaults), {
+        agentId: "main",
+        sessionKey,
+        runId,
+        loopDetection: { enabled: true },
+      });
+      const outputs = new Set<string>();
+
+      for (let index = 0; index < CRITICAL_THRESHOLD / 2; index += 1) {
+        const result = await sessionIdTool.execute(
+          `exec-loop-merge-id-${index}`,
+          { command },
+          undefined,
+          undefined,
+        );
+        const details = requireRecord(result.details, "exec result details");
+        expect(details).toMatchObject({ status: "completed", exitCode: 1 });
+        const aggregated = details.aggregated;
+        expect(aggregated).toBeTypeOf("string");
+        outputs.add(typeof aggregated === "string" ? aggregated : "");
+      }
+      for (let index = 0; index < CRITICAL_THRESHOLD / 2; index += 1) {
+        const result = await sessionKeyTool.execute(
+          `exec-loop-merge-key-${index}`,
+          { command },
+          undefined,
+          undefined,
+        );
+        const details = requireRecord(result.details, "exec result details");
+        expect(details).toMatchObject({ status: "completed", exitCode: 1 });
+        const aggregated = details.aggregated;
+        expect(aggregated).toBeTypeOf("string");
+        outputs.add(typeof aggregated === "string" ? aggregated : "");
+      }
+      expect(outputs.size).toBeGreaterThan(1);
+
+      const merged = getDiagnosticSessionState({ sessionId, sessionKey });
+      expect(merged.toolCallHistory).toHaveLength(CRITICAL_THRESHOLD);
+
+      const mergedTool = wrapToolWithBeforeToolCallHook(createExecTool(execDefaults), {
+        agentId: "main",
+        sessionId,
+        sessionKey,
+        runId,
+        loopDetection: { enabled: true },
+      });
+      const blocked = await mergedTool.execute(
+        "exec-loop-merge-blocked",
+        { command },
+        undefined,
+        undefined,
+      );
+
+      expectToolLoopBlockedResult(blocked, "identical outcomes");
+    } finally {
+      await fs.rm(workspace, { recursive: true, force: true });
+    }
   });
 
   it("blocks changing-argument terminal exec failures and escalates vetoes", async () => {

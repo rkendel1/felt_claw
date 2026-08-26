@@ -22,6 +22,8 @@ function countNoProgressStreak(
 ): { count: number; latestResultHash?: string } {
   let streak = 0;
   let latestResultHash: string | undefined;
+  let latestArgsHash: string | undefined;
+  let latestFailureIdentityHash: string | undefined;
   // Vetoes are provisional until an older concrete outcome anchors them; a newer
   // changed outcome must reset vetoes from the previous no-progress streak.
   let pendingLoopVetoes = 0;
@@ -52,12 +54,33 @@ function countNoProgressStreak(
     }
     if (!latestResultHash) {
       latestResultHash = record.resultHash;
+      latestArgsHash = record.argsHash;
+      latestFailureIdentityHash = record.failureIdentityHash;
       streak = pendingLoopVetoes + 1;
       pendingLoopVetoes = 0;
       continue;
     }
-    if (record.resultHash !== latestResultHash) {
+    // Returning to the prospective command after a different newest command
+    // starts a fresh tail, even when both commands produced byte-identical
+    // diagnostics. Fresh commands that keep failing the same typed way still
+    // count toward the cross-argument circuit breaker.
+    if (terminalExecFailuresOnly && latestArgsHash !== argsHash && record.argsHash === argsHash) {
       break;
+    }
+    if (record.resultHash !== latestResultHash) {
+      // A distinct terminal failure still resets the tail. Only one case is
+      // exempt: the same command failing the same structured way (status, exit
+      // code, timeout) while its diagnostics text drifts across attempts, which
+      // is not progress. This identity comparison anchors on the newest
+      // recorded call, so a new failure cause still resets the tail.
+      const failureIdentityHash = record.failureIdentityHash;
+      const repeatsSameFailure =
+        terminalExecFailuresOnly &&
+        failureIdentityHash !== undefined &&
+        failureIdentityHash === latestFailureIdentityHash;
+      if (!repeatsSameFailure) {
+        break;
+      }
     }
     streak += pendingLoopVetoes + 1;
     pendingLoopVetoes = 0;
