@@ -50221,6 +50221,17 @@
       ]
     },
     {
+      "id": "native.apple.3876cb87e3465d40",
+      "source": "\\(label) configured",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "conditional-branch",
+          "path": "apps/macos/Sources/OpenClaw/HealthStore.swift"
+        }
+      ]
+    },
+    {
       "id": "native.apple.d309003eff29d818",
       "source": "\\(label) couldn’t complete the test.",
       "surface": "apple",
@@ -50239,6 +50250,17 @@
         {
           "kind": "conditional-branch",
           "path": "apps/macos/Sources/OpenClaw/OnboardingAISetupSupport.swift"
+        }
+      ]
+    },
+    {
+      "id": "native.apple.b0b58b7f9adfced8",
+      "source": "\\(label) running",
+      "surface": "apple",
+      "sites": [
+        {
+          "kind": "conditional-branch",
+          "path": "apps/macos/Sources/OpenClaw/HealthStore.swift"
         }
       ]
     },
