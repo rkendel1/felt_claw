@@ -4,7 +4,6 @@ import { BASE_THINKING_LEVELS } from "../../../../src/auto-reply/thinking.shared
 import { formatFastModeValue } from "../../../../src/shared/fast-mode.js";
 import type { FastMode, ModelsProbeResult } from "../../api/types.ts";
 import { renderProviderBrandIcon } from "../../components/provider-icon.ts";
-import { renderProviderUsageDetails } from "../../components/provider-usage.ts";
 import {
   renderSettingsEmpty,
   renderSettingsDefaultState,
@@ -14,12 +13,11 @@ import {
   renderSettingsSection,
   renderSettingsSegmented,
   renderSettingsStatus,
-  renderSettingsValue,
 } from "../../components/settings-ui.ts";
 import { t } from "../../i18n/index.ts";
 import { formatThinkingOverrideLabel } from "../../lib/chat/thinking.ts";
 import { formatUiExternalText } from "../../lib/format-error.ts";
-import { formatCompactTokenCount, formatCost, formatTimeMs } from "../../lib/format.ts";
+import { formatTimeMs } from "../../lib/format.ts";
 import { MODEL_SETTINGS_TARGET_IDS } from "../config/route-data.ts";
 import "../../styles/model-providers.css";
 import "../../styles/usage.css";
@@ -31,6 +29,7 @@ import type {
   ProviderOption,
 } from "./data.ts";
 import { renderDefaultModels } from "./default-models-view.ts";
+import { renderLocalCostRow, renderProviderUsageRow } from "./supplemental-view.ts";
 import { hasVerifiedProvider, renderProviderStatus } from "./view-status.ts";
 
 export type ModelProviderRowMessage = {
@@ -45,6 +44,9 @@ type ModelProvidersViewProps = {
   refreshing: boolean;
   error: string | null;
   providerUsageFailed: boolean;
+  providerUsageLoading: boolean;
+  localCostLoading: boolean;
+  localCostFailed: boolean;
   updatedAt: number | null;
   costDays: number;
   credentialAgentLabel: string;
@@ -74,6 +76,8 @@ type ModelProvidersViewProps = {
   addProviderId: string;
   addProviderKey: string;
   onRefresh: () => void;
+  onRefreshProviderUsage: () => void;
+  onRefreshLocalCost: () => void;
   onOpenKeyEditor: (provider: string) => void;
   onCloseKeyEditor: () => void;
   onKeyDraftChange: (value: string) => void;
@@ -211,27 +215,6 @@ function modelsText(card: ModelProviderCard): string | null {
     : card.modelCount === 1
       ? t("modelProviders.modelOne")
       : t("modelProviders.models", { count: String(card.modelCount) });
-}
-
-function renderLocalCost(card: ModelProviderCard, costDays: number) {
-  const cost = card.localCost;
-  if (!cost || (cost.totalTokens === 0 && cost.totalCost === 0)) {
-    return nothing;
-  }
-  return html`
-    <div class="model-providers__local-cost">
-      <div class="provider-usage-billing-row">
-        <span>${t("modelProviders.localCost", { days: String(costDays) })}</span>
-        <strong>${formatCost(cost.totalCost)}</strong>
-      </div>
-      <div class="model-providers__local-cost-detail">
-        ${t("modelProviders.localCostDetail", {
-          tokens: formatCompactTokenCount(cost.totalTokens),
-          sessions: String(cost.sessionCount),
-        })}
-      </div>
-    </div>
-  `;
 }
 
 function renderCredentialSummary(card: ModelProviderCard, agentLabel: string) {
@@ -439,7 +422,7 @@ function renderProviderActions(card: ModelProviderCard, props: ModelProvidersVie
   `;
 }
 
-function renderProviderRow(card: ModelProviderCard, props: ModelProvidersViewProps) {
+function renderProviderAccessRow(card: ModelProviderCard, props: ModelProvidersViewProps) {
   const models = modelsText(card);
   const message = props.messages[`key:${card.id}`] ?? props.messages[card.id];
   return html`
@@ -457,19 +440,9 @@ function renderProviderRow(card: ModelProviderCard, props: ModelProvidersViewPro
             >
           </div>
         </div>
-        <div class="settings-row__control">
-          ${card.usage?.plan ? renderSettingsValue(card.usage.plan) : nothing}
-          ${renderProviderStatus(card)}
-        </div>
+        <div class="settings-row__control">${renderProviderStatus(card)}</div>
       </div>
       ${renderCredentialSummary(card, props.credentialAgentLabel)}
-      <div class="model-providers__global-metrics">
-        <div class="model-providers__global-metrics-title">${t("modelProviders.globalUsage")}</div>
-        ${card.usage
-          ? renderProviderUsageDetails(card.usage)
-          : html`<div class="model-providers__no-stats">${t("modelProviders.noStats")}</div>`}
-        ${renderLocalCost(card, props.costDays)}
-      </div>
       ${renderProviderActions(card, props)} ${renderKeyEditor(card, props)}
       ${renderProbeResult(props.probeResults[card.id])} ${renderMutationMessage(message)}
     </div>
@@ -599,18 +572,25 @@ export function renderModelProviders(props: ModelProvidersViewProps) {
       <div aria-busy="true">${renderSettingsGroup(renderSettingsEmpty(t("common.loading")))}</div>
     `);
   }
+  const providerUsageRows = props.cards
+    .filter((card) => card.usage !== undefined)
+    .map((card) => renderProviderUsageRow(card));
+  const localCostRows = props.cards
+    .filter(
+      (card) =>
+        card.localCost !== undefined &&
+        (card.localCost.totalTokens !== 0 || card.localCost.totalCost !== 0),
+    )
+    .map((card) => renderLocalCostRow(card, props.costDays));
   const providerRows = html`
     ${props.error ? renderProviderNoticeRow(props.error) : nothing}
-    ${props.providerUsageFailed
-      ? renderProviderNoticeRow(t("usage.providerUsage.unavailable"))
-      : nothing}
     ${props.cards.length === 0
       ? renderSettingsEmpty(
           html`<strong>${t("modelProviders.emptyTitle")}</strong><br />${t(
               "modelProviders.emptySubtitle",
             )}`,
         )
-      : props.cards.map((card) => renderProviderRow(card, props))}
+      : props.cards.map((card) => renderProviderAccessRow(card, props))}
   `;
   const needsModelSetup = !props.configuredModels.some((model) => model.available !== false);
   return renderSettingsPage(html`
@@ -652,9 +632,67 @@ export function renderModelProviders(props: ModelProvidersViewProps) {
       providerRows,
     )}
     ${props.quickAddSupported ? renderAddProvider(props) : nothing}
-    ${props.providerUsageStalled
-      ? html`<div class="callout warning" role="status">${t("usage.providerUsage.stalled")}</div>`
-      : nothing}
+    ${renderSettingsSection(
+      {
+        title: t("usage.providerUsage.title"),
+        description: t("usage.providerUsage.subtitle"),
+        count: providerUsageRows.length,
+        actions: html`
+          <button
+            class="btn btn--sm"
+            ?disabled=${props.providerUsageLoading}
+            @click=${props.onRefreshProviderUsage}
+          >
+            ${props.providerUsageLoading ? t("modelProviders.refreshing") : t("common.refresh")}
+          </button>
+        `,
+      },
+      html`
+        <div ?aria-busy=${props.providerUsageLoading}>
+          ${props.providerUsageFailed
+            ? renderProviderNoticeRow(t("usage.providerUsage.unavailable"))
+            : nothing}
+          ${providerUsageRows.length > 0
+            ? providerUsageRows
+            : props.providerUsageLoading
+              ? renderSettingsEmpty(t("common.loading"))
+              : renderSettingsEmpty(t("modelProviders.noStats"))}
+          ${props.providerUsageStalled
+            ? html`<div class="callout warning" role="status">
+                ${t("usage.providerUsage.stalled")}
+              </div>`
+            : nothing}
+        </div>
+      `,
+    )}
+    ${renderSettingsSection(
+      {
+        title: t("modelProviders.localCostTitle"),
+        description: t("modelProviders.localCost", { days: String(props.costDays) }),
+        count: localCostRows.length,
+        actions: html`
+          <button
+            class="btn btn--sm"
+            ?disabled=${props.localCostLoading}
+            @click=${props.onRefreshLocalCost}
+          >
+            ${props.localCostLoading ? t("modelProviders.refreshing") : t("common.refresh")}
+          </button>
+        `,
+      },
+      html`
+        <div ?aria-busy=${props.localCostLoading}>
+          ${props.localCostFailed
+            ? renderProviderNoticeRow(t("modelProviders.requestFailed"))
+            : nothing}
+          ${localCostRows.length > 0
+            ? localCostRows
+            : props.localCostLoading
+              ? renderSettingsEmpty(t("common.loading"))
+              : renderSettingsEmpty(t("usage.sessions.noneInRange"))}
+        </div>
+      `,
+    )}
     ${props.mutationBlockedReason
       ? html`<div class="callout warning">${props.mutationBlockedReason}</div>`
       : nothing}

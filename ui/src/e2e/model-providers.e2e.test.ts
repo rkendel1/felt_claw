@@ -11,6 +11,10 @@ import {
   type ControlUiE2eServer,
   type MockGatewayRequest,
 } from "../test-helpers/control-ui-e2e.ts";
+import {
+  runProgressiveModelProvidersProof,
+  runUnicodeProviderIconProof,
+} from "./proof-model-providers-progressive.ts";
 
 const chromiumExecutablePath = resolvePlaywrightChromiumExecutablePath(chromium.executablePath());
 const chromiumAvailable = canRunPlaywrightChromium(chromiumExecutablePath);
@@ -179,7 +183,11 @@ describeControlUiE2e("Control UI Models mocked Gateway E2E", () => {
         await page.setViewportSize({ height: 1000, width: 1440 });
       }
 
-      await page.getByRole("button", { name: "Refresh", exact: true }).click();
+      await page
+        .locator(".settings-section")
+        .filter({ has: page.getByRole("heading", { name: /Configured providers/ }) })
+        .getByRole("button", { name: "Refresh", exact: true })
+        .click();
       await expect.poll(async () => openaiCard.textContent()).toContain("Credentials rejected");
       expect(
         (await gateway.getRequests("models.list")).filter(
@@ -193,6 +201,9 @@ describeControlUiE2e("Control UI Models mocked Gateway E2E", () => {
       await context.close();
     }
   });
+
+  it("renders provider controls before deferred usage and cost responses", () =>
+    runProgressiveModelProvidersProof(browser, server, NOW));
 
   it("lists configured providers with auth state, quota, billing, and local spend", async () => {
     const context = await browser.newContext({
@@ -302,13 +313,16 @@ describeControlUiE2e("Control UI Models mocked Gateway E2E", () => {
       await expect
         .poll(async () => claudeCard.locator(".settings-row__desc").first().textContent())
         .toContain("anthropic");
-      await expect.poll(async () => claudeCard.textContent()).toContain("Max 20x");
+      const claudeUsage = page.locator('[data-provider-usage-id="anthropic"]');
+      await claudeUsage.waitFor();
+      await expect.poll(async () => claudeUsage.textContent()).toContain("Max 20x");
       await expect.poll(async () => claudeCard.textContent()).toContain("Credentials configured");
       await expect.poll(async () => claudeCard.textContent()).not.toContain("Expired");
       await expect.poll(async () => claudeCard.textContent()).not.toContain("Expiring");
       await expect.poll(async () => claudeCard.textContent()).not.toContain("Not signed in");
-      await expect.poll(async () => claudeCard.textContent()).toContain("$4.20");
-      await claudeCard.locator(".provider-usage-progress").first().waitFor();
+      await claudeUsage.locator(".provider-usage-progress").first().waitFor();
+      const claudeCost = page.locator('[data-provider-cost-id="anthropic"]');
+      await expect.poll(async () => claudeCost.textContent()).toContain("$4.20");
       await expect.poll(() => page.getByText("Model auth expired: Claude").count()).toBe(0);
 
       if (recordVisuals) {
@@ -322,7 +336,8 @@ describeControlUiE2e("Control UI Models mocked Gateway E2E", () => {
       const openrouterCard = page.locator(".model-providers__row", { hasText: "OpenRouter" });
       await openrouterCard.waitFor();
       await expect.poll(async () => openrouterCard.textContent()).toContain("API key");
-      await expect.poll(async () => openrouterCard.textContent()).toContain("$12.34");
+      const openrouterUsage = page.locator('[data-provider-usage-id="openrouter"]');
+      await expect.poll(async () => openrouterUsage.textContent()).toContain("$12.34");
 
       // openai qualifies via its available catalog model despite having no
       // auth row; the shared label map renders "OpenAI", not "Openai".
@@ -504,63 +519,8 @@ describeControlUiE2e("Control UI Models mocked Gateway E2E", () => {
     }
   });
 
-  it("renders one complete uppercased grapheme in custom provider fallback icons", async () => {
-    const bottomProviderId = "e\u0301-proxy";
-    const cases = [
-      { id: "ß-provider", expected: "S" },
-      { id: "🧭-proxy", expected: "🧭" },
-      { id: "🇺🇸-proxy", expected: "🇺🇸" },
-      { id: "👩‍💻-proxy", expected: "👩‍💻" },
-      { id: bottomProviderId, expected: "E\u0301" },
-    ];
-    const context = await browser.newContext({
-      locale: "en-US",
-      serviceWorkers: "block",
-      viewport: { height: 1000, width: 1280 },
-      ...(recordVisuals
-        ? { recordVideo: { dir: artifactDir, size: { height: 1000, width: 1280 } } }
-        : {}),
-    });
-    const page = await context.newPage();
-    await installMockGateway(page, {
-      models: cases.map(({ id }) => ({
-        id: "test-model",
-        name: "Test Model",
-        provider: id,
-        available: true,
-      })),
-      methodResponses: {
-        "models.authStatus": { ts: NOW, providers: [] },
-        "usage.status": { updatedAt: NOW, providers: [] },
-        "sessions.usage": { aggregates: { byProvider: [] } },
-      },
-    });
-
-    try {
-      await page.goto(`${server.baseUrl}settings/model-providers`);
-      await page.locator(".page-title", { hasText: "Models" }).first().waitFor();
-
-      for (const { id, expected } of cases) {
-        const icon = page.locator(`[data-provider-id="${id}"] .provider-brand-icon--fallback`);
-        await icon.waitFor();
-        await expect.poll(async () => (await icon.textContent())?.trim()).toBe(expected);
-      }
-
-      if (recordVisuals) {
-        await page.screenshot({
-          path: path.join(artifactDir, "03-unicode-fallback-icons.png"),
-          fullPage: true,
-        });
-        await page.locator(`[data-provider-id="${bottomProviderId}"]`).scrollIntoViewIfNeeded();
-        await page.screenshot({
-          path: path.join(artifactDir, "04-unicode-fallback-icons-bottom.png"),
-          fullPage: true,
-        });
-      }
-    } finally {
-      await context.close();
-    }
-  });
+  it("renders one complete uppercased grapheme in custom provider fallback icons", () =>
+    runUnicodeProviderIconProof(browser, server, NOW, recordVisuals, artifactDir));
 
   it("configures credentials, probes a provider, and changes default models", async () => {
     const context = await browser.newContext({

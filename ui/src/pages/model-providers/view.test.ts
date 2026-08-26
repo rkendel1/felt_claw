@@ -31,6 +31,9 @@ function props(overrides: Partial<ModelProvidersViewProps> = {}): ModelProviders
     refreshing: false,
     error: null,
     providerUsageFailed: false,
+    providerUsageLoading: false,
+    localCostLoading: false,
+    localCostFailed: false,
     updatedAt: 1,
     costDays: 30,
     credentialAgentLabel: "Writer",
@@ -59,6 +62,8 @@ function props(overrides: Partial<ModelProvidersViewProps> = {}): ModelProviders
     addProviderId: "",
     addProviderKey: "",
     onRefresh: () => undefined,
+    onRefreshProviderUsage: () => undefined,
+    onRefreshLocalCost: () => undefined,
     onOpenKeyEditor: () => undefined,
     onCloseKeyEditor: () => undefined,
     onKeyDraftChange: () => undefined,
@@ -526,7 +531,6 @@ describe("renderModelProviders", () => {
     );
     const provider = container.querySelector('[data-provider-id="openai"]');
     expect(text(provider)).toContain("Credentials for Writer");
-    expect(text(provider)).toContain("Global usage and cost");
     expect(text(provider)).toContain("API key from environment (OPENAI_API_KEY)");
     expect(text(provider)).toContain("Connected");
     expect(text(provider)).toContain("145 ms");
@@ -647,11 +651,17 @@ describe("renderModelProviders", () => {
     expect(container.querySelector(".model-providers__defaults")).not.toBeNull();
   });
 
-  it("labels provider usage and session cost as global", () => {
+  it("renders provider usage and local cost in independent sections", () => {
     const container = mount(
       props({
         cards: [
           card({
+            usage: {
+              provider: "openai",
+              displayName: "OpenAI",
+              windows: [{ label: "5h", usedPercent: 10 }],
+              plan: "Max",
+            },
             localCost: { totalCost: 12, totalTokens: 1_000, sessionCount: 2 },
           }),
         ],
@@ -660,8 +670,15 @@ describe("renderModelProviders", () => {
 
     const provider = container.querySelector('[data-provider-id="openai"]');
     expect(text(provider)).toContain("Credentials for Writer");
-    expect(text(provider)).toContain("Global usage and cost");
-    expect(text(provider)).toContain("Global session spend · 30d");
+    expect(text(provider)).not.toContain("Global usage and cost");
+    expect(text(provider)).not.toContain("Global session spend · 30d");
+    expect(text(container.querySelector('[data-provider-usage-id="openai"]'))).toContain(
+      "Global usage and cost",
+    );
+    expect(text(container.querySelector('[data-provider-usage-id="openai"]'))).toContain("Max");
+    expect(text(container.querySelector('[data-provider-cost-id="openai"]'))).toContain(
+      "Global session spend · 30d",
+    );
   });
 
   it("preserves complete graphemes in custom provider fallback icons", () => {

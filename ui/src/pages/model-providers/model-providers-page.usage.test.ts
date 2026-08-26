@@ -137,7 +137,7 @@ describe("ModelProvidersPage usage convergence", () => {
     await vi.waitFor(() =>
       expect(
         harness.request.mock.calls.filter(([method]) => method === "usage.status").length,
-      ).toBe(2),
+      ).toBe(1),
     );
     releaseOldLoad();
     await vi.waitFor(() =>

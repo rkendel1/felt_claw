@@ -240,6 +240,55 @@ describe("ModelProvidersPage agent scope", () => {
     expect(link?.href).toBe("https://docs.openclaw.ai/concepts/model-providers");
   });
 
+  it("renders core provider controls before supplemental usage loads settle", async () => {
+    const { context, request } = createHarness("main");
+    const providerUsage = deferred<unknown>();
+    const localCost = deferred<unknown>();
+    const originalRequest = request.getMockImplementation()!;
+    request.mockImplementation(async (method: string) => {
+      switch (method) {
+        case "models.authStatus":
+          return {
+            ts: 1,
+            providers: [
+              {
+                provider: "openai",
+                displayName: "OpenAI",
+                status: "static",
+                profiles: [],
+                apiKey: { source: "env", envVar: "OPENAI_API_KEY" },
+              },
+            ],
+          };
+        case "models.list":
+          return {
+            models: [{ id: "gpt-5.5", name: "GPT-5.5", provider: "openai", available: true }],
+          };
+        case "config.get":
+          return {
+            config: { agents: { defaults: { model: "openai/gpt-5.5" } } },
+            hash: "hash",
+          };
+        case "usage.status":
+          return providerUsage.promise;
+        case "sessions.usage":
+          return localCost.promise;
+        default:
+          return originalRequest(method);
+      }
+    });
+    const page = appendPage(context);
+
+    try {
+      await waitForFast(() =>
+        expect(page.querySelector('[data-provider-id="openai"]')).not.toBeNull(),
+      );
+    } finally {
+      providerUsage.resolve({ updatedAt: 2, providers: [] });
+      localCost.resolve({ aggregates: { byProvider: [] } });
+    }
+  });
+
   it("patches thinking and fast mode through the shared config draft", async () => {
     const { context, runtimeConfig } = createHarness("main");
     const page = appendPage(context);

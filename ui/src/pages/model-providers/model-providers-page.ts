@@ -1,5 +1,4 @@
 import { consume } from "@lit/context";
-import { initialState, Task } from "@lit/task";
 import { asNullableRecord as asConfigRecord } from "@openclaw/normalization-core/record-coerce";
 import { html, type PropertyValues } from "lit";
 import { property, state } from "lit/decorators.js";
@@ -35,8 +34,8 @@ import {
 } from "./data.ts";
 import {
   EMPTY_MODEL_PROVIDERS_DATA,
-  loadModelProvidersData,
   MODEL_PROVIDERS_COST_DAYS,
+  createModelProvidersCoreLoadTask,
   type ModelProvidersData,
 } from "./load.ts";
 import { readModelBehaviorConfig } from "./model-behavior.ts";
@@ -47,6 +46,7 @@ import {
 } from "./mutations.ts";
 import { isMissingMethodError, mergeProbeResults } from "./probe-results.ts";
 import type { ModelProvidersRouteData } from "./route.ts";
+import { ModelProviderSupplementalLoader } from "./supplemental-load.ts";
 import { renderModelProviders, type ModelProviderRowMessage } from "./view.ts";
 
 const MODEL_PROVIDERS_DOCS_URL = "https://docs.openclaw.ai/concepts/model-providers";
@@ -78,36 +78,27 @@ export class ModelProvidersPage extends OpenClawLightDomElement {
   // Global config writes survive agent switches; their card state does not.
   private agentEpoch = 0;
   private probeEpochs = new Map<string, number>();
-  private readonly refreshTask = new Task(this, {
-    autoRun: false,
-    task: (
-      [client, agentId, force]: [GatewayBrowserClient | null, string, boolean],
-      { signal },
-    ) => {
-      if (!client || !agentId) {
-        return initialState;
-      }
-      this.refreshPolicy.beginLoad();
-      return loadModelProvidersData(client, {
-        agentId,
-        ...(force ? { refresh: true } : {}),
-        signal,
-      }).then((data) => ({ client, data }));
-    },
+  private readonly refreshTask = createModelProvidersCoreLoadTask(this, {
     onComplete: ({ client, data }) => {
       this.loadClient = null;
       this.adoptLoadedData(client, data);
-      this.refreshPolicy.flushPending();
     },
     onError: () => {
       this.loadClient = null;
-      this.refreshPolicy.flushPending();
     },
   });
   private readonly refreshPolicy = new UsageRefreshPolicy({
-    isLoading: () => this.loadClient !== null,
-    reload: () => void this.refresh({ force: false }),
+    isLoading: () => this.supplemental.providerUsageLoading,
+    reload: () => void this.supplemental.refreshProviderUsage(),
     onIncompleteUsageExhausted: () => this.requestUpdate(),
+  });
+  private readonly supplemental = new ModelProviderSupplementalLoader(this, {
+    getGateway: () => this.gateway,
+    getData: () => this.data,
+    getDataClient: () => this.dataClient,
+    setData: (data) => (this.data = data),
+    setDataClient: (client) => (this.dataClient = client),
+    refreshPolicy: this.refreshPolicy,
   });
   private readonly gateway = new GatewayPageController(this, {
     getGateway: () => this.context?.gateway,
@@ -122,7 +113,9 @@ export class ModelProvidersPage extends OpenClawLightDomElement {
         this.resetConnectionState({ preserveVisibleData: true });
       }
       if (change.becameConnected && !change.initial) {
+        void this.refresh({ force: false });
         this.refreshPolicy.request("reconnect");
+        void this.supplemental.refreshLocalCost();
       }
     },
     onPageActivation: () => this.refreshPolicy.request("focus"),
@@ -201,15 +194,13 @@ export class ModelProvidersPage extends OpenClawLightDomElement {
   }
 
   private adoptLoadedData(client: GatewayBrowserClient | null, data: ModelProvidersData) {
-    this.data = data;
-    this.dataClient = client;
-    this.refreshPolicy.markProviderUsage(data.providerUsage, data.updatedAt, this.gateway.epoch);
+    this.supplemental.adoptCoreData(client, data);
   }
 
   private invalidateRequests() {
-    this.refreshPolicy.interrupt();
     this.loadClient = null;
     void this.refreshTask.run([null, this.selectedAgentId, false]);
+    this.supplemental.invalidate();
   }
 
   private resetConnectionState(options: { preserveVisibleData?: boolean } = {}) {
@@ -222,6 +213,7 @@ export class ModelProvidersPage extends OpenClawLightDomElement {
     this.probeEpochs = new Map();
     this.probeUnsupported = false;
     this.defaultsDraft = null;
+    this.supplemental.reset();
   }
 
   private resetAgentScopeState() {
@@ -283,7 +275,11 @@ export class ModelProvidersPage extends OpenClawLightDomElement {
       this.refreshPolicy.resetPayload();
     }
     this.loadClient = client;
-    return this.refreshTask.run([client, this.selectedAgentId, opts.force]);
+    const task = this.refreshTask.run([client, this.selectedAgentId, opts.force]);
+    if (opts.force && this.data !== null) {
+      this.supplemental.refreshAll();
+    }
+    return task;
   }
 
   private mutationBlockedReason(): string | null {
@@ -627,6 +623,9 @@ export class ModelProvidersPage extends OpenClawLightDomElement {
       refreshing: this.loadClient !== null,
       error: rosterError ?? data.error ?? data.catalogError,
       providerUsageFailed: data.providerUsage?.ok === false,
+      providerUsageLoading: this.supplemental.providerUsageLoading,
+      localCostLoading: this.supplemental.localCostLoading,
+      localCostFailed: this.supplemental.localCostUnavailable,
       updatedAt: data.updatedAt,
       costDays: MODEL_PROVIDERS_COST_DAYS,
       credentialAgentLabel: selectedAgentLabel,
@@ -654,6 +653,8 @@ export class ModelProvidersPage extends OpenClawLightDomElement {
       addProviderOpen: this.addProviderOpen,
       addProviderId: this.addProviderId,
       addProviderKey: this.addProviderKey,
+      onRefreshProviderUsage: () => void this.supplemental.refreshProviderUsage(),
+      onRefreshLocalCost: () => void this.supplemental.refreshLocalCost(),
       onRefresh: () =>
         void (rosterError ? this.context.agents.refreshList() : this.refresh({ force: true })),
       onOpenKeyEditor: (provider) => this.openKeyEditor(provider),

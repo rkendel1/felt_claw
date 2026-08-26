@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { GatewayBrowserClient } from "../../api/gateway.ts";
-import { loadModelProvidersData } from "./load.ts";
+import { loadModelProviderCost, loadModelProviderUsage, loadModelProvidersData } from "./load.ts";
 
 describe("loadModelProvidersData", () => {
   it("keeps full catalog discovery out of the initial page load", async () => {
@@ -22,13 +22,17 @@ describe("loadModelProvidersData", () => {
     });
     const client = { request } as unknown as GatewayBrowserClient;
 
-    await loadModelProvidersData(client, { agentId: "writer" });
+    const result = await loadModelProvidersData(client, { agentId: "writer" });
 
     expect(request).toHaveBeenCalledWith("models.list", {
       view: "configured",
       agentId: "writer",
       preparedOnly: true,
     });
+    expect(request.mock.calls.some(([method]) => method === "usage.status")).toBe(false);
+    expect(request.mock.calls.some(([method]) => method === "sessions.usage")).toBe(false);
+    expect(result.providerUsage).toBeNull();
+    expect(result.costByProvider).toBeNull();
     expect(
       request.mock.calls.filter(
         ([method, params]) =>
@@ -56,7 +60,7 @@ describe("loadModelProvidersData", () => {
     });
     const client = { request } as unknown as GatewayBrowserClient;
 
-    await loadModelProvidersData(client, { refresh: true, agentId: "writer" });
+    const result = await loadModelProvidersData(client, { refresh: true, agentId: "writer" });
 
     expect(request).toHaveBeenCalledWith("models.authStatus", {
       refresh: true,
@@ -72,10 +76,10 @@ describe("loadModelProvidersData", () => {
       agentId: "writer",
       refresh: true,
     });
-    expect(request).toHaveBeenCalledWith("usage.status");
-    const sessionUsageCall = request.mock.calls.find(([method]) => method === "sessions.usage");
-    expect(sessionUsageCall?.[1]).not.toHaveProperty("agentId");
-    expect(sessionUsageCall?.[1]).toHaveProperty("agentScope", "all");
+    expect(request.mock.calls.some(([method]) => method === "usage.status")).toBe(false);
+    expect(request.mock.calls.some(([method]) => method === "sessions.usage")).toBe(false);
+    expect(result.providerUsage).toBeNull();
+    expect(result.costByProvider).toBeNull();
   });
 
   it.each([
@@ -146,8 +150,8 @@ describe("loadModelProvidersData", () => {
     expect(result.providerOutcomes).toEqual([]);
     expect(result.catalogError).toBeNull();
     expect(result.config).toEqual({});
-    expect(result.providerUsage).toEqual({ ok: true, value: { updatedAt: 1, providers: [] } });
-    expect(result.costByProvider).toEqual([]);
+    expect(result.providerUsage).toBeNull();
+    expect(result.costByProvider).toBeNull();
     expect(result.error).toBeNull();
   });
 
@@ -170,13 +174,12 @@ describe("loadModelProvidersData", () => {
     });
     const client = { request } as unknown as GatewayBrowserClient;
 
-    const result = await loadModelProvidersData(client, { agentId: "main" });
+    const result = await loadModelProviderUsage(client);
 
-    expect(result.providerUsage).toEqual({
+    expect(result).toEqual({
       ok: false,
       error: { kind: "request-failed" },
     });
-    expect(result.error).toBeNull();
   });
 
   it("keeps provider-scoped usage errors as data instead of a global request failure", async () => {
@@ -208,12 +211,40 @@ describe("loadModelProvidersData", () => {
     });
     const client = { request } as unknown as GatewayBrowserClient;
 
-    const result = await loadModelProvidersData(client, { agentId: "main" });
+    const result = await loadModelProviderUsage(client);
 
-    expect(result.providerUsage).toMatchObject({
+    expect(result).toMatchObject({
       ok: true,
       value: { providers: [{ error: "provider API unavailable" }] },
     });
+  });
+
+  it("loads local provider cost as a separate all-agent request", async () => {
+    const request = vi.fn(async (method: string) => {
+      if (method === "sessions.usage") {
+        return {
+          aggregates: {
+            byProvider: [{ provider: "openai", count: 2, totals: { totalCost: 1.25 } }],
+          },
+        };
+      }
+      return {};
+    });
+    const client = { request } as unknown as GatewayBrowserClient;
+
+    const result = await loadModelProviderCost(client);
+
+    expect(result).toEqual([{ provider: "openai", count: 2, totals: { totalCost: 1.25 } }]);
+    expect(request).toHaveBeenCalledWith(
+      "sessions.usage",
+      expect.objectContaining({
+        agentScope: "all",
+        groupBy: "family",
+        includeContextWeight: true,
+        limit: 1000,
+        mode: "specific",
+      }),
+    );
   });
 
   it("surfaces an explicit catalog refresh failure while retaining cached configured models", async () => {
