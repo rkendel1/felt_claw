@@ -8,6 +8,7 @@ import type {
   SessionBranch,
   SessionsListResult,
 } from "../../api/types.ts";
+import { t } from "../../i18n/index.ts";
 import type { ChatMetadataResult } from "../../lib/chat/chat-metadata-store.ts";
 import {
   isAssistantHeartbeatAckForDisplay,
@@ -15,7 +16,7 @@ import {
 } from "../../lib/chat/heartbeat-display.ts";
 import { extractText, isEmptyUserTextOnlyMessage } from "../../lib/chat/message-extract.ts";
 // Control UI page module owns Chat transcript loading and selected-session message subscription.
-import { formatUiError } from "../../lib/format-error.ts";
+import { formatUiError, formatUiExternalText } from "../../lib/format-error.ts";
 import {
   formatMissingOperatorReadScopeMessage,
   isMissingOperatorReadScopeError,
@@ -2018,6 +2019,26 @@ async function loadChatHistoryUncached(
       activeStreamBeforeReset,
     });
 
+    if (
+      !state.chatRunId &&
+      !inFlightRunIsActive &&
+      Object.keys(runProjectionsBeforeApply).length === 0 &&
+      runProjectionsUnchanged(previousRunProjections, runProjectionsBeforeApply)
+    ) {
+      const sessionStatus = res.sessionInfo?.status;
+      if (!state.chatRunError && (sessionStatus === "failed" || sessionStatus === "timeout")) {
+        // Terminal session state survives reload. Only a fresh projection may
+        // restore it; retained runs prove the browser has a newer local outcome.
+        const summary =
+          res.sessionInfo?.lastRunError?.trim() ||
+          t(
+            sessionStatus === "timeout"
+              ? "sessionsView.runErrorTimedOut"
+              : "sessionsView.runErrorUnknown",
+          );
+        state.chatRunError = { summary: formatUiExternalText(summary) };
+      }
+    }
     recordChatHistoryTiming(state, "applied", startedAtMs, {
       requestSessionKey: sessionKey,
       requestAgentId,
