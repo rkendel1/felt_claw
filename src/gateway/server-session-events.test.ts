@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ModelCatalogEntry } from "../agents/model-catalog.js";
 import type { ChatAbortControllerEntry } from "./chat-abort.js";
 import type { SessionMessageSubscriberRegistry } from "./server-chat-state.js";
 
@@ -96,6 +97,7 @@ function createHandler(
   projectSessionActive: boolean,
   executionStarted = true,
   getSessionMessageSubscribers: SessionMessageSubscriberRegistry["get"] = () => new Set<string>(),
+  loadModelCatalog?: (agentId: string) => Promise<ModelCatalogEntry[] | undefined>,
 ) {
   const broadcastToConnIds = vi.fn();
   const handler = createTranscriptUpdateBroadcastHandler({
@@ -105,6 +107,7 @@ function createHandler(
     chatAbortControllers: new Map([
       ["run-before-finalize", createActiveRun(projectSessionActive, executionStarted)],
     ]),
+    ...(loadModelCatalog ? { loadModelCatalog } : {}),
   });
   return { broadcastToConnIds, handler };
 }
@@ -372,6 +375,48 @@ describe("createTranscriptUpdateBroadcastHandler", () => {
       expect(broadcastToConnIds).not.toHaveBeenCalled();
     },
   );
+
+  it("discards a committed message when its session owner changes during catalog loading", async () => {
+    let currentEntry = {
+      sessionId: "sess-main",
+      lifecycleRevision: "revision-before-catalog",
+      updatedAt: 1,
+    };
+    loadAccessorSessionEntryReadOnlyMock.mockImplementation(() => currentEntry);
+    let resolveCatalog: ((value: ModelCatalogEntry[]) => void) | undefined;
+    const loadModelCatalog = vi.fn(
+      () =>
+        new Promise<ModelCatalogEntry[]>((resolve) => {
+          resolveCatalog = resolve;
+        }),
+    );
+    const { broadcastToConnIds, handler } = createHandler(
+      false,
+      true,
+      () => new Set<string>(),
+      loadModelCatalog,
+    );
+
+    const pendingBroadcast = handler({
+      target: {
+        agentId: "main",
+        sessionId: "sess-main",
+        sessionKey: "agent:main:main",
+        storePath: "/tmp/catalog-reset-sessions.json",
+      },
+      lifecycleRevision: "revision-before-catalog",
+      message: { role: "user", content: [{ type: "text", text: "stale during catalog" }] },
+      messageId: "message-before-catalog-reset",
+    });
+
+    await vi.waitFor(() => expect(loadModelCatalog).toHaveBeenCalledOnce());
+    currentEntry = { ...currentEntry, lifecycleRevision: "revision-after-catalog" };
+    resolveCatalog?.([]);
+
+    await pendingBroadcast;
+    expect(loadAccessorSessionEntryReadOnlyMock).toHaveBeenCalledTimes(3);
+    expect(broadcastToConnIds).not.toHaveBeenCalled();
+  });
 
   it("validates a committed custom-store owner without exposing private identity", async () => {
     loadAccessorSessionEntryReadOnlyMock.mockReturnValue({
