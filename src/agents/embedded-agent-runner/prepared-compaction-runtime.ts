@@ -58,6 +58,7 @@ import { buildAgentRuntimePlan } from "../runtime-plan/build.js";
 import type { AgentRuntimePlan } from "../runtime-plan/types.js";
 import { resolveSessionPermissionExecMode } from "../session-permission-exec-mode.js";
 import { detectRuntimeShell } from "../shell-utils.js";
+import { resolveRuntimeAgentName } from "../system-prompt-params.js";
 import {
   filterProviderNormalizableTools,
   filterRuntimeCompatibleTools,
@@ -502,6 +503,7 @@ export async function buildPreparedCompactionRuntime(prepared: DirectCompactionP
 
     const runtimeInfo = {
       agentId: sessionAgentId,
+      agentName: params.config ? resolveRuntimeAgentName(params.config, sessionAgentId) : undefined,
       sessionKey: params.sessionKey,
       host: machineName,
       os: resolveRuntimeOsLabel(),
