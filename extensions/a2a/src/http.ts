@@ -5,7 +5,7 @@ import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   isRequestBodyLimitError,
-  readRequestBodyWithLimit,
+  readWebhookBodyForResponse,
 } from "openclaw/plugin-sdk/webhook-ingress";
 import { runDetachedWebhookWork } from "openclaw/plugin-sdk/webhook-request-guards";
 import {
@@ -268,14 +268,13 @@ export function createA2aHttpHandler(params: A2aHttpHandlerParams) {
 
     let body: string;
     try {
-      body = await readRequestBodyWithLimit(request, {
+      body = await readWebhookBodyForResponse({
+        req: request,
+        res: response,
         maxBytes: MAX_REQUEST_BODY_BYTES,
-        destroyOnLimit: false,
       });
     } catch (error) {
       if (isRequestBodyLimitError(error, "PAYLOAD_TOO_LARGE")) {
-        response.setHeader("connection", "close");
-        response.once("finish", () => request.destroy());
         writeJsonResponse(response, 413, { error: "Request body exceeds the 1 MiB limit" });
         return true;
       }

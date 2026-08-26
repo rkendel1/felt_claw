@@ -14,7 +14,7 @@ import type {
   RealtimeVoiceProviderCapabilities,
 } from "openclaw/plugin-sdk/realtime-voice";
 import {
-  readRequestBodyWithLimit,
+  readWebhookBodyForResponse,
   resolveAcceptedBrowserOrigin,
 } from "openclaw/plugin-sdk/webhook-request-guards";
 import WebSocket, { type RawData } from "ws";
@@ -447,7 +447,11 @@ export function createOpenAIQuicksilverBrowserSessionBroker(params: {
     };
     try {
       const offerStartedAt = Date.now();
-      const sdp = await readRequestBodyWithLimit(req, {
+      // The catch below answers a failed read with a 502, so the request has to stay
+      // alive until that response is on the wire instead of being destroyed on the spot.
+      const sdp = await readWebhookBodyForResponse({
+        req,
+        res,
         maxBytes: OPENAI_QUICKSILVER_MAX_SDP_BYTES,
         timeoutMs: 15_000,
       });
