@@ -4,21 +4,33 @@ import type { DatabaseSync } from "node:sqlite";
 import { safeParseJson } from "@openclaw/normalization-core";
 import type { Selectable } from "kysely";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../../infra/kysely-sync.js";
-import { tableExists } from "../../state/openclaw-state-db-schema-helpers.js";
+import {
+  ensureColumn,
+  tableExists,
+  tableHasColumn,
+} from "../../state/openclaw-state-db-schema-helpers.js";
 import type { DB as OpenClawStateKyselyDatabase } from "../../state/openclaw-state-db.generated.js";
-import { normalizeCronRuntimeAuthority } from "../runtime-authority.js";
-import { normalizeCronScheduledToolPolicy } from "../scheduled-tool-policy.js";
-import { cronJobUsesToolRuntime } from "../tools-allow.js";
-import type { CronStoredJob, CronToolsAllowProvenance } from "../types.js";
+import {
+  cronRuntimeAuthorityBindingFingerprint,
+  cronRuntimeAuthorityRowFingerprint,
+} from "../runtime-authority-input.js";
+import {
+  normalizeCronPersistedRuntimeAuthority,
+  normalizeCronRuntimeAuthority,
+  normalizeCronScheduledToolBindings,
+  serializeCronRuntimeAuthority,
+} from "../runtime-authority.js";
+import type { CronStoredJob } from "../types.js";
 
 const CRON_RUNTIME_AUTHORITY_TABLE = "cron_job_runtime_authorities";
-const CRON_RUNTIME_AUTHORITY_FINGERPRINT_VERSION = 1;
+const CRON_TOOL_BINDINGS_STORAGE_VERSION = 2;
 
 const CRON_RUNTIME_AUTHORITY_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS cron_job_runtime_authorities (
   store_key TEXT NOT NULL,
   job_id TEXT NOT NULL,
   authority_json TEXT,
+  tool_bindings_json TEXT,
   authority_input_fingerprint TEXT,
   recovery_required INTEGER NOT NULL,
   PRIMARY KEY (store_key, job_id),
@@ -49,39 +61,65 @@ function getCronAuthorityKysely(db: DatabaseSync) {
   return getNodeSqliteKysely<CronAuthorityDatabase>(db);
 }
 
-function normalizedToolsAllow(job: CronStoredJob): string[] | null {
-  const toolsAllow = job.payload.toolsAllow;
-  return toolsAllow === undefined ? null : [...toolsAllow].toSorted();
+function authorityJsonSha256(authorityJson: string): string {
+  return createHash("sha256").update(authorityJson, "utf8").digest("hex");
 }
 
-function normalizedToolsAllowProvenance(
-  value: CronToolsAllowProvenance | undefined,
-): CronToolsAllowProvenance | null {
-  return value?.version === 1 && value.source === "final-executable-surface"
-    ? { version: 1, source: "final-executable-surface" }
-    : null;
+function serializeStoredToolBindings(
+  bindings: ReturnType<typeof normalizeCronScheduledToolBindings>,
+  authorityJson: string,
+  authorityInputFingerprint: string,
+  bindingInputFingerprint: string,
+): string {
+  return JSON.stringify({
+    version: CRON_TOOL_BINDINGS_STORAGE_VERSION,
+    authoritySha256: authorityJsonSha256(authorityJson),
+    authorityInputFingerprint,
+    bindingInputFingerprint,
+    bindings: bindings ?? [],
+  });
 }
 
-/** Binds authority to only the canonical inputs that can change its authorization meaning. */
-function cronRuntimeAuthorityInputFingerprint(job: CronStoredJob): string {
-  const scheduledToolPolicy = normalizeCronScheduledToolPolicy(job.scheduledToolPolicy) ?? null;
-  const canonical = {
-    version: CRON_RUNTIME_AUTHORITY_FINGERPRINT_VERSION,
-    usesToolRuntime: cronJobUsesToolRuntime(job),
-    toolsAllow: normalizedToolsAllow(job),
-    toolsAllowIsDefault: job.payload.toolsAllowIsDefault === true,
-    scheduledToolPolicy,
-    toolsAllowProvenance: normalizedToolsAllowProvenance(job.toolsAllowProvenance),
-  };
-  return `v${CRON_RUNTIME_AUTHORITY_FINGERPRINT_VERSION}:${createHash("sha256")
-    .update(JSON.stringify(canonical), "utf8")
-    .digest("hex")}`;
+function parseStoredToolBindings(
+  value: unknown,
+  authorityJson: string,
+  authorityInputFingerprint: string,
+  bindingInputFingerprint: string,
+): ReturnType<typeof normalizeCronScheduledToolBindings> {
+  // Unshipped raw-array prototypes carry no authority association, so accepting
+  // them after a downgrade could restore stale exec authority.
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    !("version" in value) ||
+    value.version !== CRON_TOOL_BINDINGS_STORAGE_VERSION ||
+    !("authoritySha256" in value) ||
+    value.authoritySha256 !== authorityJsonSha256(authorityJson) ||
+    !("authorityInputFingerprint" in value) ||
+    value.authorityInputFingerprint !== authorityInputFingerprint ||
+    !("bindingInputFingerprint" in value) ||
+    value.bindingInputFingerprint !== bindingInputFingerprint ||
+    !("bindings" in value) ||
+    Object.keys(value).some(
+      (key) =>
+        key !== "version" &&
+        key !== "authoritySha256" &&
+        key !== "authorityInputFingerprint" &&
+        key !== "bindingInputFingerprint" &&
+        key !== "bindings",
+    )
+  ) {
+    return undefined;
+  }
+  return normalizeCronScheduledToolBindings(value.bindings);
 }
 
 /** Creates the additive table only when authority state is first persisted. */
 function ensureCronRuntimeAuthorityTable(db: DatabaseSync): void {
   // sqlite-allow-raw -- feature-local additive schema DDL; data access uses Kysely.
   db.exec(CRON_RUNTIME_AUTHORITY_SCHEMA_SQL);
+  ensureColumn(db, CRON_RUNTIME_AUTHORITY_TABLE, "tool_bindings_json TEXT");
 }
 
 function loadCronRuntimeAuthorityRows(
@@ -91,13 +129,29 @@ function loadCronRuntimeAuthorityRows(
   if (!tableExists(db, CRON_RUNTIME_AUTHORITY_TABLE)) {
     return [];
   }
+  const database = getCronAuthorityKysely(db);
+  if (tableHasColumn(db, CRON_RUNTIME_AUTHORITY_TABLE, "tool_bindings_json")) {
+    return executeSqliteQuerySync(
+      db,
+      database
+        .selectFrom("cron_job_runtime_authorities")
+        .selectAll()
+        .where("store_key", "=", storeKey),
+    ).rows;
+  }
   return executeSqliteQuerySync(
     db,
-    getCronAuthorityKysely(db)
+    database
       .selectFrom("cron_job_runtime_authorities")
-      .selectAll()
+      .select([
+        "store_key",
+        "job_id",
+        "authority_json",
+        "authority_input_fingerprint",
+        "recovery_required",
+      ])
       .where("store_key", "=", storeKey),
-  ).rows;
+  ).rows.map((row) => Object.assign(row, { tool_bindings_json: null }));
 }
 
 function applyCronRuntimeAuthorityRow(
@@ -108,10 +162,31 @@ function applyCronRuntimeAuthorityRow(
   delete job.runtimeAuthorityRecoveryRequired;
   if (row.recovery_required === 1) {
     job.runtimeAuthorityRecoveryRequired = true;
-    return "ok";
+    return row.tool_bindings_json == null ? "ok" : "repair";
   }
-  const authority = normalizeCronRuntimeAuthority(safeParseJson(row.authority_json ?? ""));
-  if (!authority || row.authority_input_fingerprint !== cronRuntimeAuthorityInputFingerprint(job)) {
+  const persistedAuthority = normalizeCronPersistedRuntimeAuthority(
+    safeParseJson(row.authority_json ?? ""),
+  );
+  const authorityJson = row.authority_json ?? "";
+  const authorityInputFingerprint = cronRuntimeAuthorityRowFingerprint(job);
+  const bindingInputFingerprint = cronRuntimeAuthorityBindingFingerprint(job);
+  const toolBindings =
+    row.tool_bindings_json == null
+      ? undefined
+      : parseStoredToolBindings(
+          safeParseJson(row.tool_bindings_json),
+          authorityJson,
+          authorityInputFingerprint,
+          bindingInputFingerprint,
+        );
+  const authority =
+    persistedAuthority && (row.tool_bindings_json == null || toolBindings)
+      ? normalizeCronRuntimeAuthority({
+          ...persistedAuthority,
+          ...(toolBindings?.length ? { toolBindings } : {}),
+        })
+      : undefined;
+  if (!authority || row.authority_input_fingerprint !== authorityInputFingerprint) {
     job.runtimeAuthorityRecoveryRequired = true;
     return "repair";
   }
@@ -148,12 +223,14 @@ function writeRecoveryRow(db: DatabaseSync, storeKey: string, jobId: string): vo
         store_key: storeKey,
         job_id: jobId,
         authority_json: null,
+        tool_bindings_json: null,
         authority_input_fingerprint: null,
         recovery_required: 1,
       })
       .onConflict((conflict) =>
         conflict.columns(["store_key", "job_id"]).doUpdateSet({
           authority_json: null,
+          tool_bindings_json: null,
           authority_input_fingerprint: null,
           recovery_required: 1,
         }),
@@ -171,6 +248,7 @@ export function repairCronRuntimeAuthorityRows(params: {
   if (!tableExists(params.db, CRON_RUNTIME_AUTHORITY_TABLE)) {
     return false;
   }
+  ensureColumn(params.db, CRON_RUNTIME_AUTHORITY_TABLE, "tool_bindings_json TEXT");
   const requested = new Set(params.jobIds);
   const jobsById = new Map(params.jobs.map((job) => [job.id, job] as const));
   let repaired = false;
@@ -211,8 +289,20 @@ export function replaceCronRuntimeAuthorityRows(params: {
     }
     const authority = normalizeCronRuntimeAuthority(job.runtimeAuthority);
     if (authority) {
-      const authorityJson = JSON.stringify(authority);
-      const authorityInputFingerprint = cronRuntimeAuthorityInputFingerprint(job);
+      const persistedAuthority = serializeCronRuntimeAuthority(authority);
+      if (!persistedAuthority) {
+        writeRecoveryRow(params.db, params.storeKey, job.id);
+        continue;
+      }
+      const authorityJson = JSON.stringify(persistedAuthority);
+      const authorityInputFingerprint = cronRuntimeAuthorityRowFingerprint(job);
+      const bindingInputFingerprint = cronRuntimeAuthorityBindingFingerprint(job);
+      const toolBindingsJson = serializeStoredToolBindings(
+        authority.toolBindings,
+        authorityJson,
+        authorityInputFingerprint,
+        bindingInputFingerprint,
+      );
       executeSqliteQuerySync(
         params.db,
         database
@@ -221,12 +311,14 @@ export function replaceCronRuntimeAuthorityRows(params: {
             store_key: params.storeKey,
             job_id: job.id,
             authority_json: authorityJson,
+            tool_bindings_json: toolBindingsJson,
             authority_input_fingerprint: authorityInputFingerprint,
             recovery_required: 0,
           })
           .onConflict((conflict) =>
             conflict.columns(["store_key", "job_id"]).doUpdateSet({
               authority_json: authorityJson,
+              tool_bindings_json: toolBindingsJson,
               authority_input_fingerprint: authorityInputFingerprint,
               recovery_required: 0,
             }),

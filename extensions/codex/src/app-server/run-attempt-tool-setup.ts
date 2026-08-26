@@ -33,6 +33,11 @@ import {
   resolveScheduledCodexAppCreatorCaptureDecision,
 } from "./scheduled-app-authority.js";
 
+type CodexCronCreatorTool = Parameters<typeof captureFinalCodexCronCreatorToolAllowlist>[0][number];
+type CodexCronRuntimeAuthority = NonNullable<EmbeddedRunAttemptParams["scheduledRuntimeAuthority"]>;
+type CodexCronScheduledToolAuthority = NonNullable<
+  Awaited<ReturnType<typeof captureFinalCodexCronCreatorToolAllowlist>>
+>;
 function isAuthorityResolutionOperationAbort(error: unknown, signal: AbortSignal | undefined) {
   return signal?.aborted === true && error === signal.reason;
 }
@@ -140,7 +145,7 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
     frameToolCallId?: string;
     frameImageIdentity?: string;
   } = { value: 0 };
-  const cronCreatorToolAllowlist: Array<string | { name: string; pluginId?: string }> = [];
+  const cronCreatorToolAllowlist: CodexCronCreatorTool[] = [];
   const cronCreatorToolAllowlistCaptureRef: {
     value?: { version: 1; source: "final-executable-surface" };
   } = {};
@@ -174,20 +179,24 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
   const canResolveScheduledCodexAppAuthority = appCreatorCapture.supported;
   const requiresScheduledCodexAppAuthority = appCreatorCapture.required;
   const canResolveAnyScheduledCreatorAuthority =
-    canResolveScheduledConfiguredMcpCreatorAuthority || requiresScheduledCodexAppAuthority;
+    canResolveScheduledConfiguredMcpCreatorAuthority ||
+    requiresScheduledCodexAppAuthority ||
+    (nativeToolSurfaceEnabled && sandbox?.enabled !== true);
   let toolBridge: ReturnType<typeof createCodexDynamicToolBridge> | undefined;
   let creatorAuthorityPromise:
     | Promise<{
-        tools: readonly (string | { name: string; pluginId?: string })[];
+        tools: readonly CodexCronCreatorTool[];
         provenance: { version: 1; source: "final-executable-surface" };
-        runtimeAuthority?: NonNullable<EmbeddedRunAttemptParams["scheduledRuntimeAuthority"]>;
+        runtimeAuthority?: CodexCronRuntimeAuthority;
+        scheduledToolAuthority?: CodexCronScheduledToolAuthority;
       }>
     | undefined;
   let resolveCreatorAuthorityImpl:
     | ((options?: { signal?: AbortSignal }) => Promise<{
-        tools: readonly (string | { name: string; pluginId?: string })[];
+        tools: readonly CodexCronCreatorTool[];
         provenance: { version: 1; source: "final-executable-surface" };
-        runtimeAuthority?: NonNullable<EmbeddedRunAttemptParams["scheduledRuntimeAuthority"]>;
+        runtimeAuthority?: CodexCronRuntimeAuthority;
+        scheduledToolAuthority?: CodexCronScheduledToolAuthority;
       }>)
     | undefined;
   const runtimeYieldCompletionClaim: { current?: () => boolean } = {};
@@ -224,7 +233,7 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
       ? {
           resolveCronCreatorToolAuthority: (options?: { signal?: AbortSignal }) => {
             if (!resolveCreatorAuthorityImpl) {
-              throw new Error("configured MCP authority resolver was invoked before tool setup");
+              throw new Error("cron creator authority resolver was invoked before tool setup");
             }
             options?.signal?.throwIfAborted();
             if (creatorAuthorityPromise) {
@@ -449,11 +458,11 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
         if (!toolBridge) {
           throw new Error("cron creator authority resolver lost the active tool bridge");
         }
-        const authorityTools: Array<string | { name: string; pluginId?: string }> = [];
+        const authorityTools: CodexCronCreatorTool[] = [];
         const captureRef: {
           value?: { version: 1; source: "final-executable-surface" };
         } = {};
-        await captureFinalCodexCronCreatorToolAllowlist(
+        let scheduledToolAuthority = await captureFinalCodexCronCreatorToolAllowlist(
           authorityTools,
           captureRef,
           toolBridge.availableTools,
@@ -462,7 +471,7 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
           throw new Error("cron creator authority snapshot did not produce provenance");
         }
         const appSource = scheduledAppAuthoritySourceRef.current;
-        const runtimeAuthority =
+        const appRuntimeAuthority =
           canResolveScheduledCodexAppAuthority && preparedChatgptAuth
             ? appSource
               ? await captureScheduledCodexAppAuthority({
@@ -481,7 +490,8 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
           return Object.freeze({
             tools: Object.freeze(authorityTools.map((entry) => Object.freeze(entry))),
             provenance: Object.freeze(captureRef.value),
-            ...(runtimeAuthority ? { runtimeAuthority } : {}),
+            ...(appRuntimeAuthority ? { runtimeAuthority: appRuntimeAuthority } : {}),
+            ...(scheduledToolAuthority ? { scheduledToolAuthority } : {}),
           });
         }
         const authorityRuntimeId = `cron-authority:${params.runId}`;
@@ -525,10 +535,11 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
             tools: filterCodexDynamicTools(materialized.tools, pluginConfig),
             hookContext,
           });
-          await captureFinalCodexCronCreatorToolAllowlist(authorityTools, captureRef, [
-            ...toolBridge.availableTools,
-            ...projectedConfiguredMcp.availableTools,
-          ]);
+          scheduledToolAuthority = await captureFinalCodexCronCreatorToolAllowlist(
+            authorityTools,
+            captureRef,
+            [...toolBridge.availableTools, ...projectedConfiguredMcp.availableTools],
+          );
           if (!captureRef.value) {
             throw new Error("configured MCP authority snapshot did not produce provenance");
           }
@@ -536,7 +547,8 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
           return Object.freeze({
             tools: Object.freeze(authorityTools.map((entry) => Object.freeze(entry))),
             provenance: Object.freeze(captureRef.value),
-            ...(runtimeAuthority ? { runtimeAuthority } : {}),
+            ...(appRuntimeAuthority ? { runtimeAuthority: appRuntimeAuthority } : {}),
+            ...(scheduledToolAuthority ? { scheduledToolAuthority } : {}),
           });
         } finally {
           await materialized.dispose();

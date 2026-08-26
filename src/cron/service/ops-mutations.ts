@@ -16,13 +16,11 @@ import {
 } from "../active-jobs.js";
 import { resolveCronJobConfigRevision } from "../config-revision.js";
 import { isHeartbeatTaskDeclarationKey } from "../heartbeat-task.js";
-import { cloneCronRuntimeAuthority, type CronRuntimeAuthority } from "../runtime-authority.js";
 import { cronSchedulingInputsEqual } from "../schedule-identity.js";
 import { removeCronJobBaseSession } from "../session-reaper.js";
 import { removeStaleCronJobFamilyRows } from "../store.js";
 import { createCronStreamSourceIdentity, cronStreamScheduleKey } from "../stream-schedule.js";
 import { normalizeCronTaskRunJobId } from "../task-run-history.js";
-import { cronJobUsesToolRuntime } from "../tools-allow.js";
 import type { CronJob, CronJobCreate, CronJobPatch, CronStoredJob } from "../types.js";
 import {
   computeJobNextRunAtMs,
@@ -42,6 +40,7 @@ import {
 import { normalizeOptionalAgentId } from "./normalize.js";
 import { resolveCurrentDefaultAgentId, resolveEffectiveJobAgentId } from "./ops-shared.js";
 import { cronRunReceiptOwnerMutationHooks } from "./run-receipts.js";
+import { reconcileCronRuntimeAuthority } from "./runtime-authority-mutation.js";
 import type {
   CronAddResult,
   CronAddOptions,
@@ -271,49 +270,9 @@ function declarativeFields(job: CronStoredJob, includeEnabled: boolean) {
   };
 }
 
-function reconcileRuntimeAuthority(params: {
-  job: CronStoredJob;
-  captured: boolean;
-  runtimeAuthority?: CronRuntimeAuthority;
-  explicitlyMutatesToolsAllow: boolean;
-}): void {
-  if (!cronJobUsesToolRuntime(params.job)) {
-    // Runtime authority cannot survive a payload transition into a path that
-    // does not execute the captured tool surface and later reappear on reuse.
-    delete params.job.runtimeAuthority;
-    delete params.job.runtimeAuthorityRecoveryRequired;
-    return;
-  }
-  if (params.captured) {
-    delete params.job.runtimeAuthorityRecoveryRequired;
-    const runtimeAuthority = params.runtimeAuthority
-      ? cloneCronRuntimeAuthority(params.runtimeAuthority)
-      : undefined;
-    if (params.runtimeAuthority && !runtimeAuthority) {
-      throw new TypeError("captured cron runtime authority is invalid");
-    }
-    if (runtimeAuthority) {
-      params.job.runtimeAuthority = runtimeAuthority;
-    } else {
-      // A fresh exact-surface capture with no runtime authority intentionally
-      // replaces any older runtime-specific grant instead of retaining it.
-      delete params.job.runtimeAuthority;
-    }
-    return;
-  }
-  if (params.explicitlyMutatesToolsAllow) {
-    // Explicit tool caps are a complete replacement. Runtime-owned authority
-    // may be restored only by another authenticated exact-surface capture.
-    if (params.job.runtimeAuthority) {
-      params.job.runtimeAuthorityRecoveryRequired = true;
-      delete params.job.runtimeAuthority;
-    }
-  }
-}
-
 function consumeRuntimeAuthorityMutationOptions(
   opts: CronAddOptions | CronUpdateOptions | undefined,
-): Pick<Parameters<typeof reconcileRuntimeAuthority>[0], "captured" | "runtimeAuthority"> {
+): Pick<Parameters<typeof reconcileCronRuntimeAuthority>[0], "captured" | "runtimeAuthority"> {
   // Validation-only guards must not look like an empty fresh capture: that
   // would erase an existing runtime ceiling during an otherwise routine edit.
   opts?.commitGuard?.();
@@ -389,8 +348,9 @@ export async function add(
         configuredChannels,
       });
       const runtimeAuthorityMutation = consumeRuntimeAuthorityMutationOptions(opts);
-      reconcileRuntimeAuthority({
+      reconcileCronRuntimeAuthority({
         job: nextJob,
+        previousJob: existing,
         ...runtimeAuthorityMutation,
         explicitlyMutatesToolsAllow: normalizedInput.payload.toolsAllow !== undefined,
       });
@@ -437,7 +397,7 @@ export async function add(
       job.createdActor = structuredClone(opts.createdActor);
     }
     const runtimeAuthorityMutation = consumeRuntimeAuthorityMutationOptions(opts);
-    reconcileRuntimeAuthority({
+    reconcileCronRuntimeAuthority({
       job,
       ...runtimeAuthorityMutation,
       explicitlyMutatesToolsAllow: normalizedInput.payload.toolsAllow !== undefined,
@@ -554,8 +514,9 @@ async function updateLoadedJob(params: {
     explicitTriggerState: patch.state,
   });
   const runtimeAuthorityMutation = consumeRuntimeAuthorityMutationOptions(opts);
-  reconcileRuntimeAuthority({
+  reconcileCronRuntimeAuthority({
     job: nextJob,
+    previousJob: job,
     ...runtimeAuthorityMutation,
     explicitlyMutatesToolsAllow:
       patch.payload !== undefined && Object.hasOwn(patch.payload, "toolsAllow"),

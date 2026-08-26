@@ -24,6 +24,7 @@ import {
   saveCronStore,
 } from "./store.js";
 import { saveCronJobsStoreWithTransactionHooks } from "./store/transaction-hooks.js";
+import { createCronScriptRuntime } from "./trigger-script.js";
 import type { CronStoreFile } from "./types.js";
 
 let fixtureRoot = "";
@@ -99,6 +100,13 @@ function makeAuthorityStore(jobId: string): CronStoreFile {
     runtimeId: "codex",
     namespace: "codex.apps",
     payload: { apps: [{ id: "calendar" }] },
+    toolBindings: [
+      {
+        sourceTool: "gateway_exec",
+        targetTool: "exec",
+        execTarget: { host: "gateway" },
+      },
+    ],
   };
   return store;
 }
@@ -745,6 +753,45 @@ describe("cron store", () => {
     const row = database.prepare("SELECT job_json FROM cron_jobs WHERE job_id = ?").get(job.id) as {
       job_json: string;
     };
+    const authorityRow = database
+      .prepare(
+        "SELECT store_key, authority_json, authority_input_fingerprint, recovery_required, tool_bindings_json FROM cron_job_runtime_authorities WHERE job_id = ?",
+      )
+      .get(job.id) as {
+      store_key: string;
+      authority_json: string;
+      authority_input_fingerprint: string;
+      recovery_required: number;
+      tool_bindings_json: string;
+    };
+    expect(JSON.parse(authorityRow.authority_json)).toEqual({
+      version: 1,
+      runtimeId: "codex",
+      namespace: "codex.apps",
+      payload: { apps: [{ id: "calendar" }] },
+    });
+    database
+      .prepare(
+        `INSERT INTO cron_job_runtime_authorities
+          (store_key, job_id, authority_json, authority_input_fingerprint, recovery_required)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (store_key, job_id) DO UPDATE SET
+           authority_json = excluded.authority_json,
+           authority_input_fingerprint = excluded.authority_input_fingerprint,
+           recovery_required = excluded.recovery_required`,
+      )
+      .run(
+        authorityRow.store_key,
+        job.id,
+        authorityRow.authority_json,
+        authorityRow.authority_input_fingerprint,
+        authorityRow.recovery_required,
+      );
+    expect(
+      database
+        .prepare("SELECT tool_bindings_json FROM cron_job_runtime_authorities WHERE job_id = ?")
+        .get(job.id),
+    ).toEqual({ tool_bindings_json: authorityRow.tool_bindings_json });
     const downgradedJob = JSON.parse(row.job_json) as Record<string, unknown>;
     delete downgradedJob.runtimeAuthority;
     delete downgradedJob.runtimeAuthorityRecoveryRequired;
@@ -757,6 +804,142 @@ describe("cron store", () => {
     expect(reloaded?.description).toBe("edited by an older build");
     expect(reloaded?.runtimeAuthority).toEqual(job.runtimeAuthority);
     expect(reloaded?.runtimeAuthorityRecoveryRequired).toBeUndefined();
+  });
+
+  it("rejects stale bindings after an older writer replaces authority_json", async () => {
+    const { storePath } = await makeStorePath();
+    const authorityStore = makeAuthorityStore("downgrade-stale-bindings");
+    const job = expectDefined(authorityStore.jobs[0], "authority job test invariant");
+    await saveCronStore(storePath, authorityStore);
+
+    const database = openOpenClawStateDatabase().db;
+    database
+      .prepare("UPDATE cron_job_runtime_authorities SET authority_json = ? WHERE job_id = ?")
+      .run(
+        JSON.stringify({
+          version: 1,
+          runtimeId: "codex",
+          namespace: "codex.apps",
+          payload: { apps: [{ id: "mail" }] },
+        }),
+        job.id,
+      );
+
+    const reloaded = (await loadCronStore(storePath)).jobs[0];
+    expect(reloaded?.runtimeAuthority).toBeUndefined();
+    expect(reloaded?.runtimeAuthorityRecoveryRequired).toBe(true);
+    expect(
+      database
+        .prepare(
+          "SELECT recovery_required, tool_bindings_json FROM cron_job_runtime_authorities WHERE job_id = ?",
+        )
+        .get(job.id),
+    ).toEqual({ recovery_required: 1, tool_bindings_json: null });
+  });
+
+  it("rejects bindings preserved by an older writer across creator-origin changes", async () => {
+    const { storePath } = await makeStorePath();
+    const authorityStore = makeAuthorityStore("downgrade-stale-origin-binding");
+    const job = expectDefined(authorityStore.jobs[0], "authority job test invariant");
+    job.toolsAllowProvenance = {
+      version: 1,
+      source: "final-executable-surface",
+      callerOrigin: { kind: "external", channel: "discord" },
+    };
+    await saveCronStore(storePath, authorityStore);
+
+    const database = openOpenClawStateDatabase().db;
+    const row = database.prepare("SELECT job_json FROM cron_jobs WHERE job_id = ?").get(job.id) as {
+      job_json: string;
+    };
+    const downgradedJob = JSON.parse(row.job_json) as Record<string, unknown>;
+    const provenance = downgradedJob.toolsAllowProvenance as Record<string, unknown>;
+    provenance.callerOrigin = { kind: "local" };
+
+    // A downgraded writer can rewrite the parent while preserving the unknown
+    // sidecar and its row-compatible v1 fingerprint.
+    database
+      .prepare("UPDATE cron_jobs SET job_json = ? WHERE job_id = ?")
+      .run(JSON.stringify(downgradedJob), job.id);
+
+    const readOnly = (await loadCronJobsStoreWithConfigJobsReadOnly(storePath)).store.jobs[0];
+    expect(readOnly?.runtimeAuthority).toBeUndefined();
+    expect(readOnly?.runtimeAuthorityRecoveryRequired).toBe(true);
+    expect(
+      database
+        .prepare(
+          "SELECT recovery_required, tool_bindings_json IS NOT NULL AS has_bindings FROM cron_job_runtime_authorities WHERE job_id = ?",
+        )
+        .get(job.id),
+    ).toEqual({ recovery_required: 0, has_bindings: 1 });
+
+    const reloaded = (await loadCronStore(storePath)).jobs[0];
+    expect(reloaded?.runtimeAuthority).toBeUndefined();
+    expect(reloaded?.runtimeAuthorityRecoveryRequired).toBe(true);
+    expect(
+      database
+        .prepare(
+          "SELECT recovery_required, tool_bindings_json FROM cron_job_runtime_authorities WHERE job_id = ?",
+        )
+        .get(job.id),
+    ).toEqual({ recovery_required: 1, tool_bindings_json: null });
+  });
+
+  it("clears preserved bindings from downgrade recovery rows before recapture", async () => {
+    const { storePath } = await makeStorePath();
+    const authorityStore = makeAuthorityStore("downgrade-recovery-sidecar");
+    const job = expectDefined(authorityStore.jobs[0], "authority job test invariant");
+    await saveCronStore(storePath, authorityStore);
+
+    const database = openOpenClawStateDatabase().db;
+    const original = database
+      .prepare(
+        "SELECT authority_json, authority_input_fingerprint FROM cron_job_runtime_authorities WHERE job_id = ?",
+      )
+      .get(job.id) as { authority_json: string; authority_input_fingerprint: string };
+
+    // A downgraded writer does not know the sidecar column, so its recovery
+    // upsert can leave the old binding envelope attached to a recovery row.
+    database
+      .prepare(
+        "UPDATE cron_job_runtime_authorities SET authority_json = NULL, authority_input_fingerprint = NULL, recovery_required = 1 WHERE job_id = ?",
+      )
+      .run(job.id);
+
+    const readOnly = (await loadCronJobsStoreWithConfigJobsReadOnly(storePath)).store.jobs[0];
+    expect(readOnly?.runtimeAuthority).toBeUndefined();
+    expect(readOnly?.runtimeAuthorityRecoveryRequired).toBe(true);
+    expect(
+      database
+        .prepare(
+          "SELECT recovery_required, tool_bindings_json IS NOT NULL AS has_bindings FROM cron_job_runtime_authorities WHERE job_id = ?",
+        )
+        .get(job.id),
+    ).toEqual({ recovery_required: 1, has_bindings: 1 });
+
+    await loadCronStore(storePath);
+    expect(
+      database
+        .prepare("SELECT tool_bindings_json FROM cron_job_runtime_authorities WHERE job_id = ?")
+        .get(job.id),
+    ).toEqual({ tool_bindings_json: null });
+
+    // Even if the old writer later recaptures the same legacy authority fields,
+    // the retired shell binding cannot reappear after another upgrade.
+    database
+      .prepare(
+        "UPDATE cron_job_runtime_authorities SET authority_json = ?, authority_input_fingerprint = ?, recovery_required = 0 WHERE job_id = ?",
+      )
+      .run(original.authority_json, original.authority_input_fingerprint, job.id);
+
+    const recaptured = (await loadCronStore(storePath)).jobs[0];
+    expect(recaptured?.runtimeAuthority).toEqual({
+      version: 1,
+      runtimeId: "codex",
+      namespace: "codex.apps",
+      payload: { apps: [{ id: "calendar" }] },
+    });
+    expect(recaptured?.runtimeAuthorityRecoveryRequired).toBeUndefined();
   });
 
   it("stores authority outside job_json and restores it after reopen", async () => {
@@ -775,14 +958,26 @@ describe("cron store", () => {
     expect(parentJson).not.toHaveProperty("runtimeAuthorityRecoveryRequired");
     const child = database
       .prepare(
-        "SELECT authority_json, authority_input_fingerprint, recovery_required FROM cron_job_runtime_authorities WHERE job_id = ?",
+        "SELECT authority_json, authority_input_fingerprint, recovery_required, tool_bindings_json FROM cron_job_runtime_authorities WHERE job_id = ?",
       )
       .get(job.id) as {
       authority_json: string;
       authority_input_fingerprint: string;
       recovery_required: number;
+      tool_bindings_json: string;
     };
-    expect(JSON.parse(child.authority_json)).toEqual(job.runtimeAuthority);
+    const { toolBindings: expectedToolBindings, ...expectedPersistedAuthority } = expectDefined(
+      job.runtimeAuthority,
+      "runtime authority test invariant",
+    );
+    expect(JSON.parse(child.authority_json)).toEqual(expectedPersistedAuthority);
+    expect(JSON.parse(child.tool_bindings_json)).toEqual({
+      version: 2,
+      authoritySha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
+      authorityInputFingerprint: child.authority_input_fingerprint,
+      bindingInputFingerprint: expect.stringMatching(/^v2:[a-f0-9]{64}$/u),
+      bindings: expectedToolBindings,
+    });
     expect(child.authority_input_fingerprint).toMatch(/^v1:[a-f0-9]{64}$/u);
     expect(child.recovery_required).toBe(0);
 
@@ -791,6 +986,199 @@ describe("cron store", () => {
     expect(reloaded?.runtimeAuthorityRecoveryRequired).toBeUndefined();
     const readOnly = (await loadCronJobsStoreWithConfigJobsReadOnly(storePath)).store.jobs[0];
     expect(readOnly?.runtimeAuthority).toEqual(job.runtimeAuthority);
+  });
+
+  it("loads populated legacy authority tables before the bindings column exists", async () => {
+    const { storePath } = await makeStorePath();
+    const authorityStore = makeAuthorityStore("legacy-authority-table");
+    const job = expectDefined(authorityStore.jobs[0], "authority job test invariant");
+    await saveCronStore(storePath, authorityStore);
+
+    const database = openOpenClawStateDatabase().db;
+    database.exec("ALTER TABLE cron_job_runtime_authorities DROP COLUMN tool_bindings_json");
+
+    const readOnly = (await loadCronJobsStoreWithConfigJobsReadOnly(storePath)).store.jobs[0];
+    const { toolBindings: _toolBindings, ...persistedAuthority } = expectDefined(
+      job.runtimeAuthority,
+      "runtime authority test invariant",
+    );
+    expect(readOnly?.runtimeAuthority).toEqual(persistedAuthority);
+    expect(
+      database
+        .prepare("SELECT 1 FROM pragma_table_info('cron_job_runtime_authorities') WHERE name = ?")
+        .get("tool_bindings_json"),
+    ).toBeUndefined();
+
+    const writable = (await loadCronStore(storePath)).jobs[0];
+    expect(writable?.runtimeAuthority).toEqual(persistedAuthority);
+    expect(writable?.runtimeAuthorityRecoveryRequired).toBeUndefined();
+  });
+
+  it("rejects unsealed inline bindings from a predecessor authority table", async () => {
+    const { storePath } = await makeStorePath();
+    const authorityStore = makeAuthorityStore("legacy-inline-bindings");
+    const job = expectDefined(authorityStore.jobs[0], "authority job test invariant");
+    if (job.payload.kind !== "agentTurn") {
+      throw new Error("authority job payload test invariant");
+    }
+    job.payload.toolsAllow = ["gateway_exec"];
+    job.payload.toolsAllowIsDefault = false;
+    await saveCronStore(storePath, authorityStore);
+
+    const database = openOpenClawStateDatabase().db;
+    database
+      .prepare("UPDATE cron_job_runtime_authorities SET authority_json = ? WHERE job_id = ?")
+      .run(JSON.stringify(job.runtimeAuthority), job.id);
+    database.exec("ALTER TABLE cron_job_runtime_authorities DROP COLUMN tool_bindings_json");
+
+    const reloaded = (await loadCronStore(storePath)).jobs[0];
+    expect(reloaded?.runtimeAuthority).toBeUndefined();
+    expect(reloaded?.runtimeAuthorityRecoveryRequired).toBe(true);
+
+    const forbiddenMarker = path.join(path.dirname(storePath), "unsealed-inline-binding-forbidden");
+    const forbiddenCommand = `printf forbidden > ${JSON.stringify(forbiddenMarker)}`;
+    const result = await createCronScriptRuntime({
+      config: {
+        agents: { defaults: { workspace: path.dirname(storePath) } },
+        tools: { exec: { host: "gateway", security: "full", ask: "off" } },
+      },
+    }).evaluateTrigger({
+      jobId: job.id,
+      script: `await exec({ command: ${JSON.stringify(forbiddenCommand)} }); return { fire: false };`,
+      state: null,
+      toolsAllow: reloaded?.payload.toolsAllow,
+      runtimeAuthority: reloaded?.runtimeAuthority,
+      scheduledToolPolicy: { version: 1, mode: "trusted" },
+    });
+    expect(result).toMatchObject({ kind: "error", code: "internal_error" });
+    expect(result.kind === "error" ? result.error : "").toContain("exec is not defined");
+    await expectPathMissing(forbiddenMarker);
+
+    expect(
+      database
+        .prepare(
+          "SELECT authority_json, authority_input_fingerprint, recovery_required, tool_bindings_json FROM cron_job_runtime_authorities WHERE job_id = ?",
+        )
+        .get(job.id),
+    ).toEqual({
+      authority_json: null,
+      authority_input_fingerprint: null,
+      recovery_required: 1,
+      tool_bindings_json: null,
+    });
+  });
+
+  it("retires drifted authority from a predecessor table after adding the bindings column", async () => {
+    const { storePath } = await makeStorePath();
+    const authorityStore = makeAuthorityStore("legacy-authority-recovery");
+    const job = expectDefined(authorityStore.jobs[0], "authority job test invariant");
+    await saveCronStore(storePath, authorityStore);
+
+    const database = openOpenClawStateDatabase().db;
+    database
+      .prepare("UPDATE cron_job_runtime_authorities SET authority_json = ? WHERE job_id = ?")
+      .run(JSON.stringify(job.runtimeAuthority), job.id);
+    database.exec("ALTER TABLE cron_job_runtime_authorities DROP COLUMN tool_bindings_json");
+    database
+      .prepare(
+        "UPDATE cron_job_runtime_authorities SET authority_input_fingerprint = ? WHERE job_id = ?",
+      )
+      .run("v1:stale", job.id);
+
+    const reloaded = (await loadCronStore(storePath)).jobs[0];
+    expect(reloaded?.runtimeAuthority).toBeUndefined();
+    expect(reloaded?.runtimeAuthorityRecoveryRequired).toBe(true);
+    expect(
+      database
+        .prepare(
+          "SELECT authority_json, authority_input_fingerprint, recovery_required, tool_bindings_json FROM cron_job_runtime_authorities WHERE job_id = ?",
+        )
+        .get(job.id),
+    ).toEqual({
+      authority_json: null,
+      authority_input_fingerprint: null,
+      recovery_required: 1,
+      tool_bindings_json: null,
+    });
+  });
+
+  it("allows persisted exec authority and blocks its final effect after invalidation", async () => {
+    const { storePath } = await makeStorePath();
+    const authorityStore = makeAuthorityStore("persisted-authority-final-effect");
+    const job = expectDefined(authorityStore.jobs[0], "authority job test invariant");
+    if (job.payload.kind !== "agentTurn") {
+      throw new Error("authority job payload test invariant");
+    }
+    job.payload.toolsAllow = ["gateway_exec"];
+    job.payload.toolsAllowIsDefault = false;
+    await saveCronStore(storePath, authorityStore);
+
+    const workspaceDir = path.dirname(storePath);
+    const evaluate = createCronScriptRuntime({
+      config: {
+        agents: { defaults: { workspace: workspaceDir } },
+        tools: {
+          exec: {
+            host: "node",
+            node: "configured-node-must-not-run",
+            security: "full",
+            ask: "off",
+          },
+        },
+      },
+    }).evaluateTrigger;
+    const allowedMarker = path.join(workspaceDir, "persisted-authority-allowed");
+    const allowedCommand = `printf allowed > ${JSON.stringify(allowedMarker)}`;
+    const loaded = expectDefined(
+      (await loadCronStore(storePath)).jobs[0],
+      "persisted authority reload test invariant",
+    );
+
+    await expect(
+      evaluate({
+        jobId: loaded.id,
+        script: `await exec({ command: ${JSON.stringify(allowedCommand)} }); return { fire: false };`,
+        state: null,
+        toolsAllow: loaded.payload.toolsAllow,
+        runtimeAuthority: loaded.runtimeAuthority,
+        scheduledToolPolicy: { version: 1, mode: "trusted" },
+      }),
+    ).resolves.toEqual({ kind: "evaluated", fire: false });
+    await expect(fs.readFile(allowedMarker, "utf8")).resolves.toBe("allowed");
+
+    const database = openOpenClawStateDatabase().db;
+    database
+      .prepare("UPDATE cron_job_runtime_authorities SET authority_json = ? WHERE job_id = ?")
+      .run(
+        JSON.stringify({
+          version: 1,
+          runtimeId: "codex",
+          namespace: "scheduled-tools",
+          payload: { version: 2 },
+        }),
+        job.id,
+      );
+    const invalidated = expectDefined(
+      (await loadCronStore(storePath)).jobs[0],
+      "invalidated authority reload test invariant",
+    );
+    expect(invalidated.runtimeAuthority).toBeUndefined();
+    expect(invalidated.runtimeAuthorityRecoveryRequired).toBe(true);
+
+    const forbiddenMarker = path.join(workspaceDir, "persisted-authority-forbidden");
+    const forbiddenCommand = `printf forbidden > ${JSON.stringify(forbiddenMarker)}`;
+    const result = await evaluate({
+      jobId: invalidated.id,
+      script: `await exec({ command: ${JSON.stringify(forbiddenCommand)} }); return { fire: false };`,
+      state: null,
+      toolsAllow: invalidated.payload.toolsAllow,
+      runtimeAuthority: invalidated.runtimeAuthority,
+      scheduledToolPolicy: { version: 1, mode: "trusted" },
+    });
+
+    expect(result).toMatchObject({ kind: "error", code: "internal_error" });
+    expect(result.kind === "error" ? result.error : "").toContain("exec is not defined");
+    await expect(fs.access(forbiddenMarker)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("retires authority when an older writer changes its tool cap", async () => {

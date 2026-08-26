@@ -26,6 +26,7 @@ import {
   applyEmbeddedAttemptToolsAllow,
   resolveEmbeddedAttemptToolConstructionPlan,
 } from "../agents/embedded-agent-runner/run/attempt-tool-construction-plan.js";
+import { pinExecToolTarget } from "../agents/exec-tool-target-pinning.js";
 import { loadAgentRuntimePluginRegistryHandle } from "../agents/runtime-plugins.js";
 import { resolveSandboxContext } from "../agents/sandbox.js";
 import {
@@ -52,6 +53,7 @@ import {
   resolveCronAgentConfig,
 } from "./isolated-agent/run-config.js";
 import { resolveCronAgentSessionKey } from "./isolated-agent/session-key.js";
+import type { CronRuntimeAuthority } from "./runtime-authority.js";
 import {
   DEFAULT_CRON_SCRIPT_TIMEOUT_SECONDS,
   DEFAULT_CRON_SCRIPT_TOOL_BUDGET,
@@ -90,6 +92,7 @@ type PrepareTriggerRuntime = (params: {
   jobId: string;
   agentId?: string;
   toolsAllow?: string[];
+  runtimeAuthority?: CronRuntimeAuthority;
   scheduledToolPolicy?: ScheduledToolPolicyContext;
   signal?: AbortSignal;
 }) => Promise<PreparedTriggerRuntime>;
@@ -111,11 +114,38 @@ function resolveTriggerAgentId(config: OpenClawConfig, agentId?: string): string
   return agentId?.trim() ? normalizeAgentId(agentId) : resolveDefaultAgentId(config);
 }
 
+function projectTriggerToolAuthority(
+  toolsAllow: string[] | undefined,
+  runtimeAuthority: CronRuntimeAuthority | undefined,
+): {
+  toolsAllow: string[] | undefined;
+  pinGatewayExec: boolean;
+} {
+  if (!toolsAllow || !runtimeAuthority?.toolBindings?.length) {
+    return { toolsAllow, pinGatewayExec: false };
+  }
+  const bindingsBySource = new Map(
+    runtimeAuthority.toolBindings.map((binding) => [binding.sourceTool, binding]),
+  );
+  let pinGatewayExec = false;
+  const projected = new Set(
+    toolsAllow.map((name) => {
+      const binding = bindingsBySource.get(name);
+      if (binding?.targetTool === "exec") {
+        pinGatewayExec = binding.execTarget.host === "gateway";
+      }
+      return binding?.targetTool ?? name;
+    }),
+  );
+  return { toolsAllow: [...projected], pinGatewayExec };
+}
+
 async function prepareTriggerRuntime(params: {
   runtimeConfig: OpenClawConfig;
   jobId: string;
   agentId?: string;
   toolsAllow?: string[];
+  runtimeAuthority?: CronRuntimeAuthority;
   scheduledToolPolicy?: ScheduledToolPolicyContext;
   signal?: AbortSignal;
 }): Promise<PreparedTriggerRuntime> {
@@ -158,16 +188,23 @@ async function prepareTriggerRuntime(params: {
     params.signal?.throwIfAborted();
     const effectiveWorkspace =
       sandbox?.enabled && sandbox.workspaceAccess !== "rw" ? sandbox.workspaceDir : workspaceDir;
+    const projectedAuthority = projectTriggerToolAuthority(
+      params.toolsAllow,
+      params.runtimeAuthority,
+    );
     const toolPlan = resolveEmbeddedAttemptToolConstructionPlan({
       toolsEnabled: true,
-      toolsAllow: params.toolsAllow,
+      toolsAllow: projectedAuthority.toolsAllow,
     });
     // Bundle MCP tools are source:"mcp", which the headless bridge excludes.
     // LSP runtimes are session-scoped and intentionally outside trigger v1.
     const allTools = toolPlan.constructTools
       ? createOpenClawCodingTools({
           agentId,
-          exec: { config },
+          exec: {
+            config,
+            ...(projectedAuthority.pinGatewayExec ? { host: "gateway" as const } : {}),
+          },
           sandbox,
           sessionKey,
           trigger: "cron",
@@ -182,15 +219,24 @@ async function prepareTriggerRuntime(params: {
           runtimeToolAllowlist: toolPlan.runtimeToolAllowlist,
           inheritRuntimeToolAllowlist: Boolean(toolPlan.runtimeToolAllowlist),
           scheduledToolPolicy: resolveScheduledToolPolicyContext({
-            toolsAllow: params.toolsAllow,
+            toolsAllow: projectedAuthority.toolsAllow,
             scheduledToolPolicy: params.scheduledToolPolicy,
           }),
           toolConstructionPlan: toolPlan.codingToolConstructionPlan,
         })
       : [];
-    const tools = applyEmbeddedAttemptToolsAllow(allTools, params.toolsAllow, {
-      toolMeta: (tool) => getPluginToolMeta(tool),
-    });
+    const authorityBoundTools = projectedAuthority.pinGatewayExec
+      ? allTools.map((tool) =>
+          tool.name === "exec" ? pinExecToolTarget(tool, { host: "gateway" }) : tool,
+        )
+      : allTools;
+    const tools = applyEmbeddedAttemptToolsAllow(
+      authorityBoundTools,
+      projectedAuthority.toolsAllow,
+      {
+        toolMeta: (tool) => getPluginToolMeta(tool),
+      },
+    );
     const hookContext: HookContext = {
       agentId,
       config,
@@ -347,6 +393,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
     requestedAgentId?: string;
     agentId: string;
     toolsAllow?: string[];
+    runtimeAuthority?: CronRuntimeAuthority;
     scheduledToolPolicy?: ScheduledToolPolicyContext;
     toolsAllowKey: string;
     signal: AbortSignal;
@@ -382,6 +429,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
       jobId: request.jobId,
       agentId: request.requestedAgentId,
       toolsAllow: request.toolsAllow,
+      runtimeAuthority: request.runtimeAuthority,
       scheduledToolPolicy: request.scheduledToolPolicy,
       signal: request.signal,
     });
@@ -408,6 +456,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
     agentId?: string;
     script: string;
     toolsAllow?: string[];
+    runtimeAuthority?: CronRuntimeAuthority;
     scheduledToolPolicy?: ScheduledToolPolicyContext;
     abortSignal?: AbortSignal;
     wallClockMs: number;
@@ -428,6 +477,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
       const agentId = resolveTriggerAgentId(runtimeConfig, params.agentId);
       const toolsAllowKey = JSON.stringify([
         params.toolsAllow ?? null,
+        params.runtimeAuthority?.toolBindings ?? null,
         params.scheduledToolPolicy ?? null,
       ]);
       const runtime = await resolveCachedRuntime({
@@ -436,6 +486,7 @@ function createCronCodeModeRunner(deps: CronTriggerEvaluatorDeps) {
         requestedAgentId: params.agentId,
         agentId,
         toolsAllow: params.toolsAllow,
+        runtimeAuthority: params.runtimeAuthority,
         scheduledToolPolicy: params.scheduledToolPolicy,
         toolsAllowKey,
         signal: evaluationScope.signal,
@@ -609,6 +660,7 @@ export function createCronScriptRuntime(deps: CronTriggerEvaluatorDeps) {
       state: unknown;
       streamBatch?: string;
       toolsAllow?: string[];
+      runtimeAuthority?: CronRuntimeAuthority;
       scheduledToolPolicy?: ScheduledToolPolicyContext;
       abortSignal?: AbortSignal;
     }): Promise<CronTriggerEvaluationResult> => {
@@ -636,6 +688,7 @@ export function createCronScriptRuntime(deps: CronTriggerEvaluatorDeps) {
       state: unknown;
       streamBatch?: string;
       toolsAllow?: string[];
+      runtimeAuthority?: CronRuntimeAuthority;
       scheduledToolPolicy?: ScheduledToolPolicyContext;
       timeoutSeconds?: number;
       toolBudget?: number;

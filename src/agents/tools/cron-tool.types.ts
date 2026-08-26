@@ -3,6 +3,7 @@ import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { CronRuntimeAuthority } from "../../cron/runtime-authority.js";
 import type { CronCreatorAuthorityGrant } from "../../gateway/cron-creator-authority-grant.js";
 import type { DeliveryContext } from "../../utils/delivery-context.shared.js";
+import type { CronScheduledToolAuthorityCapture } from "../exec-tool-target-pinning.js";
 import type { callGatewayTool } from "./gateway.js";
 
 export type CronCreatorToolAllowlistEntry =
@@ -26,11 +27,13 @@ export type CronCreatorToolAuthorityMaterialization = {
   provenance: CronToolsAllowCaptureProvenance;
   /** Opaque runtime-owned authority captured with the same exact executable surface. */
   runtimeAuthority?: CronRuntimeAuthority;
+  /** Host-issued projection evidence redeemed only by the active run owner. */
+  scheduledToolAuthority?: CronScheduledToolAuthorityCapture;
 };
 
 export type CronCreatorToolAuthoritySnapshot = Omit<
   CronCreatorToolAuthorityMaterialization,
-  "runtimeAuthority"
+  "runtimeAuthority" | "scheduledToolAuthority"
 > & {
   /** Gateway-process one-shot proof consumed only at the matching cron write. */
   grant: CronCreatorAuthorityGrant;

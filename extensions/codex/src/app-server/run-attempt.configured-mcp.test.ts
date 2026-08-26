@@ -1,5 +1,6 @@
 import path from "node:path";
 import { openFileBackedSessionManagerForTest } from "openclaw/plugin-sdk/agent-runtime-test-contracts";
+import { normalizeOpenAIToolSchemas } from "openclaw/plugin-sdk/provider-tools";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mcpMocks = vi.hoisted(() => ({
@@ -7,12 +8,15 @@ const mcpMocks = vi.hoisted(() => ({
     (options?: { signal?: AbortSignal }) => Promise<{
       tools: readonly (string | { name: string; pluginId?: string })[];
       provenance: { version: 1; source: "final-executable-surface" };
+      runtimeAuthority?: unknown;
+      scheduledToolAuthority?: unknown;
     }>
   >,
   captureCalls: [] as Array<{
     sourceNames: string[];
     storedNames: string[];
     provenance?: unknown;
+    scheduledToolAuthority?: unknown;
   }>,
   captureRefs: [] as Array<{
     value?: { version: 1; source: "final-executable-surface" };
@@ -127,28 +131,27 @@ vi.mock("openclaw/plugin-sdk/codex-mcp-projection", async (importOriginal) => {
       const [target, captureRef, tools] = args;
       mcpMocks.captureRefs.push(captureRef);
       mcpMocks.captureFacade(target, captureRef, tools);
-      target.length = 0;
-      for (const tool of tools) {
-        if (
-          !target.some((entry) => (typeof entry === "string" ? entry : entry.name) === tool.name)
-        ) {
-          target.push({ name: tool.name });
-        }
-      }
-      captureRef.value = { version: 1, source: "final-executable-surface" };
+      const scheduledToolAuthority = await actual.captureFinalCodexCronCreatorToolAllowlist(
+        target,
+        captureRef,
+        tools,
+      );
       mcpMocks.captureCalls.push({
         sourceNames: tools.map((tool) => tool.name).toSorted(),
         storedNames: target
           .map((entry) => (typeof entry === "string" ? entry : entry.name))
           .toSorted(),
         provenance: captureRef.value,
+        ...(scheduledToolAuthority ? { scheduledToolAuthority } : {}),
       });
+      return scheduledToolAuthority;
     },
   };
 });
 
 import {
   assistantMessage,
+  bindProductionHarnessHostCapabilitiesForTest,
   createParams,
   createCodexRuntimePlanFixture,
   createStartedThreadHarness,
@@ -226,6 +229,59 @@ function admitLocalOperatorCronAuthority(params: ReturnType<typeof createParams>
 }
 
 describe("runCodexAppServerAttempt configured MCP ownership", () => {
+  it("preserves host-pinned shell aliases in scheduler authority capture", async () => {
+    const sessionFile = path.join(tempDir, "session-cron-shell-aliases.jsonl");
+    const params = createParams(sessionFile, path.join(tempDir, "workspace-cron-shell-aliases"));
+    setCodexTestModelSupportsTools(params, true);
+    params.disableTools = false;
+    const runtimePlan = createCodexRuntimePlanFixture();
+    let strictNormalizerClonedAliases = false;
+    runtimePlan.tools.normalize = (tools) => {
+      const normalized = normalizeOpenAIToolSchemas({
+        tools,
+        provider: "openai",
+        modelId: "gpt-5.4-codex",
+        modelApi: "openai-chatgpt-responses",
+      });
+      strictNormalizerClonedAliases = ["gateway_exec", "gateway_process"].every((name) => {
+        const source = tools.find((tool) => tool.name === name);
+        return source !== undefined && normalized.find((tool) => tool.name === name) !== source;
+      });
+      return normalized as typeof tools;
+    };
+    params.runtimePlan = runtimePlan;
+    admitLocalOperatorCronAuthority(params);
+    const closeHostCapabilities = await bindProductionHarnessHostCapabilitiesForTest(params);
+
+    try {
+      const harness = createStartedThreadHarness();
+      const run = runCodexAppServerAttempt(params);
+      await harness.waitForMethod("turn/start");
+      await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+      await expect(run).resolves.toBeDefined();
+
+      expect(strictNormalizerClonedAliases).toBe(true);
+      expect(mcpMocks.captureCalls).toHaveLength(1);
+      expect(mcpMocks.captureCalls[0]?.storedNames).toEqual(mcpMocks.captureCalls[0]?.sourceNames);
+      expect(mcpMocks.captureCalls[0]?.storedNames).toContain("gateway_exec");
+      expect(mcpMocks.captureCalls[0]?.storedNames).toContain("gateway_process");
+      expect(mcpMocks.captureCalls[0]?.storedNames).not.toContain("exec");
+      expect(mcpMocks.captureCalls[0]?.scheduledToolAuthority).toMatchObject({
+        kind: "cron-scheduled-tool-authority-capture",
+      });
+
+      const authority = await mcpMocks.authorityResolvers[0]!();
+      expect(authority).toMatchObject({
+        scheduledToolAuthority: {
+          kind: "cron-scheduled-tool-authority-capture",
+        },
+      });
+      expect(authority.runtimeAuthority).toBeUndefined();
+    } finally {
+      closeHostCapabilities();
+    }
+  });
+
   it("does not replace bundle discovery with partial prepared plugin metadata", async () => {
     const sessionFile = path.join(tempDir, "session-partial-manifest-registry.jsonl");
     const params = createParams(sessionFile, path.join(tempDir, "workspace-partial-registry"));

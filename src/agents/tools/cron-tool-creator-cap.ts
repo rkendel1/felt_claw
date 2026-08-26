@@ -56,7 +56,10 @@ export function replaceWithEffectiveCronCreatorToolAllowlist<T extends { name: s
     const meta = toolMeta?.(tool);
     const pluginId =
       typeof meta?.pluginId === "string" ? normalizeToolPolicyName(meta.pluginId) : undefined;
-    target.push(pluginId ? { name, pluginId } : { name });
+    target.push({
+      name,
+      ...(pluginId ? { pluginId } : {}),
+    });
   }
 }
 

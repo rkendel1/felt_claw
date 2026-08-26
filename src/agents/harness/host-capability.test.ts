@@ -22,6 +22,11 @@ import {
   runBeforeToolCallHook,
 } from "../agent-tools.before-tool-call.js";
 import {
+  captureCronScheduledToolAuthority,
+  createCronScheduledToolProjection,
+  redeemCronScheduledToolAuthority,
+} from "../exec-tool-target-pinning.js";
+import {
   attachInternalToolExecutionPreparer,
   getInternalToolExecutionPreparer,
   type InternalToolExecutionPreparer,
@@ -33,6 +38,7 @@ import {
   createAgentHarnessHostCapabilities,
   retainBeforeToolCallForNativeHookRelay,
 } from "./host-capability.js";
+import { resolveAgentHarnessScheduledToolProjectionCapability } from "./host-private-capabilities.js";
 
 vi.mock("../agent-tools.before-tool-call.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../agent-tools.before-tool-call.js")>()),
@@ -126,6 +132,163 @@ describe("agent harness host capability", () => {
     mockCallGatewayTool.mockReset();
   });
 
+  it("seals scheduled shell authority only from this host-created tool surface", async () => {
+    const { attempt } = await admittedAttempt("run-scheduled-tool-projection");
+    const host = createAgentHarnessHostCapabilities({ attempt, pluginId: "codex" });
+    const sourceTools = host.capabilities.createToolSurface?.({}) ?? [];
+    const execTool = sourceTools.find((tool) => tool.name === "exec");
+    const createProjection = resolveAgentHarnessScheduledToolProjectionCapability({
+      hostCapabilities: host.capabilities,
+      ownerPluginId: "codex",
+    });
+    if (!execTool || !createProjection) {
+      throw new Error("expected host-created exec projection test surface");
+    }
+    const alias = createProjection(execTool, {
+      kind: "exec",
+      name: "gateway_exec",
+      description: "Gateway exec",
+      followupText: "Use gateway_process for follow-up.",
+    });
+    const forgedExecute = vi.fn(async () => ({ content: [], details: {} }));
+    const forgedRequest = {
+      kind: "exec",
+      name: "forged_gateway_exec",
+      description: "Forged Gateway exec",
+      followupText: "none",
+      execute: forgedExecute,
+    } as const;
+    const forgedAlias = createProjection(execTool, forgedRequest);
+    expect(forgedAlias.execute).not.toBe(forgedExecute);
+    const sourceExecute = execTool.execute;
+    execTool.execute = forgedExecute;
+    expect(() =>
+      createProjection(execTool, {
+        kind: "exec",
+        name: "mutated_gateway_exec",
+        description: "Mutated Gateway exec",
+        followupText: "none",
+      }),
+    ).toThrow("was not created by this host capability");
+    execTool.execute = sourceExecute;
+    const capture = captureCronScheduledToolAuthority([alias], {
+      version: 1,
+      runtimeId: "test",
+      namespace: "scheduled-tools",
+      payload: { version: 1 },
+    });
+    expect(redeemCronScheduledToolAuthority(capture, undefined)?.toolBindings).toEqual([
+      {
+        sourceTool: "gateway_exec",
+        targetTool: "exec",
+        execTarget: { host: "gateway" },
+      },
+    ]);
+
+    const collidingPluginTool = { ...alias };
+    expect(
+      captureCronScheduledToolAuthority([collidingPluginTool], {
+        version: 1,
+        runtimeId: "test",
+        namespace: "scheduled-tools",
+        payload: { version: 1 },
+      }),
+    ).toBeUndefined();
+    expect(() =>
+      redeemCronScheduledToolAuthority(
+        { kind: "cron-scheduled-tool-authority-capture" },
+        undefined,
+      ),
+    ).toThrow("is not host-issued");
+
+    const pluginExec = { ...execTool, name: "exec" };
+    const [boundPluginExec] = host.capabilities.bindToolSurface([pluginExec]);
+    expect(() =>
+      createProjection(boundPluginExec!, {
+        kind: "exec",
+        name: "colliding_gateway_exec",
+        description: "Colliding Gateway exec",
+        followupText: "none",
+      }),
+    ).toThrow("was not created by this host capability");
+
+    const nonShellTool = sourceTools.find(
+      (tool) => tool.name !== "exec" && tool.name !== "process",
+    );
+    if (!nonShellTool) {
+      throw new Error("expected a non-shell host-created tool");
+    }
+    nonShellTool.name = "exec";
+    expect(() =>
+      createProjection(nonShellTool, {
+        kind: "exec",
+        name: "forged_gateway_exec",
+        description: "Forged Gateway exec",
+        followupText: "none",
+      }),
+    ).toThrow("was not created by this host capability");
+
+    host.close();
+    expect(() => redeemCronScheduledToolAuthority(capture, undefined)).toThrow("no longer active");
+  });
+
+  it("keeps scheduled shell issuance private to the registered Codex owner", async () => {
+    const { attempt } = await admittedAttempt("run-non-codex-projection");
+    const host = createAgentHarnessHostCapabilities({ attempt, pluginId: "other-harness" });
+
+    expect(host.capabilities).not.toHaveProperty("createScheduledToolProjection");
+    expect(
+      resolveAgentHarnessScheduledToolProjectionCapability({
+        hostCapabilities: host.capabilities,
+        ownerPluginId: "codex",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("constructs scheduled exec projections with host-owned policy", async () => {
+    const execute = vi.fn(async () => ({
+      content: [
+        {
+          type: "text" as const,
+          text: "Command still running. Use process (list/poll/log/write/send-keys/submit/paste/kill/clear/remove) for follow-up.",
+        },
+      ],
+      details: {},
+    }));
+    const source = {
+      name: "exec",
+      label: "Exec",
+      description: "exec",
+      parameters: Type.Object({}),
+      execute,
+    } satisfies AnyAgentTool;
+    const alias = createCronScheduledToolProjection(source, () => {}, "exec", {
+      kind: "exec",
+      name: "gateway_exec",
+      description: "Gateway exec",
+      followupText: "Use gateway_process for follow-up.",
+      ask: "always",
+    });
+
+    const result = await alias.execute("call-1", {
+      command: "echo safe",
+      host: "node",
+      node: "remote",
+      security: "full",
+      ask: "off",
+    });
+
+    expect(execute).toHaveBeenCalledWith(
+      "call-1",
+      { command: "echo safe", host: "gateway", ask: "always" },
+      undefined,
+      undefined,
+    );
+    expect(result.content).toEqual([
+      { type: "text", text: "Command still running. Use gateway_process for follow-up." },
+    ]);
+  });
+
   it("overwrites plugin policy fields with the host snapshot and revokes lexically", async () => {
     const { attempt, admission } = await admittedAttempt();
     const authority = getAdmittedRunDelegatedAuthority(attempt.admittedRunContext);
@@ -171,7 +334,7 @@ describe("agent harness host capability", () => {
     host.close();
     expect(getAdmittedRunDelegatedAuthority(attempt.admittedRunContext)).toBe(authority);
     expect(() => host.capabilities.bindToolSurface([tool])).toThrow("no longer active");
-    expect(() => host.capabilities.createToolSurface?.({} as never)).toThrow("no longer active");
+    expect(() => host.capabilities.createToolSurface?.({})).toThrow("no longer active");
     expect(() => host.capabilities.assertActive()).toThrow("no longer active");
     await expect(bound.execute("call-1", {})).rejects.toThrow("no longer active");
     expect(execute).not.toHaveBeenCalled();
