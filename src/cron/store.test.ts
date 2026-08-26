@@ -13,6 +13,8 @@ import {
 import { openOpenClawStateDatabase } from "../state/openclaw-state-db.js";
 import { captureEnv, setTestEnvValue } from "../test-utils/env.js";
 import {
+  assertCronJobsStoreEpochUnchanged,
+  CronJobsStoreEpochConflictError,
   loadCronJobsStoreWithConfigJobs,
   loadCronJobsStoreWithConfigJobsReadOnly,
   loadCronJobsStoreSync,
@@ -1576,6 +1578,54 @@ describe("saveCronStore", () => {
     await saveCronStore(storePath, dummyStore);
     await expectPathMissing(storePath);
     await expectPathMissing(`${storePath}.bak`);
+  });
+});
+
+describe("store epoch guard", () => {
+  it("refuses a replace from a stale snapshot and accepts it from a fresh one", async () => {
+    const { storePath } = await makeStorePath();
+    await saveCronStore(storePath, makeStore("job-a", true));
+    const staleEpoch = expectDefined(
+      (await loadCronJobsStoreWithConfigJobs(storePath)).storeEpoch,
+      "epoch after first save",
+    );
+    await saveCronStore(storePath, {
+      version: 1,
+      jobs: [...makeStore("job-a", true).jobs, ...makeStore("job-c", true).jobs],
+    });
+
+    await expect(
+      saveCronJobsStoreWithTransactionHooks(storePath, makeStore("job-a", true), undefined, {
+        beforeWrite: (db) => assertCronJobsStoreEpochUnchanged(db, storePath, staleEpoch),
+      }),
+    ).rejects.toBeInstanceOf(CronJobsStoreEpochConflictError);
+    expect((await loadCronStore(storePath)).jobs.map((job) => job.id)).toEqual(["job-a", "job-c"]);
+
+    const freshEpoch = expectDefined(
+      (await loadCronJobsStoreWithConfigJobs(storePath)).storeEpoch,
+      "epoch after concurrent save",
+    );
+    expect(freshEpoch).toBeGreaterThan(staleEpoch);
+    await saveCronJobsStoreWithTransactionHooks(storePath, makeStore("job-a", true), undefined, {
+      beforeWrite: (db) => assertCronJobsStoreEpochUnchanged(db, storePath, freshEpoch),
+    });
+    expect((await loadCronStore(storePath)).jobs.map((job) => job.id)).toEqual(["job-a"]);
+  });
+
+  it("loads and repairs a pre-epoch database that has no cron_store_epochs table", async () => {
+    const { storePath } = await makeStorePath();
+    await saveCronStore(storePath, makeStore("job-a", true));
+    openOpenClawStateDatabase().db.exec("DROP TABLE cron_store_epochs");
+
+    const loaded = await loadCronJobsStoreWithConfigJobs(storePath);
+    expect(loaded.store.jobs.map((job) => job.id)).toEqual(["job-a"]);
+    expect(loaded.storeEpoch).toBe(0);
+    expect((await loadCronJobsStoreWithConfigJobsReadOnly(storePath)).storeEpoch).toBe(0);
+
+    await saveCronJobsStoreWithTransactionHooks(storePath, makeStore("job-b", true), undefined, {
+      beforeWrite: (db) => assertCronJobsStoreEpochUnchanged(db, storePath, 0),
+    });
+    expect((await loadCronStore(storePath)).jobs.map((job) => job.id)).toEqual(["job-b"]);
   });
 });
 /* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

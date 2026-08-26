@@ -1,19 +1,22 @@
 // Doctor cron storage repair mechanics for legacy stores, run logs, payloads, and Codex refs.
+import type { DatabaseSync } from "node:sqlite";
 import { normalizeOptionalString } from "../../../../packages/normalization-core/src/string-coerce.js";
 import { tryResolveLegacyCompatibilityAgentId } from "../../../agents/agent-scope-config.js";
 import { formatCliCommand } from "../../../cli/command-format.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
 import { getInvalidPersistedCronJobReason } from "../../../cron/persisted-shape.js";
 import {
+  assertCronJobsStoreEpochUnchanged,
+  CronJobsStoreEpochConflictError,
   loadCronJobsStoreWithConfigJobs,
   loadCronJobsStoreWithConfigJobsReadOnly,
   resolveCronJobsStorePath,
-  saveCronJobsStore,
   saveCronJobsStoreWithMetadata,
   saveCronQuarantinedJobs,
   type CronQuarantinedJob,
   type QuarantinedCronConfigJob,
 } from "../../../cron/store.js";
+import { saveCronJobsStoreWithTransactionHooks } from "../../../cron/store/transaction-hooks.js";
 import type { CronJob } from "../../../cron/types.js";
 import { formatErrorMessage as errorMessage } from "../../../infra/errors.js";
 import { parseAgentSessionKey } from "../../../routing/session-key.js";
@@ -77,6 +80,7 @@ export type LegacyCronRepairState = {
   invalidConfigRows: QuarantinedCronConfigJob[];
   projectedOwnersByJobId: ReadonlyMap<string, CronOwnerProjection>;
   rawJobs: Array<Record<string, unknown>>;
+  storeEpoch: number;
 };
 
 export type LegacyCronRepairResult = {
@@ -215,6 +219,7 @@ export async function loadLegacyCronRepairState(params: {
     invalidConfigRows,
     projectedOwnersByJobId,
     rawJobs,
+    storeEpoch: loaded.storeEpoch ?? 0,
   };
 }
 
@@ -300,22 +305,41 @@ export async function applyLegacyCronStoreRepair(params: {
           jobs: state.rawJobs as unknown as CronJob[],
         } as const;
         const migrationSource = state.legacyMigrationSource;
+        const assertSnapshotCurrent = (db: DatabaseSync) =>
+          assertCronJobsStoreEpochUnchanged(db, state.storePath, state.storeEpoch);
         if (migrationSource && !state.legacyMigrationAlreadyImported) {
           await assertLegacyCronMigrationSourceCurrent(migrationSource);
           await saveCronJobsStoreWithMetadata(
             state.storePath,
             store,
-            (db) => acquireLegacyCronMigrationReceipt(db, migrationSource),
+            (db) => {
+              assertSnapshotCurrent(db);
+              return acquireLegacyCronMigrationReceipt(db, migrationSource);
+            },
             quarantine,
           );
         } else {
-          await saveCronJobsStore(state.storePath, store, quarantine ? { quarantine } : undefined);
+          await saveCronJobsStoreWithTransactionHooks(
+            state.storePath,
+            store,
+            quarantine ? { quarantine } : undefined,
+            { beforeWrite: assertSnapshotCurrent },
+          );
         }
       } else if (quarantine) {
         saveCronQuarantinedJobs({ storePath: state.storePath, ...quarantine });
       }
     } catch (err) {
       rethrowSqliteSchemaVersionError(err);
+      if (err instanceof CronJobsStoreEpochConflictError) {
+        return {
+          changes,
+          warnings: [
+            ...warnings,
+            `Cron store at ${shortenHomePath(state.storePath)} changed while doctor was waiting, so no rows were rewritten; re-run ${formatCliCommand("openclaw doctor --fix")} to repair from a fresh snapshot.`,
+          ],
+        };
+      }
       return {
         changes,
         warnings: [

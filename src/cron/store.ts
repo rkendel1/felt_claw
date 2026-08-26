@@ -19,6 +19,7 @@ import {
   deleteStaleCronJobFamilyRows,
   loadedCronStoreFromRows,
   loadCronRows,
+  readCronStoreEpoch,
   replaceCronRows,
   updateCronRuntimeRows,
 } from "./store/row-codec.js";
@@ -95,6 +96,7 @@ export async function loadCronJobsStoreWithConfigJobs(storePath: string): Promis
   const resolvedStorePath = path.resolve(storePath);
   const storeKey = cronStoreKey(resolvedStorePath);
   const database = openOpenClawStateDatabase().db;
+  const storeEpoch = readCronStoreEpoch(database, storeKey);
   const rows = loadCronRows(database, storeKey);
   if (rows.length > 0) {
     const loaded = loadedCronStoreFromRows(rows);
@@ -107,15 +109,27 @@ export async function loadCronJobsStoreWithConfigJobs(storePath: string): Promis
       storeKey,
       jobIds: authority.repairJobIds,
     });
-    return loaded;
+    return { ...loaded, storeEpoch };
   }
-  return {
-    store: { version: 1, jobs: [] },
-    configJobs: [],
-    configJobIndexes: [],
-    configJobRuntimeEntries: [],
-    invalidConfigRows: [],
-  };
+  return { ...emptyLoadedCronStore(), storeEpoch };
+}
+
+export class CronJobsStoreEpochConflictError extends Error {
+  constructor(storePath: string) {
+    super(`Cron store at ${storePath} changed after it was read; reload it before writing`);
+    this.name = "CronJobsStoreEpochConflictError";
+  }
+}
+
+export function assertCronJobsStoreEpochUnchanged(
+  db: DatabaseSync,
+  storePath: string,
+  expectedStoreEpoch: number,
+): void {
+  const resolvedStorePath = path.resolve(storePath);
+  if (readCronStoreEpoch(db, cronStoreKey(resolvedStorePath)) !== expectedStoreEpoch) {
+    throw new CronJobsStoreEpochConflictError(resolvedStorePath);
+  }
 }
 
 function repairLoadedCronRuntimeAuthority(params: {
@@ -194,13 +208,14 @@ export async function loadCronJobsStoreWithConfigJobsReadOnly(
     if (!tableExists(db, "cron_jobs")) {
       return emptyLoadedCronStore();
     }
+    const storeEpoch = readCronStoreEpoch(db, storeKey);
     const rows = loadCronRows(db, storeKey);
     if (rows.length > 0) {
       const loaded = loadedCronStoreFromRows(rows);
       loadCronRuntimeAuthorities({ db, storeKey, jobs: loaded.store.jobs });
-      return loaded;
+      return { ...loaded, storeEpoch };
     }
-    return emptyLoadedCronStore();
+    return { ...emptyLoadedCronStore(), storeEpoch };
   } finally {
     db.close();
   }
