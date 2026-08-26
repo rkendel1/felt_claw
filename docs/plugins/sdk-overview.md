@@ -279,6 +279,48 @@ still own rejection handling. This keeps post-ack queue work accepted and makes
 restart or suspension drains wait for it. Handlers that await all processing
 before returning do not need this helper.
 
+#### Answering a rejected webhook body
+
+A bounded body read that fails must not tear the connection down before the
+handler's own rejection reaches the sender. `readWebhookBodyForResponse` reads
+under a size and time limit and, when a limit trips, pauses the request, marks
+the connection for close, and rethrows the typed `RequestBodyLimitError`
+unchanged so the caller keeps its own response envelope:
+
+```typescript
+import {
+  isRequestBodyLimitError,
+  readWebhookBodyForResponse,
+  requestBodyErrorToText,
+} from "openclaw/plugin-sdk/webhook-request-guards";
+
+try {
+  const raw = await readWebhookBodyForResponse({ req, res, maxBytes, timeoutMs });
+  handleWebhookPayload(raw);
+} catch (error) {
+  if (isRequestBodyLimitError(error)) {
+    res.statusCode = error.statusCode; // 413 for size, 408 for timeout
+    res.end(JSON.stringify({ error: requestBodyErrorToText(error.code) }));
+    return;
+  }
+  throw error;
+}
+```
+
+The caller owns the answer: this helper only keeps that answer deliverable and
+never responds on its own. Use `readWebhookBodyOrReject` instead when the
+canonical plain-text rejection is acceptable, since it both answers and
+releases the request for you.
+
+An endpoint that writes its rejection some other way calls
+`closeRequestAfterResponse(req, res)` once, after that response is written. It
+sets `Connection: close` while headers are still open, then ends the socket
+after the response closes, so queued response bytes drain before the request is
+released. Destroying the request instead discards them: a sender that uploads an
+over-limit body in a single write receives nothing, while the same body
+delivered in small pieces arrives intact, which is why that loss looks
+intermittent. Do not re-implement this teardown per endpoint.
+
 #### Requester-scoped MCP connections
 
 Keep the MCP server **identity** static (name, tool filter) in `mcp.servers`, a
