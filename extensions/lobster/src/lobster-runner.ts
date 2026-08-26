@@ -112,7 +112,30 @@ function createLimitedSink(maxBytes: number, label: "stdout" | "stderr") {
   });
 }
 
-function normalizeEnvelope(envelope: EmbeddedToolEnvelope): Extract<LobsterEnvelope, { ok: true }> {
+function assertEnvelopeWithinOutputLimit(
+  envelope: EmbeddedToolEnvelope,
+  requestedMaxBytes: number,
+): void {
+  let encoded: string;
+  try {
+    const serialized = JSON.stringify(envelope);
+    if (typeof serialized !== "string") {
+      throw new Error("invalid JSON result");
+    }
+    encoded = serialized;
+  } catch {
+    throw new Error("lobster runtime result is not valid JSON");
+  }
+  if (Buffer.byteLength(encoded, "utf8") > Math.max(1024, requestedMaxBytes)) {
+    throw new Error("lobster runtime result exceeded maxStdoutBytes");
+  }
+}
+
+function normalizeEnvelope(
+  envelope: EmbeddedToolEnvelope,
+  maxStdoutBytes: number,
+): Extract<LobsterEnvelope, { ok: true }> {
+  assertEnvelopeWithinOutputLimit(envelope, maxStdoutBytes);
   if (!envelope.ok) {
     throw new Error(envelope.error?.message ?? "lobster runtime failed");
   }
@@ -247,10 +270,16 @@ export function createEmbeddedLobsterRunner(options?: {
                 throw new Error("run --args-json must be valid JSON");
               }
             }
-            return normalizeEnvelope(await runtime.runToolRequest({ filePath, args, ctx }));
+            return normalizeEnvelope(
+              await runtime.runToolRequest({ filePath, args, ctx }),
+              params.maxStdoutBytes,
+            );
           }
 
-          return normalizeEnvelope(await runtime.runToolRequest({ pipeline, ctx }));
+          return normalizeEnvelope(
+            await runtime.runToolRequest({ pipeline, ctx }),
+            params.maxStdoutBytes,
+          );
         }
 
         const token = params.token?.trim() ?? "";
@@ -269,6 +298,7 @@ export function createEmbeddedLobsterRunner(options?: {
             approved: params.approve,
             ctx,
           }),
+          params.maxStdoutBytes,
         );
       });
     },

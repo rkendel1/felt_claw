@@ -17,7 +17,9 @@ export type BoundTaskFlow = ReturnType<
 >;
 
 type FlowRecord = NonNullable<ReturnType<BoundTaskFlow["tryCreateManaged"]>>;
-type MutationResult = ReturnType<BoundTaskFlow["setWaiting"]>;
+type MutationResult =
+  | ReturnType<BoundTaskFlow["setWaiting"]>
+  | Awaited<ReturnType<BoundTaskFlow["cancel"]>>;
 
 type LobsterApprovalWaitState = {
   kind: "lobster_approval";
@@ -29,6 +31,7 @@ type LobsterApprovalWaitState = {
 
 type RunManagedLobsterFlowParams = {
   taskFlow: BoundTaskFlow;
+  config: OpenClawPluginApi["config"];
   runner: LobsterRunner;
   runnerParams: LobsterRunnerParams;
   controllerId: string;
@@ -40,6 +43,7 @@ type RunManagedLobsterFlowParams = {
 
 type ResumeManagedLobsterFlowParams = {
   taskFlow: BoundTaskFlow;
+  config: OpenClawPluginApi["config"];
   runner: LobsterRunner;
   runnerParams: LobsterRunnerParams & {
     action: "resume";
@@ -138,16 +142,38 @@ function applyEnvelopeToFlow(params: {
     });
   }
 
+  if (envelope.status === "cancelled") {
+    throw new Error("Cancelled Lobster envelopes require authoritative TaskFlow cancellation");
+  }
+
   return taskFlow.finish(flowMutation);
 }
 
 async function executeManagedLobsterFlow(
-  params: Pick<RunManagedLobsterFlowParams, "taskFlow" | "runner" | "runnerParams" | "waitingStep">,
+  params: Pick<
+    RunManagedLobsterFlowParams,
+    "taskFlow" | "config" | "runner" | "runnerParams" | "waitingStep"
+  >,
   flow: FlowRecord,
   failureFlowId = flow.flowId,
 ): Promise<ManagedLobsterFlowResult> {
   try {
     const envelope = await params.runner.run(params.runnerParams);
+    if (envelope.ok && envelope.status === "cancelled") {
+      const mutation = await params.taskFlow.cancel({
+        flowId: flow.flowId,
+        cfg: params.config,
+      });
+      if (!mutation.cancelled) {
+        return {
+          ok: false,
+          flow,
+          mutation,
+          error: new Error(`TaskFlow cancellation failed: ${mutation.reason ?? "unknown"}`),
+        };
+      }
+      return { ok: true, envelope, flow, mutation };
+    }
     const mutation = applyEnvelopeToFlow({
       taskFlow: params.taskFlow,
       flow,
