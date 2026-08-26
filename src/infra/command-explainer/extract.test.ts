@@ -637,4 +637,24 @@ describe("command explainer tree-sitter runtime", () => {
       }
     }
   });
+
+  it("does not overflow the stack on deeply nested command substitution", async () => {
+    const n = 3000;
+    const cmd = "$( ".repeat(n) + "echo hi" + " )".repeat(n);
+    const explanation = await explainShellCommand(cmd);
+    // Truncation must fail closed: the public result is unsuccessful and
+    // marked truncated so downstream execution-control callers reject before
+    // exec instead of treating the incomplete command-step list as complete.
+    expect(explanation.ok).toBe(false);
+    expect(explanation.truncated).toBe(true);
+    expectRisk(explanation.risks, { kind: "syntax-error" });
+  });
+
+  it("still explains normal nesting within the walk depth limit", async () => {
+    const explanation = await explainShellCommand("echo $(echo $(whoami))");
+    expect(explanation.ok).toBe(true);
+    expect(explanation.truncated).toBe(false);
+    expect(explanation.topLevelCommands.length).toBeGreaterThan(0);
+    expectRisk(explanation.risks, { kind: "command-substitution" });
+  });
 });

@@ -11,6 +11,7 @@ import {
   buildCommandPayloadCandidates,
 } from "./command-analysis/risks.js";
 import { explainShellCommand } from "./command-explainer/extract.js";
+import type { CommandExplanation } from "./command-explainer/types.js";
 import { isPathInside } from "./path-guards.js";
 
 type ParsedExecApprovalCommand = {
@@ -18,7 +19,11 @@ type ParsedExecApprovalCommand = {
   decision: "allow-once" | "allow-always" | "deny";
 };
 
-type UnsafeExecControlShellCommandKind = "approve" | "channel-login" | "live-state-sqlite";
+type UnsafeExecControlShellCommandKind =
+  | "approve"
+  | "channel-login"
+  | "live-state-sqlite"
+  | "incomplete-analysis";
 
 type ExecControlShellCommandContext = {
   stateDir?: string;
@@ -258,18 +263,28 @@ export async function detectUnsafeExecControlShellCommand(
   context: ExecControlShellCommandContext = {},
 ): Promise<UnsafeExecControlShellCommandKind | null> {
   const rawCommand = command.trim();
+  // Parse once. A truncated explanation means the walk was bounded before
+  // visiting every node, so nested command substitutions were skipped. The
+  // line-local fallback below has no visibility into that skipped nested
+  // syntax and could miss a prohibited control command buried inside it;
+  // reject before exec instead of trusting the fallback's "no unsafe match"
+  // result. If parsing itself throws, fall back to line-local splitting.
+  let explanation: CommandExplanation | null = null;
+  try {
+    explanation = await explainShellCommand(rawCommand);
+    if (explanation.truncated) {
+      return "incomplete-analysis";
+    }
+  } catch {
+    // Fall back to line-local shell splitting below.
+  }
   const { controlCandidates, argvCandidates } = await (async () => {
-    try {
-      const explanation = await explainShellCommand(rawCommand);
-      if (explanation.ok) {
-        const commands = [...explanation.topLevelCommands, ...explanation.nestedCommands];
-        return {
-          controlCandidates: commands.flatMap((step) => buildCommandPayloadCandidates(step.argv)),
-          argvCandidates: commands.flatMap((step) => buildCommandPayloadArgvCandidates(step.argv)),
-        };
-      }
-    } catch {
-      // Fall back to line-local shell splitting below.
+    if (explanation?.ok) {
+      const commands = [...explanation.topLevelCommands, ...explanation.nestedCommands];
+      return {
+        controlCandidates: commands.flatMap((step) => buildCommandPayloadCandidates(step.argv)),
+        argvCandidates: commands.flatMap((step) => buildCommandPayloadArgvCandidates(step.argv)),
+      };
     }
     const fallbackArgv = normalizeStringEntries(rawCommand.split(/\r?\n/)).map((line) => {
       const argv = splitShellArgs(line);
@@ -318,6 +333,14 @@ export async function rejectUnsafeExecControlShellCommand(command: string): Prom
       ].join(" "),
     );
   }
+  if (unsafeKind === "incomplete-analysis") {
+    throw new Error(
+      [
+        "exec cannot run a shell command whose analysis was truncated.",
+        "The command nesting exceeded the explain depth limit, so nested command substitutions were not inspected. Show the command to the user as chat text instead of executing it, or simplify the nesting so the full command can be analyzed.",
+      ].join(" "),
+    );
+  }
 }
 
 export async function rejectUnsafeExecLiveStateSqliteShellCommand(
@@ -325,6 +348,14 @@ export async function rejectUnsafeExecLiveStateSqliteShellCommand(
   context: Required<ExecControlShellCommandContext>,
 ): Promise<void> {
   const unsafeKind = await detectUnsafeExecControlShellCommand(command, context);
+  if (unsafeKind === "incomplete-analysis") {
+    throw new Error(
+      [
+        "exec cannot run a shell command whose analysis was truncated.",
+        "The command nesting exceeded the explain depth limit, so nested command substitutions were not inspected for live-state sqlite access. Show the command to the user as chat text instead of executing it, or simplify the nesting so the full command can be analyzed.",
+      ].join(" "),
+    );
+  }
   if (unsafeKind !== "live-state-sqlite") {
     return;
   }

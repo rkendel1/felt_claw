@@ -90,6 +90,14 @@ export type CommandRisk =
 
 export type CommandExplanation = {
   ok: boolean;
+  /**
+   * True when the tree walk was bounded before visiting every node (e.g. the
+   * nesting depth exceeded the walk limit). Deeper command substitutions were
+   * skipped, so the analysis is incomplete regardless of `ok`. Consumers that
+   * gate execution on completeness must reject instead of trusting fallback
+   * parsing, which has no visibility into the skipped nested syntax.
+   */
+  truncated: boolean;
   source: string;
   shapes: CommandShape[];
   topLevelCommands: CommandStep[];
