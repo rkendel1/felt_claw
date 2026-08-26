@@ -12,6 +12,7 @@ import {
   deleteSession,
   drainFinishedSession,
   drainSession,
+  drainSessionForPoll,
   getActiveBackgroundExecSessionCount,
   getFinishedSession,
   getFinishedSessionForProcess,
@@ -520,5 +521,55 @@ describe("cursorKeyMode", () => {
 
     session.cursorKeyMode = "normal";
     expect(session.cursorKeyMode).toBe("normal");
+  });
+
+  describe("drainSessionForPoll dropped-poll recovery", () => {
+    function pollSession(params: { maxOutputChars?: number; pendingMaxOutputChars?: number }) {
+      return createRegistrySession({
+        maxOutputChars: params.maxOutputChars ?? 10_000,
+        pendingMaxOutputChars: params.pendingMaxOutputChars ?? 10_000,
+        backgrounded: true,
+      });
+    }
+
+    it("delivers fresh pending output and advances the observed offset", () => {
+      const session = pollSession({});
+      appendOutput(session, "stdout", "hello");
+      const first = drainSessionForPoll(session);
+      expect(first.output).toBe("hello");
+      expect(session.polledAggregatedChars).toBe("hello".length);
+    });
+
+    it("returns nothing when no new output and the last poll was observed", () => {
+      const session = pollSession({});
+      appendOutput(session, "stdout", "hello");
+      drainSessionForPoll(session); // observed
+      const second = drainSessionForPoll(session);
+      expect(second.output).toBe("");
+    });
+
+    it("re-emits the un-observed tail when a prior poll result was dropped", () => {
+      const session = pollSession({});
+      // Producer emits output...
+      appendOutput(session, "stdout", "first-chunk");
+      // ...and the destructive pending drain happens (poll result built)...
+      drainSession(session);
+      // ...but that poll result never reached the turn, so the observed offset
+      // was NOT advanced (drainSession is the non-poll drain). A subsequent
+      // poll finds no pending output but aggregated has grown past observed.
+      const recovered = drainSessionForPoll(session);
+      expect(recovered.output).toBe("first-chunk");
+      expect(session.polledAggregatedChars).toBe("first-chunk".length);
+    });
+
+    it("does not double-deliver to a healthy client", () => {
+      const session = pollSession({});
+      appendOutput(session, "stdout", "aaa");
+      expect(drainSessionForPoll(session).output).toBe("aaa");
+      appendOutput(session, "stdout", "bbb");
+      expect(drainSessionForPoll(session).output).toBe("bbb");
+      // No new output, all observed => empty, no replay.
+      expect(drainSessionForPoll(session).output).toBe("");
+    });
   });
 });

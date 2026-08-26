@@ -14,7 +14,7 @@ import {
   compareProcessSessionStartOrder,
   deleteSession,
   drainFinishedSession,
-  drainSession,
+  drainSessionForPoll,
   getFinishedSession,
   getFinishedSessionForProcess,
   getSession,
@@ -468,7 +468,7 @@ export function createProcessTool(
             resetPollRetrySuggestion(params.sessionId);
             return failText(`No session found for ${params.sessionId}`);
           }
-          const { output: unreadOutput, outputDropped } = drainSession(scopedSession);
+          const { output: unreadOutput, outputDropped } = drainSessionForPoll(scopedSession);
           const output = unreadOutput.trim();
           const aggregateOutputNote = retentionCapNote(scopedSession);
           const retainedOutputNote = outputDropped
