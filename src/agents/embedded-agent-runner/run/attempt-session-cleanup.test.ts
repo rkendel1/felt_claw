@@ -13,7 +13,7 @@ vi.mock("../../tool-search.js", () => ({
 vi.mock("../logger.js", () => ({
   log: { warn: hoisted.warn },
 }));
-vi.mock("./attempt-finalize.js", () => ({
+vi.mock("./attempt-trajectory-flush.js", () => ({
   flushEmbeddedAttemptTrajectoryRecorder: hoisted.flushEmbeddedAttemptTrajectoryRecorder,
 }));
 vi.mock("./attempt-subscription-cleanup.js", () => ({
@@ -95,6 +95,22 @@ describe("cleanupEmbeddedAttemptSessionPhase", () => {
     expect(input.transcriptLifecycle.beginCleanup).toHaveBeenCalledOnce();
     expect(input.transcriptLifecycle.dispose).toHaveBeenCalledOnce();
     expect(input.emitDiagnosticRunCompleted).toHaveBeenCalledWith("completed", null, undefined);
+  });
+
+  it("defers a cleanup terminal event to the logical-turn owner", async () => {
+    const deferredLifecycleOwner = { recordSessionEnd: vi.fn() };
+    const input = createInput({ deferredLifecycleOwner });
+
+    await cleanupEmbeddedAttemptSessionPhase(input as never);
+
+    expect(deferredLifecycleOwner.recordSessionEnd).toHaveBeenCalledWith(
+      expect.objectContaining({ status: "cleanup", aborted: false }),
+    );
+    expect(input.trajectoryRecorder.recordEvent).not.toHaveBeenCalledWith(
+      "session.ended",
+      expect.anything(),
+    );
+    expect(hoisted.flushEmbeddedAttemptTrajectoryRecorder).toHaveBeenCalledOnce();
   });
 
   it("keeps compaction timeout observations abort-like only for cleanup", async () => {
