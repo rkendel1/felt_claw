@@ -968,6 +968,8 @@ export async function runPreflightCompactionIfNeeded(params: {
       // preflight path resolves the root history limit after prompt preparation
       // already used the account limit.
       agentAccountId: params.followupRun.run.agentAccountId,
+      conversationRoutePeerId: params.followupRun.run.conversationRoutePeerId,
+      chatType: params.followupRun.run.chatType,
       skillsSnapshot: entry.skillsSnapshot ?? params.followupRun.run.skillsSnapshot,
       provider: params.followupRun.run.provider,
       model: params.followupRun.run.model,

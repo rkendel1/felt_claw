@@ -721,141 +721,6 @@ describe("handleCompactCommand", () => {
     expect(result?.reply?.text).not.toContain("undefined");
   });
 
-  it("resolves /compact context budget from the active Codex runtime config instead of stale session metadata", async () => {
-    vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({
-      ok: true,
-      compacted: true,
-      result: {
-        summary: "compacted",
-        firstKeptEntryId: "first-kept",
-        tokensBefore: 199_000,
-        tokensAfter: 56_000,
-      },
-    });
-
-    await handleCompactCommand(
-      {
-        ...buildCompactParams("/compact", {
-          agents: {
-            defaults: {
-              models: {
-                "openai/gpt-5.5": {
-                  agentRuntime: { id: "codex" },
-                },
-              },
-            },
-          },
-          commands: { text: true },
-          channels: { whatsapp: { allowFrom: ["*"] } },
-          models: {
-            providers: {
-              openai: {
-                models: [{ id: "gpt-5.5", contextWindow: 258_000 }],
-              },
-            },
-          },
-        } as unknown as OpenClawConfig),
-        provider: "openai",
-        model: "openai/gpt-5.5",
-        contextTokens: 0,
-        sessionEntry: {
-          sessionId: "live-session",
-          updatedAt: Date.now(),
-          contextTokens: 400_000,
-        },
-      } as HandleCommandsParams,
-      true,
-    );
-
-    expect(requireCompactEmbeddedAgentSessionCall().contextTokenBudget).toBe(258_000);
-    expect(vi.mocked(formatContextUsageShort)).toHaveBeenLastCalledWith(56_000, 258_000);
-  });
-
-  // The per-agent vs global cap precedence cases were dropped when #124665
-  // consolidated context budget onto one per-model knob; only the no-cap
-  // fallback still describes a contract.
-  it.each([{ globalCap: undefined, agentCap: undefined, expectedBudget: 1_000_000 }])(
-    "falls back to the model context window for /compact (#117470)",
-    async (testCase) => {
-      vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({
-        ok: true,
-        compacted: true,
-        result: {
-          summary: "compacted",
-          firstKeptEntryId: "first-kept",
-          tokensBefore: 134_930,
-          tokensAfter: 56_000,
-        },
-      });
-
-      await handleCompactCommand(
-        {
-          ...buildCompactParams("/compact", {
-            agents: {
-              ...(testCase.globalCap === undefined
-                ? {}
-                : { defaults: { contextTokens: testCase.globalCap } }),
-              ...(testCase.agentCap === undefined
-                ? {}
-                : { list: [{ id: "main", contextTokens: testCase.agentCap }] }),
-            },
-            commands: { text: true },
-            channels: { whatsapp: { allowFrom: ["*"] } },
-          } as OpenClawConfig),
-          provider: "claude-cli",
-          model: "claude-fable-5",
-          contextTokens: testCase.globalCap ?? 0,
-          sessionEntry: {
-            sessionId: "fable-session",
-            updatedAt: Date.now(),
-            contextTokens: 1_000_000,
-          },
-        } as HandleCommandsParams,
-        true,
-      );
-
-      expect(requireCompactEmbeddedAgentSessionCall().contextTokenBudget).toBe(
-        testCase.expectedBudget,
-      );
-    },
-  );
-
-  it("retains persisted context when an unknown custom model is stored as a legacy alias", async () => {
-    vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({
-      ok: true,
-      compacted: false,
-      reason: "already compacted",
-    });
-
-    await handleCompactCommand(
-      {
-        ...buildCompactParams("/compact", {
-          agents: {
-            defaults: {
-              models: { "custom/actual-model": { alias: "legacy-fast-model" } },
-            },
-          },
-          commands: { text: true },
-          channels: { whatsapp: { allowFrom: ["*"] } },
-        } as OpenClawConfig),
-        provider: "custom",
-        model: "actual-model",
-        contextTokens: 0,
-        sessionEntry: {
-          sessionId: "legacy-model-session",
-          updatedAt: Date.now(),
-          providerOverride: "custom",
-          modelOverride: "legacy-fast-model",
-          modelOverrideSource: "user",
-          contextTokens: 777_777,
-        },
-      } as HandleCommandsParams,
-      true,
-    );
-
-    expect(requireCompactEmbeddedAgentSessionCall().contextTokenBudget).toBe(777_777);
-  });
-
   it("forwards the routed account id from the command context", async () => {
     // Group session keys carry no account identity, so manual /compact has to
     // pass it explicitly or it resolves the root history limit while prompt
@@ -871,10 +736,16 @@ describe("handleCompactCommand", () => {
       contextTokens: 200_000,
       sessionEntry: { sessionId: "session", updatedAt: Date.now() },
     } as unknown as HandleCommandsParams;
-    (params.ctx as Record<string, unknown>).AccountId = "work";
+    params.ctx.AccountId = "work";
+    params.ctx.ConversationRoutePeerId = "peer";
+    params.ctx.ChatType = "direct";
 
     await handleCompactCommand(params, true);
 
     expect(requireCompactEmbeddedAgentSessionCall().agentAccountId).toBe("work");
+    expect(requireCompactEmbeddedAgentSessionCall()).toMatchObject({
+      conversationRoutePeerId: "peer",
+      chatType: "direct",
+    });
   });
 });

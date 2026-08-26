@@ -75,10 +75,11 @@ export const sessionCompactImpl = vi.fn(async () => ({
   tokensBefore: 120,
   details: { ok: true },
 }));
-// Exposed so compaction-path tests can assert the account id reaches the history resolver.
-export const getHistoryLimitFromSessionKeyMock = vi.fn(
-  (_sessionKey?: string, _config?: unknown, _accountId?: string | null): number | undefined =>
-    undefined,
+export const getHistoryLimitFromSessionKeyMock = vi.fn<
+  typeof import("./history.js").getHistoryLimitFromSessionKey
+>(() => undefined);
+export const limitHistoryTurnsMock = vi.fn<typeof import("./history.js").limitHistoryTurns>(
+  (messages) => messages.slice(0, 2),
 );
 export const sessionManualCompactionMock = vi.fn();
 export const sessionAutomaticCompactionMock = vi.fn();
@@ -980,7 +981,7 @@ export async function loadCompactHooksHarness(): Promise<{
 
   vi.doMock("./history.js", () => ({
     getHistoryLimitFromSessionKey: getHistoryLimitFromSessionKeyMock,
-    limitHistoryTurns: vi.fn((msgs: unknown[]) => msgs.slice(0, 2)),
+    limitHistoryTurns: limitHistoryTurnsMock,
   }));
 
   vi.doMock("../../skills/runtime/env-overrides.js", () => ({

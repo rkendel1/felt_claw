@@ -200,6 +200,8 @@ describe("runPreflightCompactionIfNeeded stale totalTokens gating", () => {
         sessionFile,
         sessionKey: "agent:main:main",
         agentAccountId: "work",
+        conversationRoutePeerId: "peer",
+        chatType: "direct",
       }),
       defaultModel: "anthropic/claude-opus-4-6",
       agentCfgContextTokens: 100_000,
@@ -214,6 +216,8 @@ describe("runPreflightCompactionIfNeeded stale totalTokens gating", () => {
     expect(compactEmbeddedAgentSessionMock).toHaveBeenCalledTimes(1);
     expect(compactEmbeddedAgentSessionMock.mock.calls[0]?.[0]).toMatchObject({
       agentAccountId: "work",
+      conversationRoutePeerId: "peer",
+      chatType: "direct",
     });
   });
 

@@ -35,6 +35,7 @@ import {
   guardSessionManagerMock,
   hookRunner,
   listRegisteredPluginAgentPromptGuidanceMock,
+  limitHistoryTurnsMock,
   loadCompactHooksHarness,
   maybeCompactAgentHarnessSessionMock,
   resolveAgentHarnessPolicyMock,
@@ -448,18 +449,57 @@ describe("compactEmbeddedAgentSessionDirect hooks", () => {
     expect(sessionManualCompactionMock).toHaveBeenCalledOnce();
   });
 
-  it("passes the account id to the history limit resolver during compaction", async () => {
-    // Prompt preparation and compaction both truncate history; if only one
-    // forwards the account, an account-scoped limit silently reverts to the
-    // channel root the first time a session compacts.
-    await compactEmbeddedAgentSessionDirect(wrappedCompactionArgs({ agentAccountId: "work" }));
-
-    expect(getHistoryLimitFromSessionKeyMock).toHaveBeenCalled();
-    const call = expectDefined(
-      getHistoryLimitFromSessionKeyMock.mock.calls.at(-1),
-      "history limit resolver call",
+  it("prepares the routed peer's account window for server-endpoint compaction", async () => {
+    const history = await vi.importActual<typeof import("./history.js")>("./history.js");
+    getHistoryLimitFromSessionKeyMock.mockImplementationOnce(history.getHistoryLimitFromSessionKey);
+    limitHistoryTurnsMock.mockImplementationOnce(history.limitHistoryTurns);
+    attemptServerEndpointCompactionMock.mockResolvedValueOnce({
+      item: { type: "compaction", encrypted_content: "opaque" },
+      usage: { input_tokens: 1_000, output_tokens: 200 },
+    });
+    const sessionKey = "agent:main:telegram:direct:direct:peer";
+    sessionMessages.splice(
+      0,
+      sessionMessages.length,
+      ...Array.from({ length: 6 }, (_, index) => ({
+        role: "user",
+        content: `turn-${index + 1}`,
+        timestamp: index + 1,
+      })),
     );
-    expect(call[2]).toBe("work");
+    await compactEmbeddedAgentSessionDirect(
+      wrappedCompactionArgs({
+        sessionKey,
+        sessionTarget: { ...wrappedCompactionArgs().sessionTarget, sessionKey },
+        agentAccountId: "direct",
+        conversationRoutePeerId: "123",
+        chatType: "direct",
+        config: {
+          session: { identityLinks: { "direct:peer": ["telegram:123"] } },
+          channels: {
+            telegram: {
+              dmHistoryLimit: 20,
+              accounts: {
+                direct: {
+                  dmHistoryLimit: 10,
+                  dms: { "direct:peer": { historyLimit: 2 }, peer: { historyLimit: 6 } },
+                },
+              },
+            },
+          },
+        },
+      }),
+    );
+    expect(attemptServerEndpointCompactionMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        context: expect.objectContaining({
+          messages: [
+            { role: "user", content: "turn-5", timestamp: 5 },
+            { role: "user", content: "turn-6", timestamp: 6 },
+          ],
+        }),
+      }),
+    );
   });
 
   it("fails closed before generic compaction for a model-locked native session", async () => {
