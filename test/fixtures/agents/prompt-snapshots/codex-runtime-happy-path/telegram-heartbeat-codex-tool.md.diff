@@ -1,5 +1,5 @@
---- telegram-direct-codex-message-tool.md	sha256=b0de445838f6401181bbddf3584aeac126d1409ef8fc1c36071e3b86a4b3359d
-+++ telegram-heartbeat-codex-tool.md	sha256=fa5e5537eb8a980ce83c654e95469eed2afbcdf86d52bf606723688d222bb4ee
+--- telegram-direct-codex-message-tool.md	sha256=d3c576d7b9374b7014369d4fd79de4fc194f7514f9fb9118c21449a0b8d0c880
++++ telegram-heartbeat-codex-tool.md	sha256=7ecc5377d08e86c75d07708d801f1cad66149f0d2bc5abe3f9e0dd7422c6d5fc
 @@ -1,1 +1,1 @@
 -# Telegram Direct Codex Message Tool Turn
 +# Telegram Direct Codex Heartbeat Tool Turn
@@ -32,20 +32,20 @@
 -    "dynamicToolsFrom": "codex-dynamic-tools.telegram-direct.json",
 +    "dynamicToolsFrom": "codex-dynamic-tools.heartbeat-turn.json",
 @@ -235,2 +230,2 @@
--    "chars": 54985,
--    "roughTokens": 13747
-+    "chars": 56478,
-+    "roughTokens": 14120
+-    "chars": 55217,
+-    "roughTokens": 13805
++    "chars": 56710,
++    "roughTokens": 14178
 @@ -243,2 +238,2 @@
 -    "chars": 27336,
 -    "roughTokens": 6834
 +    "chars": 27678,
 +    "roughTokens": 6920
 @@ -247,2 +242,2 @@
--    "chars": 82323,
--    "roughTokens": 20581
-+    "chars": 84158,
-+    "roughTokens": 21040
+-    "chars": 82555,
+-    "roughTokens": 20639
++    "chars": 84390,
++    "roughTokens": 21098
 @@ -251,2 +246,2 @@
 -    "chars": 863,
 -    "roughTokens": 216
