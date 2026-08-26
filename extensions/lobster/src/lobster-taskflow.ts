@@ -160,10 +160,16 @@ async function executeManagedLobsterFlow(
   try {
     const envelope = await params.runner.run(params.runnerParams);
     if (envelope.ok && envelope.status === "cancelled") {
-      const mutation = await params.taskFlow.cancel({
-        flowId: flow.flowId,
-        cfg: params.config,
-      });
+      let mutation: Awaited<ReturnType<BoundTaskFlow["cancel"]>>;
+      try {
+        mutation = await params.taskFlow.cancel({
+          flowId: flow.flowId,
+          cfg: params.config,
+        });
+      } catch (cancelError) {
+        const err = cancelError instanceof Error ? cancelError : new Error(String(cancelError));
+        return { ok: false, flow, error: err };
+      }
       if (!mutation.cancelled) {
         return {
           ok: false,

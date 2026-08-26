@@ -280,4 +280,24 @@ describe("resumeManagedLobsterFlow", () => {
     expect(taskFlow.finish).not.toHaveBeenCalled();
     expect(taskFlow.fail).not.toHaveBeenCalled();
   });
+
+  it("does not mark a cancelled resume as failed when taskFlow.cancel rejects", async () => {
+    const taskFlow = createFakeTaskFlow({
+      cancel: vi.fn().mockRejectedValue(new Error("cancel transport error")),
+    });
+    const runner = createRunner({
+      ok: true,
+      status: "cancelled",
+      output: [],
+      requiresApproval: null,
+    });
+
+    const result = expectManagedFlowFailure(
+      await resumeManagedLobsterFlow(createResumeFlowParams(taskFlow, runner)),
+    );
+
+    expect(result.error.message).toBe("cancel transport error");
+    expect(taskFlow.finish).not.toHaveBeenCalled();
+    expect(taskFlow.fail).not.toHaveBeenCalled();
+  });
 });
