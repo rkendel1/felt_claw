@@ -65,10 +65,10 @@ function schemaFor(channelId: string): JsonSchemaLike | undefined {
  * The expected set is anchored to media capability, not to the field itself: a
  * set derived from "schemas that accept mediaMaxMb" would let a supported
  * channel silently drop the key and disappear from the table instead of failing.
- * These four cannot deliver media (Nostr and Reef declare `media: false`; Buzz
- * and Raft ship no `sendMedia`), so they intentionally do not offer the cap.
+ * These five cannot deliver media (Nostr and Reef declare `media: false`; A2A,
+ * Buzz and Raft ship no `sendMedia`), so they intentionally do not offer the cap.
  */
-const NON_MEDIA_CHANNELS = new Set(["buzz", "nostr", "raft", "reef"]);
+const NON_MEDIA_CHANNELS = new Set(["a2a", "buzz", "nostr", "raft", "reef"]);
 
 const mediaChannels = GENERATED_BUNDLED_CHANNEL_CONFIG_METADATA.map(
   (entry) => entry.channelId,
