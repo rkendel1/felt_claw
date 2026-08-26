@@ -32,6 +32,7 @@ import {
   resolveFallbackCurrentProviderId,
   resolveMemoryFallbackProviderRequest,
 } from "./manager-provider-state.js";
+import { withMemoryIndexPublishGeneration } from "./manager-index-generation-lease.js";
 import { acquireMemoryReindexLock, type MemoryReindexLockHandle } from "./manager-reindex-lock.js";
 import {
   MEMORY_INDEX_PROVENANCE_VERSION,
@@ -622,12 +623,14 @@ export abstract class MemoryManagerSyncOps extends MemoryManagerSourceSyncOps {
 
       closeMemoryDatabase(tempDb);
       tempDbClosed = true;
-      await publishMemoryDatabaseTables({
-        targetDb: originalDb,
-        sourcePath: tempDbPath,
-        metaKey: MEMORY_INDEX_META_KEY,
-        expectedRevision: originalRevision,
-        vectorExtensionPath: this.vector.extensionPath,
+      await withMemoryIndexPublishGeneration(dbPath, async () => {
+        await publishMemoryDatabaseTables({
+          targetDb: originalDb,
+          sourcePath: tempDbPath,
+          metaKey: MEMORY_INDEX_META_KEY,
+          expectedRevision: originalRevision,
+          vectorExtensionPath: this.vector.extensionPath,
+        });
       });
 
       this.db = originalDb;

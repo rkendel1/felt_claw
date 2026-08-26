@@ -75,6 +75,11 @@ export async function closeMemoryIndexManagersForAgent(params: { agentId: string
     purpose: "default",
     close: async (manager) => await manager.close(),
   });
+  await INDEX_MANAGER_REGISTRY.closeForAgent({
+    agentId: params.agentId,
+    purpose: "maintenance",
+    close: async (manager) => await manager.close(),
+  });
 }
 
 export class MemoryIndexManager extends MemorySearchOrchestration implements MemorySearchManager {
@@ -97,6 +102,7 @@ export class MemoryIndexManager extends MemorySearchOrchestration implements Mem
   protected closing = false;
   protected activeManagerOperations = 0;
   protected managerIdleWaiters = new Set<() => void>();
+  protected activeBackgroundSearchSyncs = new Set<Promise<void>>();
   protected providerUnavailableReason?: string;
   protected override providerLifecycle: MemoryProviderLifecycleState;
   protected batch: {
@@ -142,7 +148,9 @@ export class MemoryIndexManager extends MemorySearchOrchestration implements Mem
   }): Promise<MemoryIndexManager | null> {
     const agentId = normalizeAgentId(params.agentId);
     const purpose =
-      params.purpose === "status" || params.purpose === "cli" ? params.purpose : "default";
+      params.purpose === "status" || params.purpose === "cli" || params.purpose === "maintenance"
+        ? params.purpose
+        : "default";
     return await INDEX_MANAGER_REGISTRY.acquire(
       { agentId, purpose },
       {
@@ -167,7 +175,7 @@ export class MemoryIndexManager extends MemorySearchOrchestration implements Mem
           });
           return {
             key,
-            transient: purpose === "status" || purpose === "cli",
+            transient: purpose === "status" || purpose === "cli" || purpose === "maintenance",
             create: async () => {
               const manager = new MemoryIndexManager({
                 cacheKey: key,
@@ -207,7 +215,9 @@ export class MemoryIndexManager extends MemorySearchOrchestration implements Mem
     this.cacheKey = params.cacheKey;
     this.acquireLocalService = params.acquireLocalService;
     this.purpose =
-      params.purpose === "status" || params.purpose === "cli" ? params.purpose : "default";
+      params.purpose === "status" || params.purpose === "cli" || params.purpose === "maintenance"
+        ? params.purpose
+        : "default";
     this.cfg = params.cfg;
     this.agentId = params.agentId;
     this.workspaceDir = params.workspaceDir;
@@ -244,7 +254,8 @@ export class MemoryIndexManager extends MemorySearchOrchestration implements Mem
       this.indexIdentityDirty =
         initialIndexIdentity.status === "mismatched" ||
         (initialIndexIdentity.status === "missing" && this.sources.has("memory"));
-      const transient = params.purpose === "status" || params.purpose === "cli";
+      const transient =
+        params.purpose === "status" || params.purpose === "cli" || params.purpose === "maintenance";
       if (!transient) {
         this.ensureWatcher();
         this.ensureSessionListener();
@@ -299,6 +310,16 @@ export class MemoryIndexManager extends MemorySearchOrchestration implements Mem
       return await this.enqueueTargetedSessionSync(params);
     }
     return await this.syncAdmitted(params);
+  }
+
+  protected async syncPublishedIndexInBackground(params: { reason: string }): Promise<void> {
+    const manager = await MemoryIndexManager.get({
+      cfg: this.cfg,
+      agentId: this.agentId,
+      purpose: "maintenance",
+      acquireLocalService: this.acquireLocalService,
+    });
+    await manager?.sync(params);
   }
 
   protected async syncAdmitted(

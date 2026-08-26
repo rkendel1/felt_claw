@@ -19,7 +19,7 @@ const MEMORY_INDEX_MANAGER_GLOBAL_LIFECYCLE_KEY = Symbol.for(
 );
 const log = createSubsystemLogger("memory");
 
-export type MemoryIndexManagerPurpose = "default" | "status" | "cli";
+export type MemoryIndexManagerPurpose = "default" | "status" | "cli" | "maintenance";
 
 type ClosableMemoryManager = {
   close(): Promise<void>;

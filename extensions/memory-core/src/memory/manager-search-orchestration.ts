@@ -18,6 +18,7 @@ import {
 } from "./hybrid.js";
 import { applyImportanceMultiplier } from "./importance.js";
 import { startAsyncSearchSync } from "./manager-async-state.js";
+import { acquireMemoryIndexReadGeneration } from "./manager-index-generation-lease.js";
 import { MemoryKeywordRetrieval, type KeywordSearchHit } from "./manager-keyword-retrieval.js";
 import { resolveMemorySearchPreflight } from "./manager-search-preflight.js";
 import { resolveExactPathSpecificity, searchVector } from "./manager-search.js";
@@ -75,7 +76,10 @@ export abstract class MemorySearchOrchestration extends MemoryKeywordRetrieval {
     normalizedQuery: string,
     opts?: MemoryIndexSearchOptions,
   ): Promise<MemorySearchResult[]> {
-    return await this.withManagerOperation(async () => {
+    let releaseGeneration: (() => void) | undefined;
+    try {
+      releaseGeneration = await acquireMemoryIndexReadGeneration(this.settings.store.databasePath);
+      return await this.withManagerOperation(async () => {
       opts?.onDebug?.({ backend: "builtin" });
       if (this.providerRequirement.mode === "required") {
         await this.ensureProviderInitialized();
@@ -133,15 +137,21 @@ export abstract class MemorySearchOrchestration extends MemoryKeywordRetrieval {
         opts?.onDebug,
       );
       void this.warmSession(opts?.sessionKey);
-      await startAsyncSearchSync({
-        enabled: this.settings.sync.onSearch,
+      const backgroundSearchSync = startAsyncSearchSync({
+        enabled: this.settings.sync.onSearch && this.purpose === "default",
         dirty: this.dirty,
         sessionsDirty: this.sessionsDirty,
-        sync: async (params) => await this.syncAdmitted(params),
+        sync: async (params) => await this.syncPublishedIndexInBackground(params),
         onError: (err) => {
           log.warn(`memory sync failed (search): ${String(err)}`);
         },
       });
+      if (backgroundSearchSync) {
+        const trackedSearchSync = backgroundSearchSync.finally(() => {
+          this.activeBackgroundSearchSyncs.delete(trackedSearchSync);
+        });
+        this.activeBackgroundSearchSyncs.add(trackedSearchSync);
+      }
       if (
         !embeddingBootstrapKeywordOnly &&
         preflight.shouldInitializeProvider &&
@@ -399,7 +409,10 @@ export abstract class MemorySearchOrchestration extends MemoryKeywordRetrieval {
         maxResults,
         minScore,
       });
-    });
+      });
+    } finally {
+      releaseGeneration?.();
+    }
   }
 
   private hasIndexedContent(): boolean {
