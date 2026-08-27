@@ -97,6 +97,17 @@ export interface ProcessSession {
   pendingStderrChars: number;
   /** Output was dropped from the pending poll buffers since their last drain. */
   pendingOutputDropped: boolean;
+  /**
+   * Byte offset into `aggregated` that the last poll delivered up to. Lets a
+   * dropped poll self-heal: the pending buffer drain is destructive, but a poll
+   * result can fail to attach to the agent turn (turn boundary /
+   * transcript-repair / dropped delivery). We remember how far a poll has
+   * *observed* the retained `aggregated` buffer and, when the destructive drain
+   * yields nothing new, fall back to re-emitting the un-observed tail of
+   * `aggregated`. Advanced on every poll; never rewound. `undefined` = nothing
+   * observed yet (whole buffer still unseen).
+   */
+  polledAggregatedChars?: number;
   aggregated: string;
   tail: string;
   exitCode?: number | null;
@@ -239,6 +250,38 @@ export function drainSession(session: ProcessSession) {
   session.pendingStderrChars = 0;
   session.pendingOutputDropped = false;
   return { output, outputDropped };
+}
+
+/**
+ * Poll-facing drain that survives a dropped poll delivery.
+ *
+ * Primary path: the normal destructive drain of freshly-produced pending
+ * chunks. Recovery path: if the destructive drain produced NO new bytes but the
+ * retained `aggregated` buffer has grown past what a prior poll observed
+ * (`polledAggregatedChars`), the previous poll's result was lost before the
+ * agent saw it (otherwise those bytes would have been drained already). In that
+ * case re-emit the un-observed tail of `aggregated` so a single dropped poll
+ * self-heals. The observed offset is advanced (never rewound) to the current
+ * end of `aggregated` on every poll, so this never double-delivers to a healthy
+ * client.
+ */
+export function drainSessionForPoll(session: ProcessSession) {
+  const current = drainSession(session);
+  const aggregatedLen = session.aggregated.length;
+  // `aggregated` is front-trimmed once it exceeds maxOutputChars, so a stored
+  // absolute offset can end up past the current end after a trim. Clamp to the
+  // buffer length; the trimmed (dropped) bytes are unrecoverable here anyway and
+  // remain reachable via action=log's retained window semantics.
+  const observed = Math.min(session.polledAggregatedChars ?? 0, aggregatedLen);
+  if (current.output.length === 0 && !current.outputDropped && aggregatedLen > observed) {
+    // Nothing new in the pending buffer, but aggregated advanced beyond the last
+    // observed point => a prior poll's output never reached the turn. Recover it.
+    const recovered = session.aggregated.slice(observed);
+    session.polledAggregatedChars = aggregatedLen;
+    return { output: recovered, outputDropped: false };
+  }
+  session.polledAggregatedChars = aggregatedLen;
+  return current;
 }
 
 /** Moves a session to finished state and records exit metadata. */
