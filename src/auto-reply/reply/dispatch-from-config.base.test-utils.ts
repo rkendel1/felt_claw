@@ -1338,6 +1338,39 @@ describe("dispatchReplyFromConfig", () => {
     }
   });
 
+  it("lets opted-in low-level channel turns reach queue resolution while a reply operation is active", async () => {
+    setNoAbort();
+    const sessionKey = "agent:main:main";
+    const activeOperation = createReplyOperation({
+      sessionKey,
+      sessionId: "active-session",
+      resetTriggered: false,
+    });
+    activeOperation.setPhase("running");
+    const replyResolver = vi.fn(async () => undefined);
+
+    try {
+      const resultPromise = dispatchReplyFromConfig({
+        ctx: buildTestCtx({
+          Provider: "dingtalk-connector",
+          Surface: "dingtalk-connector",
+          SessionKey: sessionKey,
+          BodyForAgent: "interrupt this active turn",
+        }),
+        cfg: emptyConfig,
+        dispatcher: createDispatcher(),
+        replyOptions: { allowActiveQueueResolution: true },
+        replyResolver,
+      });
+
+      await vi.waitFor(() => expect(replyResolver).toHaveBeenCalledOnce());
+      await expect(resultPromise).resolves.toMatchObject({ queuedFinal: true });
+      expect(replyRunRegistry.get(sessionKey)).toBe(activeOperation);
+    } finally {
+      activeOperation.complete();
+    }
+  });
+
   it("lets Gateway-owned turns reach queue resolution while only an embedded run is active", async () => {
     setNoAbort();
     const sessionKey = "agent:main:main";
