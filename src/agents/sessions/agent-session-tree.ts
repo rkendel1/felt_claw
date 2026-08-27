@@ -148,6 +148,9 @@ export abstract class AgentSessionTree extends AgentSessionExecution {
         summaryDetails = {
           readFiles: result.readFiles || [],
           modifiedFiles: result.modifiedFiles || [],
+          // Record the branch-summary LLM usage at the session owner so the
+          // accounting detail is not dropped at this boundary.
+          ...(result.usage ? { usage: result.usage } : {}),
         };
       } else if (extensionSummary) {
         summaryText = extensionSummary.summary;
