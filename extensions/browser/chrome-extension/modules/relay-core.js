@@ -51,6 +51,28 @@ function isAllowedWebSocketUrl(url) {
   return url.protocol === "wss:" || (url.protocol === "ws:" && isLoopbackHost(url.hostname));
 }
 
+/** Return the paired standalone relay port; Gateway and remote routes cannot wake a local daemon. */
+export function directLoopbackRelayPort(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const port = Number(url.port || 80);
+  return url.protocol === "ws:" &&
+    isLoopbackHost(url.hostname) &&
+    url.pathname === "/extension" &&
+    port > 0 &&
+    !url.username &&
+    !url.password &&
+    !url.hash &&
+    normalizeRelayQuery(url) &&
+    url.toString() === raw
+    ? port
+    : null;
+}
+
 function parseGatewayHint(raw) {
   if (typeof raw !== "string") {
     return null;

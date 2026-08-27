@@ -8,17 +8,19 @@
  * Chrome, and no gateway credential ever has to travel to a node.
  */
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
-import {
-  createSecretFileAtomic,
-  readSecretFile,
-  tryReadSecretFileSync,
-} from "openclaw/plugin-sdk/secret-file";
+import { createSecretFileAtomic, tryReadSecretFileSync } from "openclaw/plugin-sdk/secret-file";
 import { resolveOAuthDir } from "openclaw/plugin-sdk/state-paths";
+import { extractErrorCode } from "../../infra/errors.js";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
+
+const log = createSubsystemLogger("browser").child("extension-relay");
 
 const RELAY_SECRET_FILE = "browser-extension-relay.secret";
 const RELAY_SECRET_REREAD_ATTEMPTS = 50;
 const RELAY_SECRET_REREAD_DELAY_MS = 10;
+const PRIVATE_SECRET_FILE_MODE = 0o600;
 
 // resolveOAuthDir returns `${stateDir}/credentials`, the shared credentials dir.
 function resolveExtensionRelaySecretPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -30,12 +32,51 @@ function normalizeToken(raw: string): string | null {
   return /^[0-9a-f]{64}$/.test(value) ? value : null;
 }
 
+/**
+ * Return the secret path only when it is safe to read: absent (caller handles
+ * null), already private, or self-healable by tightening our own file's mode.
+ * Refuses a foreign-owned or unhealable file so a world-readable credential is
+ * never trusted.
+ */
+function resolveUsableRelaySecretPath(env: NodeJS.ProcessEnv): string | null {
+  const secretPath = resolveExtensionRelaySecretPath(env);
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(secretPath);
+  } catch (err) {
+    // Absent is the normal "not paired yet" case; let the reader return null.
+    return extractErrorCode(err) === "ENOENT" ? secretPath : null;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    log.warn("ignoring extension relay secret: not a regular file");
+    return null;
+  }
+  // The safe reader checks file type/link count, not ownership or POSIX mode.
+  // Windows creation uses ACLs; do not interpret its synthetic mode bits.
+  const selfUid = process.platform === "win32" ? undefined : process.getuid?.();
+  if (selfUid !== undefined && stat.uid !== selfUid) {
+    log.warn("ignoring extension relay secret: owned by another user");
+    return null;
+  }
+  if (selfUid !== undefined && (stat.mode & 0o077) !== 0) {
+    try {
+      fs.chmodSync(secretPath, PRIVATE_SECRET_FILE_MODE);
+      log.warn("tightened extension relay secret permissions to 0600");
+    } catch {
+      log.warn("ignoring extension relay secret: permissions are too broad and could not be fixed");
+      return null;
+    }
+  }
+  return secretPath;
+}
+
 /** Read the host-local relay token, or null when it has not been created yet. */
 export function readExtensionRelayToken(env: NodeJS.ProcessEnv = process.env): string | null {
-  return normalizeToken(
-    tryReadSecretFileSync(resolveExtensionRelaySecretPath(env), "browser extension relay secret") ??
-      "",
-  );
+  const secretPath = resolveUsableRelaySecretPath(env);
+  if (!secretPath) {
+    return null;
+  }
+  return normalizeToken(tryReadSecretFileSync(secretPath, "browser extension relay secret") ?? "");
 }
 
 /**
@@ -66,21 +107,20 @@ export async function ensureExtensionRelayToken(
     });
     return token;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "secret-exists") {
+    if (extractErrorCode(err) !== "secret-exists") {
       throw err;
     }
     // Another process created it first; its exclusive async write may still be
     // finishing after the final name appears, so adopt it with a bounded reread.
+    // Reuse the hardened sync read so a foreign-owned file is never adopted here.
     for (let attempt = 0; attempt < RELAY_SECRET_REREAD_ATTEMPTS; attempt += 1) {
       try {
-        const winner = normalizeToken(
-          await readSecretFile(secretPath, "browser extension relay secret"),
-        );
+        const winner = readExtensionRelayToken(env);
         if (winner) {
           return winner;
         }
       } catch {
-        // Retry only inside the bounded first-writer handoff window.
+        // The safe reader rejects an empty file during the exclusive write.
       }
       await new Promise<void>((resolve) => {
         setTimeout(resolve, RELAY_SECRET_REREAD_DELAY_MS);
