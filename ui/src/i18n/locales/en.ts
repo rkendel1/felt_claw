@@ -4715,6 +4715,7 @@ export const en: TranslationMap = {
     modelsAvailable: "{available} of {count} models available",
     globalUsage: "Global usage and cost",
     noStats: "No live usage data reported by this provider.",
+    localCostTitle: "Local session spend",
     localCost: "Global session spend · {days}d",
     localCostDetail: "{tokens} tokens · {sessions} sessions",
     saving: "Saving…",
