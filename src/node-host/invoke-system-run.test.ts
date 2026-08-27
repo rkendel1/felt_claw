@@ -266,7 +266,11 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
   ) {
     const params = { sendNodeEvent, sendInvokeResult };
     expectExecDeniedEvent(params.sendNodeEvent);
-    expectInvokeErrorMessage(params.sendInvokeResult, "SYSTEM_RUN_DENIED: approval required", true);
+    expectInvokeErrorMessage(
+      params.sendInvokeResult,
+      "SYSTEM_RUN_DENIED: approval required — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
+      true,
+    );
   }
 
   function expectApprovalStateWriteDenied(params: {
@@ -1528,7 +1532,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
       expect(runCommand).not.toHaveBeenCalled();
       expectInvokeErrorMessage(
         sendInvokeResult,
-        "SYSTEM_RUN_DENIED: approval requires a stable executable path",
+        "SYSTEM_RUN_DENIED: approval requires a stable executable path — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
         true,
       );
       return;
@@ -1565,14 +1569,14 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
         if (process.platform === "win32") {
           expectInvokeErrorMessage(
             sendInvokeResult,
-            "SYSTEM_RUN_DENIED: approval requires a stable executable path",
+            "SYSTEM_RUN_DENIED: approval requires a stable executable path — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
             true,
           );
           return;
         }
         expectInvokeErrorMessage(
           sendInvokeResult,
-          "SYSTEM_RUN_DENIED: approval cwd changed before execution",
+          "SYSTEM_RUN_DENIED: approval cwd changed before execution — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
           true,
         );
       },
@@ -1606,7 +1610,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
         expect(runCommand).not.toHaveBeenCalled();
         expectInvokeErrorMessage(
           sendInvokeResult,
-          "SYSTEM_RUN_DENIED: approval script operand changed before execution",
+          "SYSTEM_RUN_DENIED: approval script operand changed before execution — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
           true,
         );
       } else {
@@ -1643,7 +1647,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
       expect(invoke.runCommand).not.toHaveBeenCalled();
       expectInvokeErrorMessage(
         invoke.sendInvokeResult,
-        "SYSTEM_RUN_DENIED: approval cwd changed before execution",
+        "SYSTEM_RUN_DENIED: approval cwd changed before execution — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
         true,
       );
     },
@@ -1676,7 +1680,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
     expect(invoke.runCommand).not.toHaveBeenCalled();
     expectInvokeErrorMessage(
       invoke.sendInvokeResult,
-      "SYSTEM_RUN_DENIED: approval script operand changed before execution",
+      "SYSTEM_RUN_DENIED: approval script operand changed before execution — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
       true,
     );
   });
@@ -1700,7 +1704,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
       expect(runCommand).not.toHaveBeenCalled();
       expectInvokeErrorMessage(
         sendInvokeResult,
-        "SYSTEM_RUN_DENIED: approval script operand changed before execution",
+        "SYSTEM_RUN_DENIED: approval script operand changed before execution — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
         true,
       );
       const missingBindingTmp = createFixtureDir("openclaw-approval-tsx-missing-binding-");
@@ -1726,7 +1730,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
       expect(missingBindingRun.runCommand).not.toHaveBeenCalled();
       expectInvokeErrorMessage(
         missingBindingRun.sendInvokeResult,
-        "SYSTEM_RUN_DENIED: approval missing script operand binding",
+        "SYSTEM_RUN_DENIED: approval missing script operand binding — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
         true,
       );
     });
@@ -2324,7 +2328,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
       expectExecDeniedEvent(invoke.sendNodeEvent);
       expectInvokeErrorMessage(
         invoke.sendInvokeResult,
-        "SYSTEM_RUN_DENIED: explicit approval required",
+        "SYSTEM_RUN_DENIED: explicit approval required — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
         true,
       );
     });
@@ -2478,9 +2482,12 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
 
       expect(commitAuthorization).not.toHaveBeenCalled();
       expect(invoke.runCommand).not.toHaveBeenCalled();
+      // Exact: this denial already states its next step, so no generic escalation
+      // hint is appended (the suffix would contradict "request approval again").
       expectInvokeErrorMessage(
         invoke.sendInvokeResult,
-        "exec approval policy changed; request approval again",
+        "SYSTEM_RUN_DENIED: exec approval policy changed; request approval again",
+        true,
       );
     });
   });
@@ -3150,7 +3157,7 @@ describe("handleSystemRunInvoke mac app exec host routing", () => {
           expect(rerun.runCommand).not.toHaveBeenCalled();
           expectInvokeErrorMessage(
             rerun.sendInvokeResult,
-            "SYSTEM_RUN_DENIED: approval cwd changed before execution",
+            "SYSTEM_RUN_DENIED: approval cwd changed before execution — to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again",
             true,
           );
         },
