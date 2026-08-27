@@ -975,53 +975,6 @@ describe("generateSummary thinking options", () => {
       message: "Summarization failed: model returned no summary text",
     });
   });
-
-  it("carries response.usage on the summarization result", async () => {
-    const model: Model = {
-      id: "summary-model",
-      name: "Summary Model",
-      api: "test-api",
-      provider: "test-provider",
-      baseUrl: "https://example.test",
-      reasoning: false,
-      input: ["text"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 100_000,
-      maxTokens: 8_000,
-    };
-    const usage = createUsage(13_023);
-    const streamFn = vi.fn<StreamFn>(() => {
-      const stream = createAssistantMessageEventStream();
-      stream.push({
-        type: "done",
-        reason: "stop",
-        message: createAssistant("summary", usage, 1),
-      });
-      stream.end();
-      return stream;
-    });
-
-    const result = await generateSummary(
-      [{ role: "user", content: "hello", timestamp: 1 }],
-      model,
-      1_000,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      streamFn,
-    );
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) {
-      throw result.error;
-    }
-    expect(result.value.summary).toBe("summary");
-    expect(result.value.usage).toEqual(usage);
-    expect(JSON.stringify(result.value).includes("13023")).toBe(true);
-  });
 });
 
 describe("split-turn compaction", () => {

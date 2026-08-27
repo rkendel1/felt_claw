@@ -252,15 +252,16 @@ describe("compactEmbeddedRunForRecovery", () => {
       // Real compaction records its summarization usage on the internal bridge
       // attached to the run's runtime context; the test simulates that.
       const bridge = readCompactionUsageBridge(params.runtimeContext);
-      bridge?.record(
-        normalizeUsage({
-          input: 13_023,
-          output: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          totalTokens: 13_023,
-        }),
-      );
+      const usage = normalizeUsage({
+        input: 13_023,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 13_023,
+      });
+      if (usage) {
+        bridge?.record(usage);
+      }
       return {
         ok: true as const,
         compacted: true as const,

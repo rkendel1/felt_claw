@@ -16,7 +16,7 @@ export interface CompactionUsageBridge {
   record(usage: NormalizedUsage): void;
 }
 
-export const COMPACTION_USAGE_BRIDGE_KEY = "__openclawCompactionUsageBridge" as const;
+const COMPACTION_USAGE_BRIDGE_KEY = "__openclawCompactionUsageBridge" as const;
 
 export function createCompactionUsageBridge(): CompactionUsageBridge {
   let usage: NormalizedUsage | undefined;

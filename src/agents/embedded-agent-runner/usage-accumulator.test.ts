@@ -188,8 +188,13 @@ describe("usage-accumulator", () => {
     const streamFn: StreamFn = () => {
       let consumed = false;
       return {
-        async *[Symbol.asyncIterator]() {
-          consumed = true;
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              consumed = true;
+              return { done: true, value: undefined };
+            },
+          };
         },
         async result() {
           // Real provider streams only expose the final assistant message after
