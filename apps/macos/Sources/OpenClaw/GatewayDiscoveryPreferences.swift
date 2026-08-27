@@ -4,6 +4,35 @@ enum GatewayDiscoveryPreferences {
     private static let preferredStableIDKey = "gateway.preferredStableID"
     private static let legacyPreferredStableIDKey = "bridge.preferredStableID"
     private static let preferredRouteBindingKey = "gateway.preferredStableIDRouteBinding.v1"
+    private static let credentialReauthRouteBindingKey = "gateway.discoveryCredentialReauthRouteBinding.v1"
+    private static let discoveryCredentialRouteBindingKey = "gateway.discoveryCredentialRouteBinding.v1"
+
+    static func setDiscoveryCredentialRouteContext(_ routeBinding: String?) {
+        guard let routeBinding = self.normalized(routeBinding) else { return }
+        AppDefaults.standard.set(routeBinding, forKey: self.discoveryCredentialRouteBindingKey)
+    }
+
+    static func isDiscoveryCredentialRoute(_ routeBinding: String?) -> Bool {
+        guard let routeBinding = self.normalized(routeBinding) else { return false }
+        return AppDefaults.standard.string(forKey: self.discoveryCredentialRouteBindingKey) == routeBinding
+    }
+
+    static func requireCredentialReauth(for routeBinding: String?) {
+        guard let routeBinding = self.normalized(routeBinding) else { return }
+        AppDefaults.standard.set(routeBinding, forKey: self.credentialReauthRouteBindingKey)
+    }
+
+    static func requiresCredentialReauth(for routeBinding: String?) -> Bool {
+        guard let routeBinding = self.normalized(routeBinding) else { return false }
+        return AppDefaults.standard.string(forKey: self.credentialReauthRouteBindingKey) == routeBinding
+    }
+
+    static func clearCredentialReauth(for routeBinding: String?) {
+        guard let routeBinding = self.normalized(routeBinding),
+              self.requiresCredentialReauth(for: routeBinding)
+        else { return }
+        AppDefaults.standard.removeObject(forKey: self.credentialReauthRouteBindingKey)
+    }
 
     static func preferredStableID() -> String? {
         let defaults = AppDefaults.standard

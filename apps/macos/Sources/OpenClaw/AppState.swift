@@ -433,6 +433,14 @@ final class AppState {
             guard oldValue != self.remoteToken else { return }
             self.markGatewayConfigDirty([.remoteToken])
             self.remoteTokenUnsupported = false
+            if !self.remoteToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                GatewayDiscoveryPreferences.clearCredentialReauth(for:
+                    GatewayDiscoveryPreferences.routeBinding(
+                        connectionMode: self.connectionMode,
+                        remoteTransport: self.remoteTransport,
+                        remoteURL: self.remoteUrl,
+                        remoteTarget: self.remoteTarget))
+            }
             syncGatewayConfigIfNeeded()
         }
     }
@@ -709,6 +717,15 @@ final class AppState {
 }
 
 extension AppState {
+    /// Discovery can replace the active endpoint. Remove the visible token
+    /// before that route becomes eligible to reconnect; the route marker also
+    /// prevents credential fallback until the user supplies a new token.
+    func clearRemoteCredentialsForDiscoverySelection() {
+        self.remoteToken = ""
+        _ = self.syncGatewayConfigNow()
+    }
+
+
     private func markGatewayConfigDirty(_ fields: Set<GatewayConfigField>) {
         guard !self.isInitializing, !self.isApplyingGatewayConfig else { return }
         self.dirtyGatewayConfigFields.formUnion(fields)

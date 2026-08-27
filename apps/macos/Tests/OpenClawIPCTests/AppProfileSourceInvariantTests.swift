@@ -36,6 +36,15 @@ struct AppProfileSourceInvariantTests {
         #expect(directStandardOwners == ["AppProfile.swift"])
         #expect(hardcodedGatewayLabelOwners == ["AppProfile.swift"])
         #expect(unscopedAppStorageOwners.sorted() == ["DebugSettings.swift", "GeneralSettings.swift"])
+
+        let discoveryPreferences = try String(
+            contentsOf: sourceRoot.appendingPathComponent("GatewayDiscoveryPreferences.swift"),
+            encoding: .utf8)
+        #expect(discoveryPreferences.contains("discoveryCredentialRouteBindingKey"))
+        #expect(discoveryPreferences.contains("credentialReauthRouteBindingKey"))
+        #expect(discoveryPreferences.contains("AppDefaults.standard"))
+        #expect(!discoveryPreferences.contains("UserDefaults.standard"))
+
         let settingsRoot = try String(
             contentsOf: sourceRoot.appendingPathComponent("SettingsRootView.swift"),
             encoding: .utf8)

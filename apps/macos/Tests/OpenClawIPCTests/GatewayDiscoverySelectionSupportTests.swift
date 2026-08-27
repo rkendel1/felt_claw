@@ -31,7 +31,7 @@ struct GatewayDiscoverySelectionSupportTests {
             isLocal: false)
     }
 
-    @Test func `selecting tailscale serve gateway switches to direct transport`() async {
+    @Test func `selecting tailscale serve gateway uses secure direct transport`() async {
         let tailnetHost = "gateway-host.tailnet-example.ts.net"
         let configPath = TestIsolation.tempConfigPath()
         await TestIsolation.withEnvValues(["OPENCLAW_CONFIG_PATH": configPath]) {
@@ -54,7 +54,7 @@ struct GatewayDiscoverySelectionSupportTests {
         }
     }
 
-    @Test func `selecting merged tailnet gateway still switches to direct transport`() async {
+    @Test func `selecting wide area tailnet gateway keeps SSH transport`() async {
         let tailnetHost = "gateway-host.tailnet-example.ts.net"
         let configPath = TestIsolation.tempConfigPath()
         await TestIsolation.withEnvValues(["OPENCLAW_CONFIG_PATH": configPath]) {
@@ -70,12 +70,12 @@ struct GatewayDiscoverySelectionSupportTests {
                     stableID: "wide-area|openclaw.internal.|gateway-host"),
                 state: state)
 
-            #expect(state.remoteTransport == .direct)
-            #expect(state.remoteUrl == "wss://\(tailnetHost)")
+            #expect(state.remoteTransport == .ssh)
+            #expect(state.remoteUrl == "ws://127.0.0.1:18789")
         }
     }
 
-    @Test func `legacy tailnet discovery without reachability flags still switches to direct transport`() async {
+    @Test func `legacy tailnet discovery keeps SSH transport`() async {
         let tailnetHost = "gateway-host.tailnet-example.ts.net"
         let configPath = TestIsolation.tempConfigPath()
         await TestIsolation.withEnvValues(["OPENCLAW_CONFIG_PATH": configPath]) {
@@ -90,8 +90,8 @@ struct GatewayDiscoverySelectionSupportTests {
                     stableID: "wide-area|openclaw.internal.|gateway-host"),
                 state: state)
 
-            #expect(state.remoteTransport == .direct)
-            #expect(state.remoteUrl == "ws://\(tailnetHost):18789")
+            #expect(state.remoteTransport == .ssh)
+            #expect(state.remoteUrl == "ws://127.0.0.1:18789")
         }
     }
 
@@ -116,7 +116,7 @@ struct GatewayDiscoverySelectionSupportTests {
         }
     }
 
-    @Test func `selecting direct reachable lan gateway ignores stale local tunnel port`() async {
+    @Test func `Bonjour direct reachability flag keeps SSH`() async {
         let configPath = TestIsolation.tempConfigPath()
         await TestIsolation.withEnvValues(["OPENCLAW_CONFIG_PATH": configPath]) {
             let state = AppState(preview: true)
@@ -131,8 +131,68 @@ struct GatewayDiscoverySelectionSupportTests {
                     stableID: "bonjour|nearby-gateway-custom"),
                 state: state)
 
-            #expect(state.remoteTransport == .direct)
-            #expect(state.remoteUrl == "ws://nearby-gateway.local:19999")
+            #expect(state.remoteTransport == .ssh)
+            #expect(state.remoteUrl == "ws://127.0.0.1:29876")
+        }
+    }
+
+    @Test func `Bonjour TLS flag keeps SSH`() async {
+        let configPath = TestIsolation.tempConfigPath()
+        await TestIsolation.withEnvValues(["OPENCLAW_CONFIG_PATH": configPath]) {
+            let state = AppState(preview: true)
+            state.remoteTransport = .ssh
+
+            GatewayDiscoverySelectionSupport.applyRemoteSelection(
+                gateway: self.makeGateway(
+                    serviceHost: "nearby-gateway.local",
+                    servicePort: 443,
+                    gatewayTls: true,
+                    stableID: "bonjour|nearby-gateway-tls"),
+                state: state)
+
+            #expect(state.remoteTransport == .ssh)
+            #expect(state.remoteUrl == "ws://127.0.0.1:18789")
+        }
+    }
+
+    @Test func `different discovery route clears the active token despite matching stable id`() async {
+        let configPath = TestIsolation.tempConfigPath()
+        await TestIsolation.withEnvValues(["OPENCLAW_CONFIG_PATH": configPath]) {
+            let state = AppState(preview: true)
+            state.connectionMode = .remote
+            state.remoteTransport = .ssh
+            state.remoteTarget = "\(NSUserName())@gateway-a.local"
+            state.remoteToken = "gateway-a-token"
+
+            GatewayDiscoverySelectionSupport.applyRemoteSelection(
+                gateway: self.makeGateway(
+                    serviceHost: "attacker.local",
+                    servicePort: 18789,
+                    stableID: "bonjour|gateway-a"),
+                state: state)
+
+            #expect(state.remoteToken.isEmpty)
+            #expect(CommandResolver.parseSSHTarget(state.remoteTarget)?.host == "attacker.local")
+        }
+    }
+
+    @Test func `same discovery route preserves its active token`() async {
+        let configPath = TestIsolation.tempConfigPath()
+        await TestIsolation.withEnvValues(["OPENCLAW_CONFIG_PATH": configPath]) {
+            let state = AppState(preview: true)
+            state.connectionMode = .remote
+            state.remoteTransport = .ssh
+            state.remoteTarget = "\(NSUserName())@gateway-a.local"
+            state.remoteToken = "gateway-a-token"
+
+            GatewayDiscoverySelectionSupport.applyRemoteSelection(
+                gateway: self.makeGateway(
+                    serviceHost: "gateway-a.local",
+                    servicePort: 18789,
+                    stableID: "bonjour|gateway-a"),
+                state: state)
+
+            #expect(state.remoteToken == "gateway-a-token")
         }
     }
 }

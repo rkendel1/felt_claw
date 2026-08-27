@@ -994,23 +994,29 @@ extension GatewayEndpointStore {
                 ?? GatewayRemoteConfig.resolveUrlString(root: root)
                 ?? "",
             remoteTarget: sshRouteIdentity?.target ?? "")
+        let credentialsBlockedForDiscoveryRoute = isRemote &&
+            GatewayDiscoveryPreferences.requiresCredentialReauth(for: deviceAuthGatewayID)
+        // Ambient env credentials are process-wide, not proof for this newly
+        // selected Gateway. A discovery route always resolves auth from config.
+        let credentialEnv = isRemote && GatewayDiscoveryPreferences
+            .isDiscoveryCredentialRoute(deviceAuthGatewayID) ? [:] : env
 
         let source = SourceSnapshot(
             routingGeneration: app.generation,
             mode: SourceMode(mode),
-            token: mode == .unconfigured
+            token: mode == .unconfigured || credentialsBlockedForDiscoveryRoute
                 ? nil
                 : self.resolveGatewayToken(
                     isRemote: isRemote,
                     root: root,
-                    env: env,
+                    env: credentialEnv,
                     launchdSnapshot: launchdSnapshot),
-            password: mode == .unconfigured
+            password: mode == .unconfigured || credentialsBlockedForDiscoveryRoute
                 ? nil
                 : self.resolveGatewayPassword(
                     isRemote: isRemote,
                     root: root,
-                    env: env,
+                    env: credentialEnv,
                     launchdSnapshot: launchdSnapshot),
             deviceAuthGatewayID: deviceAuthGatewayID,
             localPort: self.resolveGatewayPort(root: root, env: env, profile: profile),

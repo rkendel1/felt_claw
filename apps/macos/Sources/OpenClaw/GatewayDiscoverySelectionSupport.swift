@@ -5,11 +5,13 @@ import OpenClawKit
 @MainActor
 enum GatewayDiscoverySelectionSupport {
     private static let defaultSshTunnelGatewayUrl = "ws://127.0.0.1:18789"
+    private static let tailscaleServeStableIDPrefix = "tailscale-serve|"
 
     static func applyRemoteSelection(
         gateway: GatewayDiscoveryModel.DiscoveredGateway,
         state: AppState)
     {
+        let previousRoute = Self.routeBinding(state: state)
         let preferredTransport = self.preferredTransport(
             for: gateway,
             current: state.remoteTransport)
@@ -23,6 +25,20 @@ enum GatewayDiscoverySelectionSupport {
             state.remoteUrl = self.sshTunnelGatewayUrl(current: state.remoteUrl)
         }
         state.remoteTarget = GatewayDiscoveryHelpers.sshTarget(for: gateway) ?? ""
+        guard let selectedRoute = Self.routeBinding(state: state), selectedRoute != previousRoute else { return }
+        // Bonjour can change endpoint data while keeping a copied stable id.
+        // Credentials belong to the prior route and cannot cross this boundary.
+        GatewayDiscoveryPreferences.setDiscoveryCredentialRouteContext(selectedRoute)
+        GatewayDiscoveryPreferences.requireCredentialReauth(for: selectedRoute)
+        state.clearRemoteCredentialsForDiscoverySelection()
+    }
+
+    private static func routeBinding(state: AppState) -> String? {
+        GatewayDiscoveryPreferences.routeBinding(
+            connectionMode: .remote,
+            remoteTransport: state.remoteTransport,
+            remoteURL: state.remoteUrl,
+            remoteTarget: state.remoteTarget)
     }
 
     private static func sshTunnelGatewayUrl(current: String) -> String {
@@ -46,23 +62,17 @@ enum GatewayDiscoverySelectionSupport {
         if self.shouldPreferDirectTransport(for: gateway) {
             return .direct
         }
-        return current
+        return .ssh
     }
 
     static func shouldPreferDirectTransport(
         for gateway: GatewayDiscoveryModel.DiscoveredGateway) -> Bool
     {
-        guard GatewayDiscoveryHelpers.directUrl(for: gateway) != nil else { return false }
-        if gateway.gatewayTls || gateway.gatewayDirectReachable {
-            return true
-        }
-
-        guard let host = GatewayDiscoveryHelpers.resolvedServiceHost(for: gateway)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        else {
-            return false
-        }
-        return host.hasSuffix(".ts.net")
+        // Bonjour TXT never decides routing. Only Tailscale Serve's dedicated
+        // discovery source can establish the secure direct-route contract.
+        guard gateway.stableID.hasPrefix(self.tailscaleServeStableIDPrefix),
+              let url = GatewayDiscoveryHelpers.directUrl(for: gateway)
+        else { return false }
+        return url.hasPrefix("wss://")
     }
 }
