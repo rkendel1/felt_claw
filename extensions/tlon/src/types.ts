@@ -9,6 +9,8 @@ import {
 } from "openclaw/plugin-sdk/ssrf-runtime";
 
 type TlonAccountConfig = {
+  /** Megabyte cap for media this channel accepts and delivers. */
+  mediaMaxMb?: number;
   name?: string;
   enabled?: boolean;
   ship?: string;
