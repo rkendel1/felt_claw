@@ -222,6 +222,9 @@ export function reserveActiveRunSlot(ownedRunId?: string): () => void {
   if (ownedRunId === undefined) {
     enforceActiveRunLimit();
   } else if (!activeRuns.delete(ownedRunId)) {
+    // Reached only when the expiry timer removed a run `wait` had already resolved,
+    // so this id is a genuine Code Mode run, never a caller-supplied shell session.
+    // Recovery guidance belongs at the entry point that accepts arbitrary ids.
     throw new ToolInputError("code mode run is unavailable or expired.");
   }
   // Resume transfers an existing slot without exposing a free capacity window
