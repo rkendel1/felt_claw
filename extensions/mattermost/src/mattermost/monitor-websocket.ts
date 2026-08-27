@@ -57,6 +57,9 @@ export type MattermostWebSocketFactory = (
 const MATTERMOST_WEBSOCKET_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 // A TCP peer can accept without completing the HTTP upgrade; ws has no default deadline.
 const MATTERMOST_WEBSOCKET_HANDSHAKE_TIMEOUT_MS = 30_000;
+// After the challenge the server contract is reply-OK or close; this bounds a
+// peer that does neither so the channel cannot sit unauthenticated forever.
+const MATTERMOST_WEBSOCKET_AUTH_TIMEOUT_MS = 30_000;
 const MattermostEventPayloadSchema = z.object({
   event: z.string().optional(),
   status: z.string().optional(),
@@ -104,6 +107,20 @@ class WebSocketClosedBeforeOpenError extends Error {
   }
 }
 
+class WebSocketClosedBeforeAuthenticationError extends Error {
+  constructor(
+    public readonly code: number,
+    public readonly reason?: string,
+  ) {
+    // A rejected token and a transient drop (server restart, proxy reset) close
+    // with the same pre-auth shape; the message must not assert a single cause.
+    super(
+      `websocket closed before authentication completed (code ${code}) — either the bot token was rejected or the connection dropped (server restart, proxy reset); check the Mattermost bot token if this repeats`,
+    );
+    this.name = "WebSocketClosedBeforeAuthenticationError";
+  }
+}
+
 type CreateMattermostConnectOnceOpts = {
   wsUrl: string;
   botToken: string;
@@ -125,6 +142,7 @@ type CreateMattermostConnectOnceOpts = {
   healthCheckIntervalMs?: number;
   pingIntervalMs?: number;
   pongTimeoutMs?: number;
+  authTimeoutMs?: number;
 };
 
 const defaultMattermostWebSocketFactory: MattermostWebSocketFactory = (url, options) => {
@@ -142,6 +160,7 @@ export function createMattermostConnectOnce(
   const healthCheckIntervalMs = opts.healthCheckIntervalMs ?? 30_000;
   const pingIntervalMs = opts.pingIntervalMs ?? 30_000;
   const pongTimeoutMs = opts.pongTimeoutMs ?? 10_000;
+  const authTimeoutMs = opts.authTimeoutMs ?? MATTERMOST_WEBSOCKET_AUTH_TIMEOUT_MS;
   return async () => {
     const flowId = randomUUID();
     const ws = webSocketFactory(opts.wsUrl, {
@@ -155,6 +174,7 @@ export function createMattermostConnectOnce(
     try {
       return await new Promise<void>((resolve, reject) => {
         let opened = false;
+        let authenticated = false;
         let settled = false;
         let healthCheckEnabled = getBotUpdateAt != null;
         let healthCheckInFlight = false;
@@ -164,11 +184,16 @@ export function createMattermostConnectOnce(
         let protocolPongTimer: ReturnType<typeof setTimeout> | undefined;
         let initialUpdateAt: number | undefined;
         let authenticationSeq: number | undefined;
+        let authTimer: ReturnType<typeof setTimeout> | undefined;
 
         const clearTimers = () => {
           if (healthCheckTimer !== undefined) {
             clearTimeout(healthCheckTimer);
             healthCheckTimer = undefined;
+          }
+          if (authTimer !== undefined) {
+            clearTimeout(authTimer);
+            authTimer = undefined;
           }
           if (protocolPingTimer !== undefined) {
             clearTimeout(protocolPingTimer);
@@ -315,6 +340,15 @@ export function createMattermostConnectOnce(
             meta: { subsystem: "mattermost-websocket", eventType: "authentication_challenge" },
           });
           ws.send(authPayload);
+          authTimer = setTimeout(() => {
+            authTimer = undefined;
+            if (settled) {
+              return;
+            }
+            opts.runtime.error?.("mattermost websocket authentication timed out — reconnecting");
+            stopHealthChecks();
+            ws.terminate();
+          }, authTimeoutMs);
           scheduleProtocolPing();
 
           // Periodically check if the bot account was modified (e.g. disable/enable).
@@ -351,6 +385,11 @@ export function createMattermostConnectOnce(
           }
 
           if (payload.status === "OK" && payload.seq_reply === authenticationSeq) {
+            authenticated = true;
+            if (authTimer !== undefined) {
+              clearTimeout(authTimer);
+              authTimer = undefined;
+            }
             opts.statusSink?.(channelReadyPatch());
             return;
           }
@@ -405,8 +444,16 @@ export function createMattermostConnectOnce(
               error: message || undefined,
             },
           });
-          if (opened) {
+          if (opened && authenticated) {
             resolveOnce();
+            return;
+          }
+          if (opened) {
+            // Mattermost answers a failed authentication_challenge by closing the
+            // socket with no challenge reply (server platform/websocket_router.go),
+            // so an unauthenticated close is a failed attempt: rejecting routes it
+            // through reconnect backoff and the visible connection-failed error.
+            rejectOnce(new WebSocketClosedBeforeAuthenticationError(code, message || undefined));
             return;
           }
           rejectOnce(new WebSocketClosedBeforeOpenError(code, message || undefined));
