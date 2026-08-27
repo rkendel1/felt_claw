@@ -150,17 +150,60 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
         }
       : undefined;
 
+  // One read receipt per transport message id: the receive-time accepted path
+  // fires it, and later redeliveries (pending or completed verdicts) must not
+  // re-send it. Successful receipts and in-flight claims are tracked
+  // separately: a claim is only reserved while the markRead call is running
+  // and is released when it rejects or times out, so a later same-process
+  // redelivery can retry a lost receipt instead of being suppressed forever.
+  // The success memo is bounded like the prepared-inbound map; in-flight
+  // claims are transient and clear as soon as their call settles.
+  const READ_RECEIPT_MEMO_MAX = 1000;
+  const readReceiptsSent = new Set<string>();
+  const readReceiptsInFlight = new Set<string>();
+  const buildReadReceiptDedupeKey = (target: WhatsAppReadReceiptTarget): string =>
+    createHash("sha256").update(`${target.remoteJid}\n${target.id}`).digest("hex");
+
   const maybeMarkInboundAsRead = async (target: WhatsAppReadReceiptTarget | undefined) => {
     if (!target || options.sendReadReceipts === false) {
       return;
     }
+    const dedupeKey = buildReadReceiptDedupeKey(target);
+    if (readReceiptsSent.has(dedupeKey)) {
+      logWhatsAppVerbose(
+        options.verbose,
+        `Skipping read receipt for already-acknowledged message ${target.id}`,
+      );
+      return;
+    }
+    if (readReceiptsInFlight.has(dedupeKey)) {
+      // A concurrent duplicate delivery is already acknowledging this
+      // message; it must not double-fire.
+      logWhatsAppVerbose(
+        options.verbose,
+        `Skipping read receipt for in-flight acknowledgement of message ${target.id}`,
+      );
+      return;
+    }
+    if (readReceiptsSent.size >= READ_RECEIPT_MEMO_MAX) {
+      const oldest = readReceiptsSent.keys().next().value;
+      if (oldest !== undefined) {
+        readReceiptsSent.delete(oldest);
+      }
+    }
+    readReceiptsInFlight.add(dedupeKey);
     const { id, remoteJid, participant } = target;
     try {
       await socketSession.markRead(target);
+      // Record success only after the call resolves: a rejected or timed-out
+      // attempt releases its reservation below and stays retryable.
+      readReceiptsSent.add(dedupeKey);
       const suffix = participant ? ` (participant ${participant})` : "";
       logWhatsAppVerbose(options.verbose, `Marked message ${id} as read for ${remoteJid}${suffix}`);
     } catch (err) {
       logWhatsAppVerbose(options.verbose, `Failed to mark message ${id} read: ${String(err)}`);
+    } finally {
+      readReceiptsInFlight.delete(dedupeKey);
     }
   };
 
@@ -188,7 +231,6 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
     debounceMs: options.debounceMs,
     onMessage: options.onMessage,
     shouldDebounce: options.shouldDebounce,
-    markRead: maybeMarkInboundAsRead,
     onPendingWorkChanged: publishPendingWorkState,
     onError: (error) => {
       inboundLogger.error({ error: String(error) }, "failed handling inbound web message");
@@ -223,7 +265,6 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
     inbound: WhatsAppNormalizedInboundMessage,
     enriched: WhatsAppEnrichedInboundMessage,
     durable: {
-      readReceipt?: WhatsAppReadReceiptTarget;
       receiveOrder?: number;
       turnAdoptionLifecycle?: WhatsAppIngressLifecycle;
     },
@@ -378,7 +419,6 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
         : undefined,
       group,
       turnAdoptionLifecycle: durable.turnAdoptionLifecycle,
-      readReceipt: durable.readReceipt,
       receiveOrder: durable.receiveOrder,
     };
     if (inboundMessage.event.id) {
@@ -441,10 +481,7 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
     ) {
       return "completed";
     }
-    const readReceipt = buildReadReceiptTarget(inbound);
-    const deliveryReadReceipt = inbound.access.isSelfChat ? undefined : readReceipt;
     if (context.skipStaleAppend === true) {
-      await maybeMarkNonSelfChatReadReceipt(inbound, readReceipt);
       return "completed";
     }
 
@@ -455,13 +492,11 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
       logVerbose: (message) => logWhatsAppVerbose(options.verbose, message),
     });
     if (!enriched) {
-      await maybeMarkNonSelfChatReadReceipt(inbound, deliveryReadReceipt);
       return "completed";
     }
 
     recordAcceptedInboundActivity(options.accountId);
     await enqueueInboundMessage(msg, inbound, enriched, {
-      readReceipt: deliveryReadReceipt,
       receiveOrder: context.receiveOrder ?? context.receivedAt,
       turnAdoptionLifecycle: lifecycle,
     });
@@ -577,13 +612,27 @@ export function createWhatsAppMessageDeliveryCoordinator(options: WhatsAppMessag
         if (skipRecentOutboundEcho) {
           finishPreparation(null);
         } else {
+          let acceptedInbound: PreparedInbound | null | undefined;
           try {
-            finishPreparation(await normalizeInboundMessage(msg), true);
+            acceptedInbound = await normalizeInboundMessage(msg);
+            // Publish the prepared identity first so the durable drain never
+            // waits on a stalled receipt ack, then fire the read receipt.
+            finishPreparation(acceptedInbound, true);
           } catch (error) {
             finishPreparation(undefined);
+            acceptedInbound = undefined;
             inboundLogger.warn(
               { error: formatError(error) },
               "failed preparing WhatsApp inbound identity; durable drain will normalize again",
+            );
+          }
+          if (acceptedInbound) {
+            // Read receipts (blue ticks) fire at receive time: the sender sees
+            // the message was read as soon as the gateway ingests it, before
+            // the agent turn starts (issue #128875).
+            await maybeMarkNonSelfChatReadReceipt(
+              acceptedInbound,
+              buildReadReceiptTarget(acceptedInbound),
             );
           }
         }

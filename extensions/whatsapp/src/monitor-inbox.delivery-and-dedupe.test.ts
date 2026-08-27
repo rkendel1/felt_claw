@@ -79,17 +79,22 @@ describe("web monitor inbox delivery and dedupe", () => {
     await listener.close();
   });
 
-  it("delivery coordinator delays read receipts until inbound handlers complete", async () => {
-    let finishMessage: (() => void) | undefined;
+  it("delivery coordinator sends read receipts when the message is received, not after the agent turn", async () => {
+    let releaseHandler: (() => void) | undefined;
     const handlerGate = new Promise<void>((resolve) => {
-      finishMessage = resolve;
+      releaseHandler = resolve;
+    });
+    let markHandlerFinished: (() => void) | undefined;
+    const handlerFinished = new Promise<void>((resolve) => {
+      markHandlerFinished = resolve;
     });
     const onMessage = vi.fn(async () => {
       await handlerGate;
+      markHandlerFinished?.();
     });
 
     const { listener, sock } = await startInboxMonitor(onMessage as InboxOnMessage);
-    const messageId = nextMessageId("delayed-read");
+    const messageId = nextMessageId("immediate-read");
 
     sock.ev.emit(
       "messages.upsert",
@@ -103,18 +108,23 @@ describe("web monitor inbox delivery and dedupe", () => {
     );
     await waitForMessageCalls(onMessage, 1);
 
-    expect(sock.readMessages).not.toHaveBeenCalled();
-    finishMessage?.();
-    await vi.waitFor(() => {
-      expect(sock.readMessages).toHaveBeenCalledWith([
-        {
-          remoteJid: "999@s.whatsapp.net",
-          id: messageId,
-          participant: undefined,
-          fromMe: false,
-        },
-      ]);
-    });
+    // The read receipt (blue tick) must already be on the wire while the
+    // agent turn is still running — the handler gate is still closed.
+    expect(sock.readMessages).toHaveBeenCalledWith([
+      {
+        remoteJid: "999@s.whatsapp.net",
+        id: messageId,
+        participant: undefined,
+        fromMe: false,
+      },
+    ]);
+
+    releaseHandler?.();
+    await handlerFinished;
+    await settleInboundWork();
+
+    // Completing the turn must not send a second receipt.
+    expect(sock.readMessages).toHaveBeenCalledTimes(1);
 
     await listener.close();
   });
@@ -213,14 +223,19 @@ describe("web monitor inbox delivery and dedupe", () => {
     sock.ev.emit("messages.upsert", upsert);
     await settleInboundWork();
     expect(onMessage).toHaveBeenCalledTimes(1);
+    // The pending redelivery must not re-send the receive-time receipt.
+    expect(sock.readMessages).toHaveBeenCalledTimes(1);
 
     finishMessage?.();
     await listener.close();
   });
 
-  it("delivery coordinator does not redispatch a completed transport-key duplicate", async () => {
+  it("delivery coordinator does not re-send the read receipt for a completed transport-key duplicate", async () => {
     const onMessage = vi.fn(async () => undefined);
-    const { listener, sock } = await startInboxMonitor(onMessage as InboxOnMessage);
+    const pendingWork = vi.fn<(count: number, at?: number) => void>();
+    const { listener, sock } = await startInboxMonitor(onMessage as InboxOnMessage, {
+      onPendingWorkChanged: pendingWork,
+    });
     const upsert = buildNotifyMessageUpsert({
       id: nextMessageId("durable-completed"),
       remoteJid: "999@s.whatsapp.net",
@@ -232,13 +247,117 @@ describe("web monitor inbox delivery and dedupe", () => {
     sock.ev.emit("messages.upsert", upsert);
     await waitForMessageCalls(onMessage, 1);
     await vi.waitFor(() => expect(sock.readMessages).toHaveBeenCalledTimes(1));
-    sock.readMessages.mockClear();
+
+    // Redelivery of the completed transport key must not send a second
+    // receipt: the receive-time receipt already fired on acceptance.
+    const settledBefore = pendingWork.mock.calls.length;
+    sock.ev.emit("messages.upsert", upsert);
+    await vi.waitFor(() => {
+      expect(pendingWork.mock.calls.length).toBeGreaterThan(settledBefore);
+      expect(pendingWork.mock.calls.at(-1)?.[0]).toBe(0);
+    });
+
+    expect(sock.readMessages).toHaveBeenCalledTimes(1);
+    expect(onMessage).toHaveBeenCalledTimes(1);
+    await listener.close();
+  });
+
+  it("delivery coordinator retries a rejected read receipt when the message is redelivered", async () => {
+    const onMessage = vi.fn(async () => undefined);
+    const { listener, sock } = await startInboxMonitor(onMessage as InboxOnMessage);
+    const messageId = nextMessageId("receipt-rejection-retry");
+    const upsert = buildNotifyMessageUpsert({
+      id: messageId,
+      remoteJid: "999@s.whatsapp.net",
+      text: "ping",
+      timestamp: 1_700_000_000,
+      pushName: "Tester",
+    });
+
+    // The receive-time acknowledgement fails on the socket; the failed
+    // attempt must release its reservation instead of claiming the receipt
+    // permanently.
+    sock.readMessages.mockRejectedValueOnce(new Error("connection closed"));
 
     sock.ev.emit("messages.upsert", upsert);
+    await waitForMessageCalls(onMessage, 1);
     await vi.waitFor(() => expect(sock.readMessages).toHaveBeenCalledTimes(1));
+
+    // A same-process redelivery of the completed transport key retries the
+    // missing receipt.
+    sock.ev.emit("messages.upsert", upsert);
+    await vi.waitFor(() => expect(sock.readMessages).toHaveBeenCalledTimes(2));
+
+    // The message itself stays deduped; only the receipt is retried.
+    expect(onMessage).toHaveBeenCalledTimes(1);
+    await listener.close();
+  });
+
+  it("delivery coordinator retries a timed-out read receipt when the message is redelivered", async () => {
+    const onMessage = vi.fn(async () => undefined);
+    const { listener, sock } = await startInboxMonitor(onMessage as InboxOnMessage, {
+      socketTiming: {
+        keepAliveIntervalMs: 25_000,
+        connectTimeoutMs: 60_000,
+        defaultQueryTimeoutMs: 100,
+      },
+    });
+    const messageId = nextMessageId("receipt-timeout-retry");
+    const upsert = buildNotifyMessageUpsert({
+      id: messageId,
+      remoteJid: "999@s.whatsapp.net",
+      text: "ping",
+      timestamp: 1_700_000_000,
+      pushName: "Tester",
+    });
+
+    // The receive-time acknowledgement stalls on the socket and trips the
+    // owned operation timeout.
+    sock.readMessages.mockImplementationOnce(() => new Promise<never>(() => {}));
+
+    sock.ev.emit("messages.upsert", upsert);
+    await waitForMessageCalls(onMessage, 1);
+    await vi.waitFor(() => expect(sock.readMessages).toHaveBeenCalledTimes(1));
+    // Let the operation timeout fire and release the in-flight reservation.
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 300);
+    });
+
+    // A same-process redelivery of the completed transport key retries the
+    // missing receipt.
+    sock.ev.emit("messages.upsert", upsert);
+    await vi.waitFor(() => expect(sock.readMessages).toHaveBeenCalledTimes(2));
 
     expect(onMessage).toHaveBeenCalledTimes(1);
     await listener.close();
+  });
+
+  it("delivery coordinator acknowledges a completed duplicate replayed after restart once", async () => {
+    const onMessage = vi.fn(async () => undefined);
+    const first = await startInboxMonitor(onMessage as InboxOnMessage);
+    const sock = first.sock;
+    const upsert = buildNotifyMessageUpsert({
+      id: nextMessageId("durable-replay"),
+      remoteJid: "999@s.whatsapp.net",
+      text: "ping",
+      timestamp: 1_700_000_000,
+      pushName: "Tester",
+    });
+
+    sock.ev.emit("messages.upsert", upsert);
+    await waitForMessageCalls(onMessage, 1);
+    await vi.waitFor(() => expect(sock.readMessages).toHaveBeenCalledTimes(1));
+    await first.listener.close();
+
+    // A fresh coordinator (simulated process restart) has no in-memory receipt
+    // memo; the completed replay redelivery still acknowledges the message once.
+    const replayedOnMessage = vi.fn(async () => undefined);
+    const replay = await startInboxMonitor(replayedOnMessage as InboxOnMessage);
+    replay.sock.ev.emit("messages.upsert", upsert);
+    await vi.waitFor(() => expect(sock.readMessages).toHaveBeenCalledTimes(2));
+    await settleInboundWork();
+    expect(replayedOnMessage).not.toHaveBeenCalled();
+    await replay.listener.close();
   });
 
   it("delivery coordinator lets a later same-key flush steer during an active turn", async () => {
@@ -630,6 +749,12 @@ describe("web monitor inbox delivery and dedupe", () => {
       expect(sock.readMessages).toHaveBeenCalledTimes(1);
     });
 
+    sock.ev.emit("messages.upsert", upsert);
+    await waitForMessageCalls(onMessage, 2);
+    await settleInboundWork();
+    // Redelivery of the same message must not re-send the receipt.
+    expect(sock.readMessages).toHaveBeenCalledTimes(1);
+
     await listener.close();
   });
 
@@ -658,6 +783,12 @@ describe("web monitor inbox delivery and dedupe", () => {
     await vi.waitFor(() => {
       expect(sock.readMessages).toHaveBeenCalledTimes(1);
     });
+
+    sock.ev.emit("messages.upsert", upsert);
+    await waitForMessageCalls(onMessage, 2);
+    await settleInboundWork();
+    // Redelivery of the same message must not re-send the receipt.
+    expect(sock.readMessages).toHaveBeenCalledTimes(1);
 
     await listener.close();
   });
