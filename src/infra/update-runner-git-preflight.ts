@@ -114,6 +114,39 @@ function resolvePreflightWorktreeDir(preflightRoot: string) {
   return path.join(preflightRoot, PREFLIGHT_WORKTREE_DIRNAME);
 }
 
+async function hashPreflightPatchFiles(hash: ReturnType<typeof createHash>, worktreeDir: string) {
+  const visit = async (relativeDir: string): Promise<void> => {
+    const absoluteDir = path.join(worktreeDir, relativeDir);
+    let entries;
+    try {
+      entries = await fs.readdir(absoluteDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    for (const entry of entries.toSorted((left, right) => left.name.localeCompare(right.name))) {
+      const relativePath = path.join(relativeDir, entry.name);
+      if (entry.isDirectory()) {
+        await visit(relativePath);
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      const contents = await fs.readFile(path.join(worktreeDir, relativePath));
+      hash
+        .update(relativePath.split(path.sep).join("/"))
+        .update("\0")
+        .update(contents)
+        .update("\0");
+    }
+  };
+
+  await visit("patches");
+}
+
 async function resolvePreflightDependencyFingerprint(
   worktreeDir: string,
   manager: string,
@@ -143,6 +176,7 @@ async function resolvePreflightDependencyFingerprint(
         }
       }
     }
+    await hashPreflightPatchFiles(hash, worktreeDir);
     return hash.digest("hex");
   } catch {
     // The fingerprint is an optimization only. If it cannot be computed,
