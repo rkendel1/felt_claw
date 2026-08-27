@@ -3,6 +3,7 @@
  */
 import { finiteSecondsToTimerSafeMilliseconds } from "@openclaw/normalization-core/number-coercion";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { isRuntimeCompactionDelegate } from "../../context-engine/delegate.js";
 import type { CompactResult, ContextEngine } from "../../context-engine/types.js";
 import { createAbortError } from "../../infra/abort-signal.js";
 import { runAbortableTimeout } from "../../node-host/with-timeout.js";
@@ -26,7 +27,7 @@ export function resolveCompactionTimeoutMs(cfg?: OpenClawConfig): number {
 }
 
 export async function compactWithSafetyTimeout<T>(
-  compact: (abortSignal?: AbortSignal) => Promise<T>,
+  compact: (abortSignal: AbortSignal | undefined, resetTimeout: () => void) => Promise<T>,
   timeoutMs: number = EMBEDDED_COMPACTION_TIMEOUT_MS,
   opts?: {
     abortSignal?: AbortSignal;
@@ -48,7 +49,7 @@ export async function compactWithSafetyTimeout<T>(
   };
 
   return await runAbortableTimeout(
-    async (timeoutSignal) => {
+    async (timeoutSignal, resetTimeout) => {
       let timeoutListener: (() => void) | undefined;
       let externalAbortListener: (() => void) | undefined;
       let externalAbortPromise: Promise<never> | undefined;
@@ -80,7 +81,7 @@ export async function compactWithSafetyTimeout<T>(
       }
 
       try {
-        const compactPromise = compact(composedAbortSignal);
+        const compactPromise = compact(composedAbortSignal, resetTimeout);
         if (externalAbortPromise) {
           return await Promise.race([compactPromise, externalAbortPromise]);
         }
@@ -103,8 +104,7 @@ export async function compactWithSafetyTimeout<T>(
 type ContextEngineCompactParams = Parameters<ContextEngine["compact"]>[0];
 
 /**
- * Invoke a plugin-owned {@link ContextEngine.compact} bounded by the same
- * finite safety timeout that protects native runtime compaction.
+ * Invoke {@link ContextEngine.compact} at its timeout ownership boundary.
  *
  * Plugin context engines that advertise `ownsCompaction` previously had their
  * `compact()` awaited with no timeout, no watchdog, and no abort signal — a
@@ -119,15 +119,20 @@ type ContextEngineCompactParams = Parameters<ContextEngine["compact"]>[0];
  *    `compact()` params (so cooperating engines can cancel their own in-flight
  *    work).
  *
- * Callers keep their existing try/catch — a timeout or abort surfaces as a
- * thrown error, never a silent hang.
+ * The canonical built-in delegate calls the native runtime directly because
+ * that runtime owns its own progress-aware watchdog. Every other engine stays
+ * host-bounded, including wrappers that do not advertise `ownsCompaction`, so
+ * an incomplete or hung implementation cannot silently disable the timeout.
  */
 export function compactContextEngineWithSafetyTimeout(
-  contextEngine: Pick<ContextEngine, "compact">,
+  contextEngine: Pick<ContextEngine, "compact" | "info">,
   params: ContextEngineCompactParams,
   timeoutMs: number = EMBEDDED_COMPACTION_TIMEOUT_MS,
   abortSignal?: AbortSignal,
 ): Promise<CompactResult> {
+  if (isRuntimeCompactionDelegate(contextEngine.compact)) {
+    return contextEngine.compact(abortSignal ? { ...params, abortSignal } : params);
+  }
   return compactWithSafetyTimeout(
     (compactAbortSignal) =>
       contextEngine.compact(

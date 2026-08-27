@@ -1,5 +1,7 @@
 // Covers safety timeouts around embedded-agent compaction calls.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isRuntimeCompactionDelegate } from "../context-engine/delegate.js";
+import { LegacyContextEngine } from "../context-engine/legacy.js";
 import type { CompactResult, ContextEngine } from "../context-engine/types.js";
 import {
   compactContextEngineWithSafetyTimeout,
@@ -42,6 +44,26 @@ describe("compactWithSafetyTimeout", () => {
     );
 
     await vi.advanceTimersByTimeAsync(10);
+    await expect(compactPromise).resolves.toBe("ok");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("refreshes the safety window when serial compaction starts another model request", async () => {
+    vi.useFakeTimers();
+    const compactPromise = compactWithSafetyTimeout(async (_signal, resetTimeout) => {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      resetTimeout();
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      return "ok";
+    }, 30);
+
+    await vi.advanceTimersByTimeAsync(20);
+    await vi.advanceTimersByTimeAsync(20);
+
     await expect(compactPromise).resolves.toBe("ok");
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -186,6 +208,13 @@ describe("compactContextEngineWithSafetyTimeout", () => {
     tokenBudget: 100_000,
     force: true,
   };
+  const makeEngine = (
+    compact: CompactFn,
+    ownsCompaction = true,
+  ): Pick<ContextEngine, "compact" | "info"> => ({
+    compact,
+    info: { id: "test", name: "Test", ownsCompaction },
+  });
 
   beforeEach(() => {
     vi.useRealTimers();
@@ -201,7 +230,7 @@ describe("compactContextEngineWithSafetyTimeout", () => {
     vi.useFakeTimers();
     const compact = vi.fn<CompactFn>(() => new Promise<CompactResult>(() => {}));
 
-    const pending = compactContextEngineWithSafetyTimeout({ compact }, baseParams, 30);
+    const pending = compactContextEngineWithSafetyTimeout(makeEngine(compact), baseParams, 30);
     const assertion = expect(pending).rejects.toThrow("Compaction timed out");
 
     await vi.advanceTimersByTimeAsync(30);
@@ -217,9 +246,34 @@ describe("compactContextEngineWithSafetyTimeout", () => {
     };
     const compact = vi.fn<CompactFn>(async () => result);
 
-    await expect(compactContextEngineWithSafetyTimeout({ compact }, baseParams, 30)).resolves.toBe(
-      result,
+    await expect(
+      compactContextEngineWithSafetyTimeout(makeEngine(compact), baseParams, 30),
+    ).resolves.toBe(result);
+  });
+
+  it("keeps a non-owning custom engine bounded", async () => {
+    vi.useFakeTimers();
+    const compact = vi.fn<CompactFn>(() => new Promise<CompactResult>(() => {}));
+
+    const pending = compactContextEngineWithSafetyTimeout(
+      makeEngine(compact, false),
+      baseParams,
+      30,
     );
+    const assertion = expect(pending).rejects.toThrow("Compaction timed out");
+
+    await vi.advanceTimersByTimeAsync(30);
+    await assertion;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("recognizes only the canonical built-in runtime delegate", () => {
+    const engine = new LegacyContextEngine();
+    const wrapped = async (params: Parameters<ContextEngine["compact"]>[0]) =>
+      engine.compact(params);
+
+    expect(isRuntimeCompactionDelegate(engine.compact)).toBe(true);
+    expect(isRuntimeCompactionDelegate(wrapped)).toBe(false);
   });
 
   it("threads a signal that follows the run abort signal into the plugin compact() params", async () => {
@@ -235,7 +289,7 @@ describe("compactContextEngineWithSafetyTimeout", () => {
     });
 
     const pending = compactContextEngineWithSafetyTimeout(
-      { compact },
+      makeEngine(compact),
       baseParams,
       30,
       controller.signal,
@@ -263,7 +317,7 @@ describe("compactContextEngineWithSafetyTimeout", () => {
       return new Promise<CompactResult>(() => {});
     });
 
-    const pending = compactContextEngineWithSafetyTimeout({ compact }, baseParams, 30);
+    const pending = compactContextEngineWithSafetyTimeout(makeEngine(compact), baseParams, 30);
     const assertion = expect(pending).rejects.toThrow("Compaction timed out");
 
     expect(compactAbortSignal).toBeInstanceOf(AbortSignal);
@@ -284,7 +338,7 @@ describe("compactContextEngineWithSafetyTimeout", () => {
     const compact = vi.fn<CompactFn>(() => new Promise<CompactResult>(() => {}));
 
     const pending = compactContextEngineWithSafetyTimeout(
-      { compact },
+      makeEngine(compact),
       baseParams,
       EMBEDDED_COMPACTION_TIMEOUT_MS,
       controller.signal,
@@ -302,8 +356,8 @@ describe("compactContextEngineWithSafetyTimeout", () => {
       throw error;
     });
 
-    await expect(compactContextEngineWithSafetyTimeout({ compact }, baseParams, 30)).rejects.toBe(
-      error,
-    );
+    await expect(
+      compactContextEngineWithSafetyTimeout(makeEngine(compact), baseParams, 30),
+    ).rejects.toBe(error);
   });
 });
