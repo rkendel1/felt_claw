@@ -8,6 +8,7 @@ import {
   readRequestBodyWithLimit,
   requestBodyErrorToText,
 } from "openclaw/plugin-sdk/webhook-request-guards";
+import { readWebhookBodyForResponse } from "openclaw/plugin-sdk/webhook-request-release";
 import { parseLineWebhookBody, validateLineSignature } from "./webhook-utils.js";
 
 const LINE_WEBHOOK_MAX_BODY_BYTES = 1024 * 1024;
@@ -18,14 +19,23 @@ export async function readLineWebhookRequestBody(
   req: IncomingMessage,
   maxBytes = LINE_WEBHOOK_MAX_BODY_BYTES,
   timeoutMs = LINE_WEBHOOK_PREAUTH_BODY_TIMEOUT_MS,
+  res?: ServerResponse,
 ): Promise<string> {
-  return await readRequestBodyWithLimit(req, {
-    maxBytes,
-    timeoutMs,
-  });
+  // Without a response there is nothing to answer with, so the generic reader's
+  // destroying behavior stays correct. With one, hand it over so an over-limit or slow
+  // webhook is answered with the 413/408 below and only then closed; destroying first
+  // takes the socket down and LINE sees a bare connection reset.
+  return res
+    ? await readWebhookBodyForResponse({ req, res, maxBytes, timeoutMs })
+    : await readRequestBodyWithLimit(req, { maxBytes, timeoutMs });
 }
 
-type ReadBodyFn = (req: IncomingMessage, maxBytes: number, timeoutMs?: number) => Promise<string>;
+type ReadBodyFn = (
+  req: IncomingMessage,
+  maxBytes: number,
+  timeoutMs?: number,
+  res?: ServerResponse,
+) => Promise<string>;
 
 export function createLineNodeWebhookHandler(params: {
   channelSecret: string;
@@ -80,6 +90,7 @@ export function createLineNodeWebhookHandler(params: {
         req,
         Math.min(maxBodyBytes, LINE_WEBHOOK_PREAUTH_MAX_BODY_BYTES),
         LINE_WEBHOOK_PREAUTH_BODY_TIMEOUT_MS,
+        res,
       );
 
       if (!validateLineSignature(rawBody, signature, params.channelSecret)) {

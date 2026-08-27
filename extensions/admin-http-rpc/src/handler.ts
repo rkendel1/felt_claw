@@ -10,6 +10,7 @@ import {
   readJsonBodyWithLimit,
   WEBHOOK_BODY_READ_DEFAULTS,
 } from "openclaw/plugin-sdk/webhook-request-guards";
+import { closeRequestAfterResponse } from "openclaw/plugin-sdk/webhook-request-release";
 import { isAdminHttpRpcAllowedMethod, listAdminHttpRpcAllowedMethods } from "./methods.js";
 
 const ErrorCodes = {
@@ -133,21 +134,6 @@ async function readAdminJsonBody(req: IncomingMessage): Promise<ReadJsonBodyResu
     message: body.error,
     closeAfterResponse: body.code !== "CONNECTION_CLOSED",
   };
-}
-
-function closeRequestAfterResponse(req: IncomingMessage, res: ServerResponse): void {
-  const once = (res as { once?: ServerResponse["once"] }).once;
-  if (typeof once !== "function") {
-    return;
-  }
-  res.setHeader("Connection", "close");
-  once.call(res, "finish", () => {
-    // Timeout/size failures must flush JSON first; destroying before finish drops
-    // the HTTP response on real partial-body sockets.
-    if (!req.destroyed) {
-      req.destroy();
-    }
-  });
 }
 
 function readRpcRequestBody(body: unknown):

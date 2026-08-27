@@ -371,6 +371,7 @@ export async function monitorLineProvider(
             req,
             LINE_WEBHOOK_PREAUTH_MAX_BODY_BYTES,
             LINE_WEBHOOK_PREAUTH_BODY_TIMEOUT_MS,
+            res,
           );
           const match = resolveSingleWebhookTarget(targets, (target) =>
             validateLineSignature(rawBody, signature, target.channelSecret),

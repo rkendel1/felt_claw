@@ -6,6 +6,7 @@ import {
   readRequestBodyWithLimit,
   requestBodyErrorToText,
 } from "openclaw/plugin-sdk/webhook-ingress";
+import { readWebhookBodyForResponse } from "openclaw/plugin-sdk/webhook-request-release";
 import { z } from "zod";
 import { normalizeAccountId, resolveQaBusPollStartCursor } from "./bus-queries.js";
 import type { QaBusState } from "./bus-state.js";
@@ -181,13 +182,22 @@ export function isQaMalformedJsonBodyError(error: unknown): error is Error {
 
 export async function readQaJsonBody(
   req: IncomingMessage,
-  options?: { maxBytes?: number },
+  options?: { maxBytes?: number; res?: ServerResponse },
 ): Promise<unknown> {
+  // With a response in hand the limit rejection below can be flushed before the socket
+  // closes; without one the generic reader's destroying behavior stays correct.
   const text = (
-    await readRequestBodyWithLimit(req, {
-      maxBytes: options?.maxBytes ?? QA_HTTP_JSON_MAX_BODY_BYTES,
-      timeoutMs: QA_HTTP_JSON_BODY_TIMEOUT_MS,
-    })
+    await (options?.res
+      ? readWebhookBodyForResponse({
+          req,
+          res: options.res,
+          maxBytes: options?.maxBytes ?? QA_HTTP_JSON_MAX_BODY_BYTES,
+          timeoutMs: QA_HTTP_JSON_BODY_TIMEOUT_MS,
+        })
+      : readRequestBodyWithLimit(req, {
+          maxBytes: options?.maxBytes ?? QA_HTTP_JSON_MAX_BODY_BYTES,
+          timeoutMs: QA_HTTP_JSON_BODY_TIMEOUT_MS,
+        }))
   ).trim();
   if (!text) {
     return {};
@@ -349,12 +359,12 @@ export async function handleQaBusRequest(params: {
   }
 
   try {
-    const body = (await readQaJsonBody(
-      params.req,
-      url.pathname === "/v1/inbound/message" || url.pathname === "/v1/outbound/message"
+    const body = (await readQaJsonBody(params.req, {
+      res: params.res,
+      ...(url.pathname === "/v1/inbound/message" || url.pathname === "/v1/outbound/message"
         ? { maxBytes: QA_HTTP_MEDIA_JSON_MAX_BODY_BYTES }
-        : undefined,
-    )) as Record<string, unknown>;
+        : {}),
+    })) as Record<string, unknown>;
     switch (url.pathname) {
       case "/v1/reset":
         params.state.reset();
