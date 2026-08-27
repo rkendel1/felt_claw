@@ -239,11 +239,13 @@ describe("runIsolatedCompletion", () => {
 
     await runIsolatedCompletion({
       ...request(),
-      streamParams: { maxTokens: 4_096, temperature: 0.2 },
+      streamParams: { maxTokens: 4_096, temperature: 0.2, reasoningTagMode: "strict" },
     });
 
     expect(runIsolatedCompletionV2).toHaveBeenCalledWith(
-      expect.objectContaining({ streamParams: { maxTokens: 1_024, temperature: 0.2 } }),
+      expect.objectContaining({
+        streamParams: { maxTokens: 1_024, temperature: 0.2, reasoningTagMode: "strict" },
+      }),
     );
   });
 
@@ -730,24 +732,35 @@ describe("runIsolatedCompletion", () => {
     },
   );
 
-  it("rejects thinking-only harness output before usage reaches the runtime finalizer", async () => {
-    mocks.getRegisteredAgentHarness.mockReturnValue({
-      harness: {
-        id: "codex",
-        label: "Codex",
-        supports: () => ({ supported: true }),
-        runAttempt: vi.fn(),
-        runIsolatedCompletion: vi.fn(async () => ({
-          assistant: assistant([{ type: "thinking", thinking: "hidden" }]),
-        })),
-      } satisfies AgentHarness,
-    });
+  it.each([
+    ["rejects", undefined, false],
+    ["accepts", { reasoningTagMode: "strict" } as const, true],
+  ])(
+    "%s thinking-only output when strict filtering is %s",
+    async (_name, streamParams, accepted) => {
+      mocks.getRegisteredAgentHarness.mockReturnValue({
+        harness: {
+          id: "codex",
+          label: "Codex",
+          supports: () => ({ supported: true }),
+          runAttempt: vi.fn(),
+          runIsolatedCompletion: vi.fn(async () => ({
+            assistant: assistant([{ type: "thinking", thinking: "hidden" }]),
+          })),
+        } satisfies AgentHarness,
+      });
 
-    await expect(runIsolatedCompletion(request())).rejects.toMatchObject({
-      code: "output-rejected",
-      message: expect.stringContaining("empty output"),
-    });
-  });
+      const completion = runIsolatedCompletion({ ...request(), streamParams });
+      if (accepted) {
+        await expect(completion).resolves.toMatchObject({ text: "" });
+      } else {
+        await expect(completion).rejects.toMatchObject({
+          code: "output-rejected",
+          message: expect.stringContaining("empty output"),
+        });
+      }
+    },
+  );
 
   it("routes CLI owners through one exact empty-tool run without direct preparation", async () => {
     mocks.isCliRuntimeAliasForProvider.mockReturnValue(true);

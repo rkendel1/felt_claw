@@ -15,6 +15,7 @@ export type CodeModeToolSurfaceObservation = {
 
 const CODE_MODE_TOOL_SURFACE_OBSERVER = Symbol("openaiCodeModeToolSurfaceObserver");
 const CODE_MODE_TOOL_SURFACE_COLLECTOR = Symbol("openaiCodeModeToolSurfaceCollector");
+const STRICT_REASONING_TAG_TEXT = Symbol("openaiStrictReasoningTagText");
 type CodeModeToolSurfaceObserver = (observation: CodeModeToolSurfaceObservation) => void;
 
 export const codeModeToolSurfaceObserver = {
@@ -41,6 +42,21 @@ export const codeModeToolSurfaceObserver = {
     }
     const collector: unknown = Reflect.get(options, CODE_MODE_TOOL_SURFACE_COLLECTOR);
     return typeof collector === "function" ? (observation) => collector(observation) : undefined;
+  },
+};
+
+/** Internal output policy for callers that must not recover ambiguous reasoning as visible text. */
+export const reasoningTagTextPolicy = {
+  markStrict(options: object): void {
+    Reflect.set(options, STRICT_REASONING_TAG_TEXT, true);
+  },
+  isStrict(options: object | undefined): boolean {
+    return Boolean(options && Reflect.get(options, STRICT_REASONING_TAG_TEXT) === true);
+  },
+  copy(source: object | undefined, target: object): void {
+    if (reasoningTagTextPolicy.isStrict(source)) {
+      reasoningTagTextPolicy.markStrict(target);
+    }
   },
 };
 

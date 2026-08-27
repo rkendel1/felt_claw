@@ -71,6 +71,7 @@ type RunIsolatedCompletionParams = {
   streamParams?: {
     maxTokens?: number;
     temperature?: number;
+    reasoningTagMode?: "strict";
   };
 };
 
@@ -126,7 +127,7 @@ function selectIsolatedHarnessAuthPlan(attempt: PreparedAgentRuntimeAuthAttempt)
   };
 }
 
-function requireIsolatedAssistantText(assistant: AssistantMessage): string {
+function requireIsolatedAssistantText(assistant: AssistantMessage, allowEmpty = false): string {
   if (assistant.stopReason !== "stop" && assistant.stopReason !== "length") {
     throw new IsolatedCompletionError(
       "output-rejected",
@@ -148,7 +149,7 @@ function requireIsolatedAssistantText(assistant: AssistantMessage): string {
     );
   }
   const text = textParts.join("").trim();
-  if (!text) {
+  if (!text && !allowEmpty) {
     throw new IsolatedCompletionError(
       "output-rejected",
       "Isolated completion returned empty output.",
@@ -686,7 +687,10 @@ export async function runIsolatedCompletion(
         throw new IsolatedCompletionError("runtime-unavailable", "Isolated completion failed.");
       }
       return {
-        text: requireIsolatedAssistantText(result.assistant),
+        text: requireIsolatedAssistantText(
+          result.assistant,
+          request.streamParams?.reasoningTagMode === "strict",
+        ),
         provider: result.assistant.provider,
         model: result.assistant.model,
         owner: { kind: "harness", id: harness.id },

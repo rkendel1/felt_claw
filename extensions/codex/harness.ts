@@ -85,6 +85,7 @@ async function runCodexHostPreparedIsolatedCompletion(
       maxTokens: params.streamParams?.maxTokens,
       temperature: params.streamParams?.temperature,
       reasoning: params.thinkLevel,
+      strictReasoningTags: params.streamParams?.reasoningTagMode === "strict",
       signal,
     },
   });

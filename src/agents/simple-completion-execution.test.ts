@@ -1,3 +1,4 @@
+import { reasoningTagTextPolicy } from "@openclaw/ai/internal/openai";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Model } from "../llm/types.js";
 
@@ -15,6 +16,27 @@ vi.mock("@openclaw/ai/transports", async (importOriginal) => ({
 import { completeWithPreparedSimpleCompletionModel } from "./simple-completion-runtime.js";
 
 const context = { messages: [{ role: "user" as const, content: "pong", timestamp: 1 }] };
+const openAIResponsesModel = {
+  provider: "openai",
+  id: "gpt-5.4",
+  name: "gpt-5.4",
+  api: "openai-responses",
+  baseUrl: "https://api.openai.com/v1",
+  reasoning: true,
+  input: ["text"],
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  contextWindow: 128000,
+  maxTokens: 4096,
+} satisfies Model<"openai-responses">;
+const openAICompletionsModel = {
+  ...openAIResponsesModel,
+  id: "local-title-model",
+  name: "local-title-model",
+  api: "openai-completions",
+  baseUrl: "http://127.0.0.1:8000/v1",
+  reasoning: false,
+  contextWindow: 16_000,
+} satisfies Model<"openai-completions">;
 
 beforeEach(() => {
   mocks.complete.mockReset();
@@ -63,27 +85,14 @@ describe("completeWithPreparedSimpleCompletionModel", () => {
   it.each(["max", "ultra"] as const)(
     "normalizes OpenClaw-only %s before using shared model runtime simple completion",
     async (reasoning) => {
-      const model = {
-        provider: "openai",
-        id: "gpt-5.4",
-        name: "gpt-5.4",
-        api: "openai-responses",
-        baseUrl: "https://api.openai.com/v1",
-        reasoning: true,
-        input: ["text"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: 128000,
-        maxTokens: 4096,
-      } satisfies Model<"openai-responses">;
-
       await completeWithPreparedSimpleCompletionModel({
-        model,
+        model: openAIResponsesModel,
         auth: { apiKey: "sk-test", source: "env:OPENAI_API_KEY", mode: "api-key" },
         context,
         options: { reasoning },
       });
 
-      expect(mocks.complete).toHaveBeenCalledWith(model, context, {
+      expect(mocks.complete).toHaveBeenCalledWith(openAIResponsesModel, context, {
         reasoning: "xhigh",
         apiKey: "sk-test",
       });
@@ -122,27 +131,30 @@ describe("completeWithPreparedSimpleCompletionModel", () => {
   );
 
   it("omits reasoning for local simple completion when thinking is off", async () => {
-    const model = {
-      provider: "openai",
-      id: "gpt-5.4",
-      name: "gpt-5.4",
-      api: "openai-responses",
-      baseUrl: "https://api.openai.com/v1",
-      reasoning: true,
-      input: ["text"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 128000,
-      maxTokens: 4096,
-    } satisfies Model<"openai-responses">;
-
     await completeWithPreparedSimpleCompletionModel({
-      model,
+      model: openAIResponsesModel,
       auth: { apiKey: "sk-test", source: "env:OPENAI_API_KEY", mode: "api-key" },
       context,
       options: { reasoning: "off" },
     });
 
-    expect(mocks.complete).toHaveBeenCalledWith(model, context, { apiKey: "sk-test" });
+    expect(mocks.complete).toHaveBeenCalledWith(openAIResponsesModel, context, {
+      apiKey: "sk-test",
+    });
+  });
+
+  it("marks strict reasoning-tag visibility without exposing a provider option", async () => {
+    await completeWithPreparedSimpleCompletionModel({
+      model: openAICompletionsModel,
+      auth: { apiKey: "test", source: "models.json", mode: "api-key" },
+      context,
+      options: { strictReasoningTags: true },
+    });
+
+    const options = mocks.complete.mock.calls[0]?.[2] as object | undefined;
+    expect(reasoningTagTextPolicy.isStrict(options)).toBe(true);
+    expect(Object.keys(options ?? {})).toEqual(["apiKey"]);
+    expect(options).not.toHaveProperty("strictReasoningTags");
   });
 
   it("preserves explicit off for a prepared Claude Sonnet 5 alias", async () => {
