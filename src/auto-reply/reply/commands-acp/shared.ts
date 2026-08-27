@@ -16,7 +16,7 @@ import { resolveAcpCommandChannel, resolveAcpCommandThreadId } from "./context.j
 
 export const COMMAND = "/acp";
 const ACP_SPAWN_USAGE =
-  "Usage: /acp spawn [harness-id] [--mode persistent|oneshot] [--thread auto|here|off] [--bind here|off] [--cwd <path>] [--label <label>].";
+  "Usage: /acp spawn [harness-id] [--mode persistent|oneshot] [--thread auto|here|off] [--bind here|off] [--cwd <path>] [--label <label>] [--model <model-id>] [--thinking <level>].";
 const ACP_STEER_USAGE =
   "Usage: /acp steer [--session <session-key|session-id|session-label>] <instruction>";
 export const ACP_SET_MODE_USAGE =
@@ -64,6 +64,8 @@ type ParsedSpawnInput = {
   bind: AcpSpawnBindMode;
   cwd?: string;
   label?: string;
+  model?: string;
+  thinking?: string;
 };
 
 type ParsedSteerInput = {
@@ -186,6 +188,8 @@ export function parseSpawnInput(
   let cwd: string | undefined;
   let label: string | undefined;
   let rawAgentId: string | undefined;
+  let rawModel: string | undefined;
+  let rawThinking: string | undefined;
 
   for (let i = 0; i < normalizedTokens.length;) {
     const token = normalizedTokens[i] ?? "";
@@ -266,6 +270,26 @@ export function parseSpawnInput(
       continue;
     }
 
+    const modelOption = readOptionValue({ tokens: normalizedTokens, index: i, flag: "--model" });
+    if (modelOption.matched) {
+      if (modelOption.error) {
+        return { ok: false, error: `${modelOption.error}. ${ACP_SPAWN_USAGE}` };
+      }
+      rawModel = normalizeOptionalString(modelOption.value);
+      i = modelOption.nextIndex;
+      continue;
+    }
+
+    const thinkingOption = readOptionValue({ tokens: normalizedTokens, index: i, flag: "--thinking" });
+    if (thinkingOption.matched) {
+      if (thinkingOption.error) {
+        return { ok: false, error: `${thinkingOption.error}. ${ACP_SPAWN_USAGE}` };
+      }
+      rawThinking = normalizeOptionalString(thinkingOption.value);
+      i = thinkingOption.nextIndex;
+      continue;
+    }
+
     if (token.startsWith("--")) {
       return {
         ok: false,
@@ -278,10 +302,23 @@ export function parseSpawnInput(
       i += 1;
       continue;
     }
+  }
 
+  // Handle positional model and thinking arguments
+  if (!rawModel && i < normalizedTokens.length) {
+    rawModel = normalizeOptionalString(normalizedTokens[i]);
+    i += 1;
+  }
+  if (!rawThinking && i < normalizedTokens.length) {
+    rawThinking = normalizeOptionalString(normalizedTokens[i]);
+    i += 1;
+  }
+
+  // Check for any remaining unexpected arguments
+  if (i < normalizedTokens.length) {
     return {
       ok: false,
-      error: `Unexpected argument: ${token}. ${ACP_SPAWN_USAGE}`,
+      error: `Unexpected argument: ${normalizedTokens[i]}. ${ACP_SPAWN_USAGE}`,
     };
   }
 
@@ -313,6 +350,8 @@ export function parseSpawnInput(
       bind,
       cwd,
       label,
+      model: normalizeOptionalString(rawModel),
+      thinking: normalizeOptionalString(rawThinking),
     },
   };
 }
@@ -426,7 +465,7 @@ export function resolveAcpHelpText(): string {
   return [
     "ACP commands:",
     "-----",
-    "/acp spawn [harness-id] [--mode persistent|oneshot] [--thread auto|here|off] [--bind here|off] [--cwd <path>] [--label <label>]",
+    "/acp spawn [harness-id] [--mode persistent|oneshot] [--thread auto|here|off] [--bind here|off] [--cwd <path>] [--label <label>] [--model <model-id>] [--thinking <level>]",
     "/acp cancel [session-key|session-id|session-label]",
     "/acp steer [--session <session-key|session-id|session-label>] <instruction>",
     "/acp close [session-key|session-id|session-label]",
