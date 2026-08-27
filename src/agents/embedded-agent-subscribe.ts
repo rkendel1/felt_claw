@@ -649,7 +649,11 @@ export function subscribeEmbeddedAgentSession(params: SubscribeEmbeddedAgentSess
           result: buildToolLifecycleErrorResult(error),
           hideFromChannelProgress: toolParams.hideFromChannelProgress,
         } as never);
-        if (trustedNoStart && !terminal.executionStarted) {
+        if (trustedNoStart) {
+          // The tool implementation can mint a narrower no-side-effect fact after
+          // the generic lifecycle has entered execute (for example, exec target
+          // policy rejects before process or remote dispatch). Preserve that
+          // authority for the bridge even though implementation bookkeeping began.
           registerTrustedToolNoStartError(error);
         }
         throw error;

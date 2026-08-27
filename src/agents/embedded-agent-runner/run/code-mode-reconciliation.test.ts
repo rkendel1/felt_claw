@@ -27,6 +27,21 @@ describe("Code Mode reconciliation", () => {
     expect(activates()).toBe(true);
   });
 
+  it("identifies the restricted recovery instruction as OpenClaw-issued", () => {
+    let prompt: string | undefined;
+    activateCodeModeReconciliation({
+      attempt: eligibleAttempt(),
+      hostOwnsToolSurface: true,
+      retryState: createEmbeddedRunTerminalRetryState(),
+      activateInternalPrompt: (value) => {
+        prompt = value;
+      },
+    });
+
+    expect(prompt).toContain("OpenClaw activated this temporary recovery mode");
+    expect(prompt).toContain("available read-only inspection tools");
+  });
+
   it.each([
     ["active tool", { itemLifecycle: { startedCount: 2, completedCount: 1, activeCount: 1 } }],
     ["async work", { toolMetas: [{ toolName: "exec", asyncStarted: true }] }],

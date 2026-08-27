@@ -77,6 +77,7 @@ import { formatUnavailableWorkdirFailure, resolveExecWorkdir } from "./bash-tool
 import { clampWithDefault, readEnvInt, truncateMiddle } from "./bash-tools.shared.js";
 import { createModelExecAutoReviewer } from "./exec-auto-reviewer.js";
 import { EXEC_TOOL_DISPLAY_SUMMARY } from "./tool-description-presets.js";
+import { registerTrustedToolNoStartError } from "./tool-result-error.js";
 import type { AgentToolWithMeta } from "./tools/common.js";
 import { withoutGatewayToolCallerIdentity } from "./tools/gateway-caller-context.js";
 
@@ -303,14 +304,21 @@ export function createExecTool(
           );
         }
       }
-      const requestedTarget = requireValidExecTarget(params.host);
-      const target = resolveExecTarget({
-        configuredTarget: defaults?.host,
-        requestedTarget,
-        elevatedRequested,
-        sandboxAvailable: Boolean(defaults?.sandbox),
-        sandboxRequired: defaults?.sandboxRequired,
-      });
+      let target: ReturnType<typeof resolveExecTarget>;
+      try {
+        const requestedTarget = requireValidExecTarget(params.host);
+        target = resolveExecTarget({
+          configuredTarget: defaults?.host,
+          requestedTarget,
+          elevatedRequested,
+          sandboxAvailable: Boolean(defaults?.sandbox),
+          sandboxRequired: defaults?.sandboxRequired,
+        });
+      } catch (error) {
+        // Target selection runs before approvals, process creation, or remote dispatch.
+        registerTrustedToolNoStartError(error);
+        throw error;
+      }
       const host: ExecHost = target.effectiveHost;
 
       const explicitSecurity = defaults?.security;
