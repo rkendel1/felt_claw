@@ -3,6 +3,7 @@ import nodePath from "node:path";
 // Gateway config hot-reload watcher.
 // Diffs config/plugin install snapshots and dispatches hot reload or restart plans.
 import chokidar from "chokidar";
+import { listAgentWorkspaceDirs } from "../agents/workspace-dirs.js";
 import type { ConfigRuntimeEnvPublication } from "../config/config-env-vars.js";
 import {
   configSnapshotAuditRecordMatchesPath,
@@ -35,6 +36,11 @@ import {
 } from "../plugins/installed-plugin-index-records.js";
 import { clearPluginMetadataLifecycleCaches } from "../plugins/plugin-metadata-lifecycle.js";
 import { bumpSkillsSnapshotVersion } from "../skills/runtime/refresh-state.js";
+import {
+  findChannelOwnershipChange,
+  isChannelOwnershipSourcePath,
+  type ChannelOwnershipChange,
+} from "./channel-ownership-change.js";
 import { createConfigAppliedRevisionTracker } from "./config-applied-revision.js";
 import { diffConfigPaths, diffGatewayReloadPaths } from "./config-diff.js";
 import {
@@ -153,6 +159,53 @@ function asPluginInstallConfig(records: PluginInstallRecords): OpenClawConfig {
   };
 }
 
+/**
+ * Whether an authored edit touches the broad source surface guarded for ownership changes.
+ * Selection resolves from explicit plugin selection and the per-channel activation candidates,
+ * both of which live under `plugins` or `channels` in the source config. Ownership can still move
+ * without either when an `agents.*` edit changes the workspace roots plugin discovery scans; the
+ * `agentWorkspaceRootsMoved` trigger below owns that case.
+ *
+ * Both ownership-comparison triggers gate on this predicate — the zero-diff guard
+ * (`noDiffOwnershipChange`, which keeps the diff it walked so the commit notification can report
+ * it) and the hot-edit escalation gate below it — to keep the comparison off ordinary reload
+ * paths: resolving a manifest registry and walking ownership on both sides costs a few
+ * milliseconds warm and far more when no process-current plugin metadata snapshot is published,
+ * while `diffConfigPaths` is the same walk this file already runs on other source-only paths.
+ */
+function sourceEditTouchesChannelOwnership(
+  previousSourceConfig: OpenClawConfig,
+  nextSourceConfig: OpenClawConfig,
+): boolean {
+  return diffConfigPaths(previousSourceConfig, nextSourceConfig).some(isChannelOwnershipSourcePath);
+}
+
+/**
+ * Whether the agent workspace roots the config-wide manifest registry discovers from moved.
+ * `resolveConfigWidePluginManifestRegistry` discovers plugin manifests per workspace dir, so an
+ * `agents.*` edit that moves, adds, removes, or reorders a workspace changes which claimants exist
+ * at all — no `plugins.*` or `channels.*` path has to change for ownership to move. Order counts:
+ * registry merge order carries origin precedence for channel schema ownership. The roots resolve
+ * from the runtime config pair because that is the pair the ownership comparison hands the
+ * registry resolver.
+ */
+function agentWorkspaceRootsMoved(
+  previousConfig: OpenClawConfig,
+  nextConfig: OpenClawConfig,
+): boolean {
+  try {
+    const previousDirs = listAgentWorkspaceDirs(previousConfig);
+    const nextDirs = listAgentWorkspaceDirs(nextConfig);
+    return (
+      previousDirs.length !== nextDirs.length ||
+      previousDirs.some((dir, index) => dir !== nextDirs[index])
+    );
+  } catch {
+    // An unresolvable roster proves nothing about the roots; let the ownership comparison decide.
+    return true;
+  }
+}
+
 export function startGatewayConfigReloader(opts: {
   initialConfig: OpenClawConfig;
   initialCompareConfig?: OpenClawConfig;
@@ -212,6 +265,13 @@ export function startGatewayConfigReloader(opts: {
     persistedHash: string | null;
     changedPaths: readonly string[];
   }) => void;
+  /**
+   * Fires when the watcher observes a persisted config it cannot accept — an
+   * invalid file, or one missing after retries. No snapshot is published on
+   * these paths, so file-derived response caches (config.get) must drop their
+   * entries or CAS writers retry against a hash the file no longer has.
+   */
+  onConfigCandidateRejected?: () => void;
   onNoopConfigCommit: (
     plan: GatewayReloadPlan,
     nextConfig: OpenClawConfig,
@@ -451,6 +511,8 @@ export function startGatewayConfigReloader(opts: {
       return true;
     }
     opts.log.warn("config reload skipped (config file not found)");
+    // Only the settled state invalidates: a mid-write rename gap heals within the retries above.
+    opts.onConfigCandidateRejected?.();
     return true;
   };
 
@@ -460,6 +522,7 @@ export function startGatewayConfigReloader(opts: {
     }
     const issues = formatConfigIssueLines(snapshot.issues, "").join(", ");
     opts.log.warn(`config reload skipped (invalid config): ${issues}`);
+    opts.onConfigCandidateRejected?.();
     return true;
   };
 
@@ -598,11 +661,17 @@ export function startGatewayConfigReloader(opts: {
       // Persisted content changed even when the runtime skipped applying it
       // (writer intent, reload mode off): change listeners still refresh.
       const notifyCommitted = () => {
-        if (changedPaths.length > 0) {
+        // `changedPaths` is the effective-config diff. When an authored plugins/channels edit leaves
+        // it empty, retain the authored diff walked below so config clients learn the persisted file
+        // changed. This intentionally also notifies for ownership-neutral edits on that surface; the
+        // trigger is the authored edit with an empty effective diff, not the comparison result.
+        const committedChangedPaths =
+          changedPaths.length > 0 ? changedPaths : ownershipCommitChangedPaths;
+        if (committedChangedPaths.length > 0) {
           opts.onConfigCandidateCommitted?.({
             path: opts.watchPath,
             persistedHash: persistedHash ?? null,
-            changedPaths,
+            changedPaths: committedChangedPaths,
           });
         }
       };
@@ -677,7 +746,45 @@ export function startGatewayConfigReloader(opts: {
     const markPluginMetadataRefreshApplied = () => {
       pluginMetadataRefreshApplied = pluginMetadataRefreshToken;
     };
-    if (changedPaths.length === 0 && !forcePluginMetadataReload) {
+    // An authored edit can move a channel's selected owner while auto-enable leaves the effective
+    // config byte-identical: explicitly selecting a fallback that auto-enable had already
+    // materialized for another channel changes `isPluginExplicitlySelected` in the source while
+    // every effective path stays put. The early return below still publishes the source snapshot,
+    // so validation and the Control UI switch to the newly selected owner while the active registry
+    // keeps the previous `cededChannelIds` and goes on serving the replacement. Bypass the early
+    // return when that happens, exactly as a forced plugin-metadata refresh already does.
+    //
+    // The source-diff guard runs first so an ordinary no-op reload never pays for the comparison,
+    // and a resolution failure escalates rather than being read as "ownership held still".
+    // The authored delta behind an empty-effective-diff plugins/channels edit. Assign it before
+    // resolving ownership so a comparison failure still notifies listeners; only a failure while
+    // computing this diff leaves it empty.
+    let ownershipCommitChangedPaths: string[] = [];
+    const noDiffOwnershipChange = ((): ChannelOwnershipChange | null => {
+      if (changedPaths.length > 0 || forcePluginMetadataReload) {
+        return null;
+      }
+      try {
+        const authoredChangedPaths = diffConfigPaths(
+          currentRuntimeEnvSourceConfig,
+          nextSourceConfig,
+        );
+        if (!authoredChangedPaths.some(isChannelOwnershipSourcePath)) {
+          return null;
+        }
+        ownershipCommitChangedPaths = authoredChangedPaths;
+        return findChannelOwnershipChange({
+          previous: { config: currentConfig, sourceConfig: currentRuntimeEnvSourceConfig },
+          next: { config: nextConfig, sourceConfig: nextSourceConfig },
+        });
+      } catch (err) {
+        opts.log.warn(
+          `channel ownership comparison failed on an unchanged effective config: ${String(err)}`,
+        );
+        return { channelId: "unknown", previousOwner: undefined, nextOwner: undefined };
+      }
+    })();
+    if (changedPaths.length === 0 && !forcePluginMetadataReload && !noDiffOwnershipChange) {
       let publishedSource: { rollback: () => Promise<void>; commit?: () => void } | undefined;
       let publishedSourceRollback: (() => Promise<void>) | undefined;
       let publishedSourceRolledBack = false;
@@ -736,6 +843,105 @@ export function startGatewayConfigReloader(opts: {
       // also invalidates MCP runtimes assembled from the previous generation.
       plan.reloadPlugins = true;
       plan.disposeMcpRuntimes = true;
+    }
+    if (noDiffOwnershipChange && !plan.restartGateway && !plan.reloadPlugins) {
+      opts.log.info(
+        `channel ownership moved without an effective config change (${
+          noDiffOwnershipChange.channelId
+        }: ${noDiffOwnershipChange.previousOwner ?? "none"} -> ${
+          noDiffOwnershipChange.nextOwner ?? "none"
+        }); reloading plugins`,
+      );
+      plan.reloadPlugins = true;
+      plan.disposeMcpRuntimes = true;
+    }
+    // A moved workspace root changes plugin discovery itself, so it can move ownership past the
+    // source-path predicate below, and it can also invalidate an already-planned plugin reload:
+    // `reloadAttachedGatewayPlugins` rebuilds the lookup table and metadata snapshot from the
+    // process-stable startup `pluginWorkspaceDir`, so only a gateway restart re-resolves
+    // discovery from the new roots. That is why the moved-roots trigger bypasses the
+    // `!plan.reloadPlugins` guard and why its escalation below restarts instead of reloading.
+    const workspaceRootsMoved = agentWorkspaceRootsMoved(currentConfig, nextConfig);
+    if (
+      // Under reload-off the transaction commits the baseline without acting on the plan
+      // (`commitReloadBaseline({runtimeApplied:false})` below never reads it), so the comparison
+      // could only burn the registry resolution and log a plugin reload that never happens.
+      // The mode gate below owns the outcome either way; skipping here changes no behavior.
+      nextSettings.mode !== "off" &&
+      !plan.restartGateway &&
+      // Moved roots outrank an already-planned plugin reload (the reload rebuilds from the
+      // startup roots); the remaining arms keep the `!plan.reloadPlugins` guard because the
+      // moves they catch are ones a planned reload already rebuilds and restarts itself.
+      (workspaceRootsMoved ||
+        (!plan.reloadPlugins &&
+          (plan.restartChannels.size > 0 ||
+            (plan.restartChannelAccounts?.size ?? 0) > 0 ||
+            sourceEditTouchesChannelOwnership(currentRuntimeEnvSourceConfig, nextSourceConfig))))
+    ) {
+      // A `channels.<id>` edit can move the channel's selected owner without touching any
+      // `plugins.*` path: ownership reads the per-channel activation candidates from the source
+      // config, so making or unmaking the channel configured narrows the claimant set. The plan
+      // above only restarts the channel, and `startGatewayChannelFromActiveRegistry` starts it
+      // from the previous plugin registry, so validation and the Control UI would describe the
+      // replacement while the Gateway restarts the displaced owner. Rebuild the plugin registry
+      // first when an owner actually moved — an ownership-neutral channel edit keeps its cheap
+      // plan — with the same MCP runtime pairing as the metadata escalation above.
+      //
+      // The trigger reads the source edit, not the plan: a channel plugin's reload metadata may
+      // classify a `channels.<id>` path as a no-op (WhatsApp's broad noop prefix), and such an
+      // edit can still make the channel meaningfully configured and move the owner while
+      // `plan.restartChannels` stays empty. The comparison below still decides the escalation,
+      // so a neutral edit pays only the diff walk this transaction already runs elsewhere.
+      try {
+        // The previous side must pair `currentConfig` with `currentRuntimeEnvSourceConfig`, not
+        // `currentSourceConfig`: a source-only commit (reload mode off, writer intent "none")
+        // advances the source baseline without advancing the runtime config or the active plugin
+        // registry. After such a commit the plain source baseline already selects the replacement
+        // owner, so pairing it with the stale runtime config reports the move on both sides and
+        // hides the escalation while the channel restarts from the stale registry. The
+        // runtime-env source baseline advances only when the runtime config does, so it is the
+        // source config the active registry was actually built from.
+        const ownershipChange = findChannelOwnershipChange({
+          previous: { config: currentConfig, sourceConfig: currentRuntimeEnvSourceConfig },
+          next: { config: nextConfig, sourceConfig: nextSourceConfig },
+        });
+        if (ownershipChange && workspaceRootsMoved) {
+          // A plugin reload cannot honor the new roots (startup `pluginWorkspaceDir` above), so
+          // escalating to it would rebuild the registry from the old workspace and report success
+          // while validation keeps describing the new one. Restart re-resolves discovery.
+          const reason = `channel ownership moved with an agent workspace root (${
+            ownershipChange.channelId
+          }: ${ownershipChange.previousOwner ?? "none"} -> ${ownershipChange.nextOwner ?? "none"})`;
+          opts.log.info(`${reason}; restarting gateway`);
+          plan.restartGateway = true;
+          plan.restartReasons.push(reason);
+        } else if (ownershipChange) {
+          // No "before channel restart": on the widened trigger the plan may restart no channel
+          // at all — the reload result itself restarts owner-changed channels
+          // (`pluginReloadResult.restartChannels` in `server-reload-hot.ts`).
+          opts.log.info(
+            `channel ownership moved (${ownershipChange.channelId}: ${
+              ownershipChange.previousOwner ?? "none"
+            } -> ${ownershipChange.nextOwner ?? "none"}); reloading plugins`,
+          );
+          plan.reloadPlugins = true;
+          plan.disposeMcpRuntimes = true;
+        }
+      } catch (err) {
+        // A metadata resolution failure is no proof ownership held still. Escalate to the plugin
+        // reload, whose lifecycle recovery owns metadata failures — or to the restart when moved
+        // roots make the reload unable to rebuild what this transaction could not compare.
+        opts.log.warn(`channel ownership comparison failed: ${String(err)}`);
+        if (workspaceRootsMoved) {
+          plan.restartGateway = true;
+          plan.restartReasons.push(
+            "channel ownership comparison failed with moved agent workspace roots",
+          );
+        } else {
+          plan.reloadPlugins = true;
+          plan.disposeMcpRuntimes = true;
+        }
+      }
     }
     if (nextSettings.mode === "off") {
       opts.log.info("config reload disabled (gateway.reload.mode=off)");

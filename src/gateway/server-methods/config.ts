@@ -1,5 +1,9 @@
 // Config gateway methods: validation, redaction, secrets, reload planning.
 import { isDeepStrictEqual } from "node:util";
+import {
+  hasSensitiveUrlHintTag,
+  SENSITIVE_URL_HINT_TAG,
+} from "@openclaw/net-policy/redact-sensitive-url";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
 import {
@@ -23,6 +27,7 @@ import {
   readConfigFileSnapshotForWrite,
   resolveConfigSnapshotHash,
 } from "../../config/io.js";
+import { coerceConfig } from "../../config/io.read-helpers.js";
 import { projectSourceOntoRuntimeShape } from "../../config/io.write-prepare.js";
 import { formatConfigIssueLines } from "../../config/issue-format.js";
 import {
@@ -34,7 +39,10 @@ import { normalizeSubmittedConfigModelRefs } from "../../config/model-input-norm
 import { ConfigMutationConflictError } from "../../config/mutation-conflict.js";
 import { normalizeConfigPatchReplacePaths } from "../../config/patch-replace-paths.js";
 import { redactConfigObject, restoreRedactedValues } from "../../config/redact-snapshot.js";
-import { loadGatewayRuntimeConfigSchema } from "../../config/runtime-schema.js";
+import {
+  buildRuntimeConfigSchemaForConfig,
+  loadGatewayRuntimeConfigSchema,
+} from "../../config/runtime-schema.js";
 import { lookupConfigSchema, type ConfigSchemaResponse } from "../../config/schema.js";
 import type { ConfigValidationIssue, OpenClawConfig } from "../../config/types.openclaw.js";
 import {
@@ -44,6 +52,7 @@ import {
 import { isBuiltInModelProviderOverlayId } from "../../config/zod-schema.core.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { isPlainObject } from "../../infra/plain-object.js";
+import type { PluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.js";
 import { getActivePluginRegistryVersion } from "../../plugins/runtime.js";
 import { normalizeAgentId } from "../../routing/session-key.js";
 import {
@@ -54,10 +63,24 @@ import {
   prepareSecretsRuntimeSnapshot,
   type PreparedSecretsRuntimeSnapshot,
 } from "../../secrets/runtime.js";
+import type { ConfigUiHints } from "../../shared/config-ui-hints-types.js";
+import {
+  findChannelOwnershipChange,
+  isChannelOwnershipSourcePath,
+} from "../channel-ownership-change.js";
 import { diffConfigPaths } from "../config-diff.js";
 import { invalidateConfigGetResponseCache, readConfigGetResponse } from "../config-get-response.js";
-import { resolveConfigReloadMetadata } from "../config-reload-plan.js";
+import {
+  buildGatewayReloadPlan,
+  isNoopGatewayReloadPlan,
+  resolveConfigReloadMetadata,
+} from "../config-reload-plan.js";
 import type { GatewayConfigRevisionProjector } from "../config-revision-token.js";
+import {
+  getCachedConfigSchemaResponse,
+  invalidateConfigSchemaResponseCache,
+  setCachedConfigSchemaResponse,
+} from "../config-schema-response-cache.js";
 import {
   formatControlPlaneActor,
   resolveControlPlaneActor,
@@ -87,11 +110,6 @@ const MAX_CONFIG_ISSUES_IN_ERROR_MESSAGE = 3;
 // Leaf preferences are LWW so independent tabs/devices do not CAS-conflict on the whole config;
 // every other path keeps strict document CAS.
 const HASHLESS_PATCH_LWW_PATH_PREFIXES = ["ui.prefs"] as const;
-
-let configSchemaResponseCache: {
-  pluginRegistryVersion: number;
-  response: ConfigSchemaResponse;
-} | null = null;
 
 type ConfigRedactionHints = Parameters<typeof redactConfigObject>[1];
 type ConfigWriteCommitResult = Awaited<ReturnType<typeof commitGatewayConfigWrite>>;
@@ -487,13 +505,53 @@ function stripBundledProviderRuntimeDefaults(params: {
   };
 }
 
+/**
+ * Memoizes buildRuntimeConfigSchemaForConfig for the lifetime of one request handler.
+ *
+ * The write RPCs need hints for the pre-write config at several sites (sentinel restore, the noop
+ * acknowledgement, the pre/post redaction union), all reading the same snapshot object, and every
+ * fresh build repeats manifest-registry resolution that can miss the plugin lifecycle snapshot.
+ * The memo is keyed on the config object's IDENTITY, never on its content: ownership is derived
+ * from the exact object handed in, so two deeply-equal configs read at different times must still
+ * build separately or a write that moves channel ownership would redact under the departed owner,
+ * the stale-schema defect the per-config builds exist to prevent. The authored sourceConfig joins
+ * that key the same way: each entry records the exact sourceConfig it was built with, and a
+ * repeat for the same config under a different sourceConfig rebuilds rather than reusing the
+ * entry, because explicit selection is read from the authored object and two authored views of
+ * one config can select different owners. Handlers create one memo per invocation and never store
+ * it wider, so no build outlives the request that produced it.
+ */
+function createRequestScopedSchemaBuilder(): typeof buildRuntimeConfigSchemaForConfig {
+  // A WeakMap in this closure (rather than threading each build result by hand) keeps the call
+  // sites one-liners while the entries still die with the handler invocation that created them.
+  const built = new WeakMap<
+    OpenClawConfig,
+    { sourceConfig: OpenClawConfig; response: ConfigSchemaResponse }
+  >();
+  return (config, sourceConfig) => {
+    const cached = built.get(config);
+    if (cached && cached.sourceConfig === sourceConfig) {
+      return cached.response;
+    }
+    const response = buildRuntimeConfigSchemaForConfig(config, sourceConfig);
+    built.set(config, { sourceConfig, response });
+    return response;
+  };
+}
+
 function parseValidateConfigFromRawOrRespond(
   params: unknown,
   requestName: string,
   snapshot: Awaited<ReturnType<typeof readConfigFileSnapshot>>,
   respond: RespondFn,
+  buildSchemaForConfig: typeof buildRuntimeConfigSchemaForConfig,
   modelIdNormalizationPolicies?: Parameters<typeof normalizeSubmittedConfigModelRefs>[1],
-): { config: OpenClawConfig; writeConfig: OpenClawConfig; schema: ConfigSchemaResponse } | null {
+): {
+  config: OpenClawConfig;
+  writeConfig: OpenClawConfig;
+  schema: ConfigSchemaResponse;
+  restorationUiHints: ConfigUiHints | undefined;
+} | null {
   const rawValue = parseRawConfigOrRespond(params, requestName, respond);
   if (!rawValue) {
     return null;
@@ -504,7 +562,20 @@ function parseValidateConfigFromRawOrRespond(
     return null;
   }
   const schema = loadSchemaWithPlugins();
-  const restored = restoreRedactedValues(parsedRes.parsed, snapshot.config, schema.uiHints);
+  // Sentinels are restored against this snapshot, so the hints must describe it. The cached schema
+  // is keyed on plugin registry version alone and can still describe the previous channel owner.
+  //
+  // Unioned with the active runtime schema because `config.get` emits sentinels from that same
+  // union: an ownership-changing edit can drop a claimant from persisted discovery while
+  // `gateway.reload.mode="off"` leaves it serving, so a field only that owner marks sensitive is
+  // redacted on read. Restoring against the persisted side alone leaves such a sentinel
+  // unrecognised, and the restore walk then rejects it as reserved data -- which fails every
+  // round-trip save rather than leaking anything.
+  const restorationUiHints = unionRedactionUiHints(
+    schema.uiHints,
+    buildSchemaForConfig(snapshot.config, snapshot.sourceConfig).uiHints,
+  );
+  const restored = restoreRedactedValues(parsedRes.parsed, snapshot.config, restorationUiHints);
   if (!restored.ok) {
     respond(
       false,
@@ -533,6 +604,7 @@ function parseValidateConfigFromRawOrRespond(
     config: validatedSubmission.config,
     writeConfig: validatedSubmission.validationCandidate,
     schema,
+    restorationUiHints,
   };
 }
 
@@ -579,16 +651,33 @@ function rejectDroppedAgentRosterEntries(params: {
 function validateSubmittedConfigOrRespond(params: {
   candidate: unknown;
   sourceConfig: OpenClawConfig | undefined;
+  /**
+   * Authored counterpart of `candidate` for channel schema ownership. config.patch merges the
+   * patch into the runtime-shaped `snapshot.config`, whose validation-seeded
+   * `plugins.entries.<id>.config` records read as operator selection and set `preferOver` aside,
+   * so it must hand validation the authored merge. config.set/apply omit it: their candidate is
+   * built on `snapshot.resolved` plus the operator's delta, so validation's own
+   * pre-materialization parse is already the authored view.
+   */
+  authoredCandidate?: OpenClawConfig;
   modelIdNormalizationPolicies: Parameters<typeof normalizeSubmittedConfigModelRefs>[1];
   respond: RespondFn;
-}): { validationCandidate: OpenClawConfig; config: OpenClawConfig } | null {
-  const validationCandidate = normalizeSubmittedConfigModelRefs(
-    stripBundledProviderRuntimeDefaults({
-      candidate: params.candidate,
-      sourceConfig: params.sourceConfig,
-    }) as OpenClawConfig,
-    params.modelIdNormalizationPolicies,
-  );
+}): {
+  validationCandidate: OpenClawConfig;
+  writeCandidate: OpenClawConfig;
+  config: OpenClawConfig;
+} | null {
+  const prepareCandidate = (candidate: unknown): OpenClawConfig =>
+    normalizeSubmittedConfigModelRefs(
+      // SAFETY: the submitted candidate is a parsed config object; the strip pass only removes
+      // materialized provider overlays and returns the same shape it was handed.
+      stripBundledProviderRuntimeDefaults({
+        candidate,
+        sourceConfig: params.sourceConfig,
+      }) as OpenClawConfig,
+      params.modelIdNormalizationPolicies,
+    );
+  const validationCandidate = prepareCandidate(params.candidate);
   const respondInvalid = (issues: ReadonlyArray<ConfigValidationIssue>) => {
     params.respond(
       false,
@@ -598,17 +687,33 @@ function validateSubmittedConfigOrRespond(params: {
       }),
     );
   };
-  const sourceValidated = validateConfigObjectRawWithPlugins(validationCandidate);
+  const validationParams = params.authoredCandidate
+    ? { sourceConfig: params.authoredCandidate }
+    : undefined;
+  const sourceValidated = validateConfigObjectRawWithPlugins(validationCandidate, validationParams);
   if (!sourceValidated.ok) {
     respondInvalid(sourceValidated.issues);
     return null;
   }
-  const validated = validateConfigObjectWithPlugins(validationCandidate);
+  const validated = validateConfigObjectWithPlugins(validationCandidate, validationParams);
   if (!validated.ok) {
     respondInvalid(validated.issues);
     return null;
   }
-  return { validationCandidate: validationCandidate as OpenClawConfig, config: validated.config };
+  return {
+    validationCandidate,
+    // What reaches the file. The candidate validation reads is merged onto the runtime-shaped
+    // `snapshot.config`, so it carries validation-seeded `plugins.entries.<id>.config` records and
+    // other materialized shape the operator never wrote. Persisting that put those seeds in the
+    // authored config, where the next validation reads them back as explicit selection, sets the
+    // declared `preferOver` aside, and moves the channel to a different plugin. Callers that pass
+    // an authored counterpart persist it; config.set/apply have none and already submit an
+    // authored candidate.
+    writeCandidate: params.authoredCandidate
+      ? prepareCandidate(params.authoredCandidate)
+      : validationCandidate,
+    config: validated.config,
+  };
 }
 
 function summarizeConfigValidationIssues(issues: ReadonlyArray<ConfigValidationIssue>): string {
@@ -672,12 +777,55 @@ function preparedSecretDegradationPayload(snapshot: PreparedSecretsRuntimeSnapsh
 }
 
 export function clearConfigSchemaResponseCacheForTests() {
-  configSchemaResponseCache = null;
+  invalidateConfigSchemaResponseCache();
   invalidateConfigGetResponseCache();
 }
 
 function clearConfigSchemaResponseCache() {
-  configSchemaResponseCache = null;
+  invalidateConfigSchemaResponseCache();
+}
+
+/**
+ * Union the redaction-relevant hints of the pre-write and committed schemas.
+ *
+ * Neither side alone is safe. The committed schema is required so a write that ACTIVATES a
+ * replacement redacts under the owner it selects. But the committed schema alone drops a claimant
+ * the write REMOVED, and a value that claimant declared sensitive can survive under a shared
+ * channel, so the acknowledgement would return it unredacted.
+ *
+ * Both attributes the redaction path consults travel here: `redactConfigObject` and the system
+ * agent gate on `sensitive === true || hasSensitiveUrlHintTag(hint)`, so carrying only the former
+ * would still leak a URL-embedded credential the removed owner alone tagged.
+ */
+function unionRedactionUiHints(
+  previous: ConfigUiHints | undefined,
+  committed: ConfigUiHints | undefined,
+): ConfigUiHints | undefined {
+  if (!previous) {
+    return committed;
+  }
+  if (!committed) {
+    return previous;
+  }
+  const merged: ConfigUiHints = { ...committed };
+  for (const [path, hint] of Object.entries(previous)) {
+    const sensitive = hint?.sensitive === true;
+    const urlSecret = hasSensitiveUrlHintTag(hint);
+    if (!sensitive && !urlSecret) {
+      continue;
+    }
+    const owned = merged[path];
+    const tags =
+      urlSecret && !hasSensitiveUrlHintTag(owned)
+        ? [...(owned?.tags ?? []), SENSITIVE_URL_HINT_TAG]
+        : owned?.tags;
+    merged[path] = {
+      ...owned,
+      ...(sensitive ? { sensitive: true } : {}),
+      ...(tags ? { tags } : {}),
+    };
+  }
+  return merged;
 }
 
 async function respondWithConfigRestartWrite(params: {
@@ -685,11 +833,36 @@ async function respondWithConfigRestartWrite(params: {
   kind: ConfigRestartWriteKind;
   mode: ConfigRestartWriteMode;
   writeResult: ConfigWriteCommitResult;
+  /** Config as it stood before the write, so a claimant this write removed still redacts. */
+  previousConfig: OpenClawConfig;
+  /** Authored counterpart of previousConfig; ownership reads explicit selection from it. */
+  previousSourceConfig: OpenClawConfig;
+  /** Runtime config produced from the committed source and used to plan effective reloads. */
+  nextRuntimeConfig: OpenClawConfig;
+  /** Persisted source leaves that can participate in channel ownership selection. */
+  persistedOwnershipPaths: string[];
+  /**
+   * Metadata graph paired with the pre-write config snapshot. Plugin discovery edits normally have
+   * non-noop plans, but a no-op-classified `agents.*` edit can move the workspace roots discovery
+   * scans. The ownership resolver reuses this only when both configs resolve identical roots and
+   * otherwise falls back to fresh per-side registries.
+   */
+  basePluginMetadataSnapshot?: PluginMetadataSnapshot;
+  /** Request-scoped memoized builder, shared with the caller's earlier pre-write hint builds. */
+  buildSchemaForConfig: typeof buildRuntimeConfigSchemaForConfig;
+  /**
+   * The exact hint set that restored this request's sentinels.
+   *
+   * Whatever recognised a sentinel on the way in has to redact it on the way out. Restoration can
+   * consult the active runtime owner's hints, which neither the pre-write nor the committed build
+   * carries; without them the value a sentinel stood for is returned in plaintext, turning a
+   * no-op round trip into a read oracle for exactly the field config.get had hidden.
+   */
+  restorationUiHints: ConfigUiHints | undefined;
   changedPaths: string[];
   actor: ReturnType<typeof resolveControlPlaneActor>;
   context: GatewayRequestContext;
   respond: RespondFn;
-  uiHints: ConfigRedactionHints;
   preparedSecretsSnapshot: PreparedSecretsRuntimeSnapshot;
 }): Promise<void> {
   if (params.writeResult.application) {
@@ -705,12 +878,67 @@ async function respondWithConfigRestartWrite(params: {
     }
   }
   clearConfigSchemaResponseCache();
+  // Redact under the owner the committed config selects. Hints captured before the write describe
+  // the previous owner, so a write that activates a replacement could return a field that owner
+  // marks sensitive. Clearing the cache above is not enough: the caller already holds stale hints.
+  // Union with the pre-write hints so a claimant this write removed still redacts its own fields.
+  const uiHints = unionRedactionUiHints(
+    params.restorationUiHints,
+    unionRedactionUiHints(
+      params.buildSchemaForConfig(params.previousConfig, params.previousSourceConfig).uiHints,
+      // The committed config is its own authored counterpart on this gateway path:
+      // replaceConfigFile hands back the object it serialized to disk (or the re-read authored
+      // source snapshot) here — its void-io echo and skip-refresh returns, which can echo a runtime
+      // shape, are unreachable from this io-less call — so no seeded entry config can masquerade as
+      // operator selection.
+      params.buildSchemaForConfig(params.writeResult.config, params.writeResult.config).uiHints,
+    ),
+  );
+  let restartPlanningChangedPaths = params.changedPaths;
+  const persistedPlan = buildGatewayReloadPlan(params.changedPaths, {
+    // Match the authoritative persisted config used by final restart planning below. Today the
+    // candidate only refines account-scoped hot targets and cannot change no-op classification;
+    // keeping both calls aligned prevents that gate from diverging if planning grows new rules.
+    candidateConfig: params.writeResult.config,
+  });
+  if (params.persistedOwnershipPaths.length > 0 && isNoopGatewayReloadPlan(persistedPlan)) {
+    // A runtime no-op can hide a source-only owner move, but it also covers ordinary authored
+    // values already present in the runtime config. Compare the actual committed source on both
+    // ownership planes so neutral writes do not acquire a restart solely from their source diff.
+    try {
+      const ownershipChange = findChannelOwnershipChange({
+        previous: {
+          config: params.previousConfig,
+          sourceConfig: params.previousSourceConfig,
+        },
+        next: {
+          config: params.nextRuntimeConfig,
+          sourceConfig: params.writeResult.config,
+        },
+        pluginMetadataSnapshot: params.basePluginMetadataSnapshot,
+      });
+      if (ownershipChange) {
+        restartPlanningChangedPaths = [
+          ...new Set([...params.changedPaths, ...params.persistedOwnershipPaths]),
+        ];
+      }
+    } catch (error) {
+      // The write is already durable. Fail safe by planning from its ownership paths rather than
+      // acknowledging a no-op that can leave the previous owner running.
+      params.context.logGateway.warn(
+        `config ownership comparison failed; scheduling conservatively: ${formatErrorMessage(error)}`,
+      );
+      restartPlanningChangedPaths = [
+        ...new Set([...params.changedPaths, ...params.persistedOwnershipPaths]),
+      ];
+    }
+  }
   const { payload, sentinelPersisted, restart } = await resolveGatewayConfigRestartWriteResult({
     requestParams: params.requestParams,
     kind: params.kind,
     mode: params.mode,
     configPath: params.writeResult.path,
-    changedPaths: params.changedPaths,
+    changedPaths: restartPlanningChangedPaths,
     nextConfig: params.writeResult.config,
     actor: params.actor,
     context: params.context,
@@ -725,7 +953,7 @@ async function respondWithConfigRestartWrite(params: {
       ...(params.writeResult.hash
         ? { hash: params.context.configRevisionProjector.projectRawHash(params.writeResult.hash) }
         : {}),
-      config: redactConfigObject(params.writeResult.config, params.uiHints),
+      config: redactConfigObject(params.writeResult.config, uiHints),
       ...preparedSecretDegradationPayload(params.preparedSecretsSnapshot),
       restart,
       sentinel: {
@@ -779,16 +1007,16 @@ function respondConfigPatchNoop(params: {
 
 function loadSchemaWithPlugins(): ConfigSchemaResponse {
   const pluginRegistryVersion = getActivePluginRegistryVersion();
-  if (
-    configSchemaResponseCache &&
-    configSchemaResponseCache.pluginRegistryVersion === pluginRegistryVersion
-  ) {
-    return configSchemaResponseCache.response;
+  const cached = getCachedConfigSchemaResponse(pluginRegistryVersion);
+  if (cached) {
+    return cached;
   }
 
-  // Plugin schema metadata is process-stable until config write or registry activation.
+  // Plugin schema metadata is process-stable until config write or registry activation. Every
+  // accepted config candidate invalidates this from the reload path, which is what covers a
+  // hot-reloaded ownership change that leaves the registry version untouched.
   const response = loadGatewayRuntimeConfigSchema();
-  configSchemaResponseCache = { pluginRegistryVersion, response };
+  setCachedConfigSchemaResponse(pluginRegistryVersion, response);
   return response;
 }
 
@@ -866,7 +1094,20 @@ export const configHandlers: GatewayRequestHandlers = {
       true,
       await readConfigGetResponse({
         getHotReloadStatus: context.getConfigReloaderHotReloadStatus,
-        loadUiHints: () => loadSchemaWithPlugins().uiHints,
+        // readConfigGetResponse hands the snapshot's authored sourceConfig, so the config it
+        // loads hints for is its own authored counterpart.
+        //
+        // Unioned with the active runtime schema for the same reason the write acknowledgement
+        // unions the pre-write hints: an ownership-changing write can drop a claimant from
+        // discovery while the value it marked sensitive stays in the file. Projecting hints from
+        // the newly persisted registry alone returns that value in plaintext whenever the
+        // replacement's schema accepts the field without marking it sensitive — and with
+        // `gateway.reload.mode=off` the departing owner is still the runtime serving it.
+        loadUiHints: (config) =>
+          unionRedactionUiHints(
+            loadSchemaWithPlugins().uiHints,
+            buildRuntimeConfigSchemaForConfig(config, config).uiHints,
+          ),
         revisionProjector: context.configRevisionProjector,
       }),
       undefined,
@@ -924,11 +1165,13 @@ export const configHandlers: GatewayRequestHandlers = {
       return;
     }
     const { snapshot, writeOptions } = writeSnapshot;
+    const buildSchemaForConfig = createRequestScopedSchemaBuilder();
     const parsed = parseValidateConfigFromRawOrRespond(
       params,
       "config.set",
       snapshot,
       respond,
+      buildSchemaForConfig,
       resolveModelIdNormalizationPolicies(writeOptions.basePluginMetadataSnapshot),
     );
     if (!parsed) {
@@ -971,7 +1214,25 @@ export const configHandlers: GatewayRequestHandlers = {
         ...(writeResult.hash
           ? { hash: context.configRevisionProjector.projectRawHash(writeResult.hash) }
           : {}),
-        config: redactConfigObject(writeResult.config, parsed.schema.uiHints),
+        config: redactConfigObject(
+          writeResult.config,
+          // Take the pre-write hints from the config that was actually on disk, as the
+          // patch and apply paths do. The parsed schema comes from a cache keyed on plugin
+          // registry version alone, and ownership can move through a config reload without
+          // advancing that key, which would leave the departing claimant's only sensitive
+          // hint out of the union and return its retained value here.
+          //
+          // The restoration hints join that union because they are what recognised the incoming
+          // sentinels; redacting with anything narrower hands back the value config.get hid.
+          unionRedactionUiHints(
+            parsed.restorationUiHints,
+            unionRedactionUiHints(
+              buildSchemaForConfig(snapshot.config, snapshot.sourceConfig).uiHints,
+              // Committed config is authored as persisted, so it is its own source half.
+              buildSchemaForConfig(writeResult.config, writeResult.config).uiHints,
+            ),
+          ),
+        ),
         ...preparedSecretDegradationPayload(preparedSecretsSnapshot),
       },
       undefined,
@@ -993,6 +1254,7 @@ export const configHandlers: GatewayRequestHandlers = {
       return;
     }
     const { snapshot, writeOptions } = writeSnapshot;
+    const buildSchemaForConfig = createRequestScopedSchemaBuilder();
     const modelIdNormalizationPolicies = resolveModelIdNormalizationPolicies(
       writeOptions.basePluginMetadataSnapshot,
     );
@@ -1068,8 +1330,18 @@ export const configHandlers: GatewayRequestHandlers = {
       mergeObjectArraysById: true,
       replaceArrayPaths: replacePaths,
     });
-    const schemaPatch = loadSchemaWithPlugins();
-    const restoredMerge = restoreRedactedValues(merged, snapshot.config, schemaPatch.uiHints);
+    // The active-plus-persisted union `config.get` redacts with, used here unconditionally.
+    //
+    // It has to cover restoration: a sentinel only the still-active owner explains is otherwise
+    // unrecognised and rejected as reserved data. It equally has to cover every acknowledgement,
+    // including patches that submit no sentinel at all -- those responses echo the stored config,
+    // so redacting them with the persisted hints alone hands back the very field `config.get` hid.
+    // Gating this on a sentinel being present left exactly that hole open.
+    const patchRedactionUiHints = unionRedactionUiHints(
+      loadSchemaWithPlugins().uiHints,
+      buildSchemaForConfig(snapshot.config, snapshot.sourceConfig).uiHints,
+    );
+    const restoredMerge = restoreRedactedValues(merged, snapshot.config, patchRedactionUiHints);
     if (!restoredMerge.ok) {
       respond(
         false,
@@ -1093,24 +1365,92 @@ export const configHandlers: GatewayRequestHandlers = {
       return;
     }
     const restoredChangedPaths = diffConfigLeafPaths(snapshot.config, restoredMerge.result);
-    if (hashlessPatch && !restoredChangedPaths.every(isHashlessPatchLwwPath)) {
-      const guardedPaths = restoredChangedPaths.filter((path) => !isHashlessPatchLwwPath(path));
+    // Same patch, applied to the authored snapshot. Channel schema ownership inside validation
+    // must read explicit selection from what the operator wrote, and `restoredMerge.result` is
+    // built on `snapshot.config`, which carries validation-seeded entry configs. This is also the
+    // config that gets persisted, so the file keeps holding what the operator authored instead of
+    // gaining a materialized shape it never asked for.
+    //
+    // Sentinels resolve against `snapshot.config`, not `snapshot.sourceConfig`: a sensitive value
+    // can be materialized from a default, an env var or a secret ref and so live only in the
+    // runtime half. Restoring from the authored half would fail to resolve exactly those, turning
+    // a patch that succeeds today into an error.
+    const restoredAuthoredMerge = restoreRedactedValues(
+      applyMergePatch(snapshot.sourceConfig, normalizedPatch, {
+        mergeObjectArraysById: true,
+        replaceArrayPaths: replacePaths,
+      }),
+      snapshot.config,
+      patchRedactionUiHints,
+    );
+    if (!restoredAuthoredMerge.ok) {
       respond(
         false,
         undefined,
         errorShape(
           ErrorCodes.INVALID_REQUEST,
-          `config base hash required for ${guardedPaths.join(", ")}; re-run config.get and retry with baseHash`,
+          restoredAuthoredMerge.humanReadableMessage ?? "invalid config",
+        ),
+      );
+      return;
+    }
+    const authoredCandidate = coerceConfig(restoredAuthoredMerge.result);
+    // An edit can move ownership while leaving the materialized config byte-identical: adding an
+    // explicit selection auto-enable already materialized, or removing one that re-materializes to
+    // the same effective config. Both diffs above compare runtime shapes only, so such an edit was
+    // reported as applied and never written. Ownership reads the authored config, so the authored
+    // diff decides the no-op alongside them.
+    // Scoped to every key under `plugins` or `channels`, including the bare roots. Ownership
+    // selection reads only part of that surface, but the broad source-path guard is paired with an
+    // exact ownership comparison before any source-only path reaches restart planning. A patch
+    // validation normalizes away is still a no-op: persisting the authored value there would write
+    // back exactly what validation rejected.
+    const authoredChangedPaths = diffConfigLeafPaths(
+      snapshot.sourceConfig,
+      authoredCandidate,
+    ).filter(isChannelOwnershipSourcePath);
+    // Both halves gate the hashless path, and the authored half has to be computed first to do
+    // it. `restoredChangedPaths` compares runtime shapes, so a patch that writes a leaf the
+    // runtime half already carries -- a `plugins.entries.<id>.enabled` auto-enable materialized,
+    // or a default `materializeRuntimeConfig` applied -- changes nothing there and leaves the
+    // array empty, which `every` accepts. The authored diff is the one that sees it, and a
+    // `ui.prefs` leaf in the same patch defeats the no-op return below, so without this the
+    // authored write lands from a request carrying no `baseHash`.
+    //
+    // The UNFILTERED authored diff gates this, not `authoredChangedPaths`. That set is narrowed to
+    // ownership paths for the no-op and restart reasoning below; reusing it here would leave the
+    // same escape open one key over. The worst of those is not an ownership edit at all: a patch
+    // may carry the public redaction sentinel for a secret, restoration resolves it against
+    // `snapshot.config`, and the authored file would gain the resolved plaintext of a value the
+    // operator had written as an env or secret reference -- from a caller that never knew it.
+    //
+    // Ordering note: the authored merge can fail on its own, so a malformed hashless patch now
+    // reports that failure instead of the missing base hash. Both are INVALID_REQUEST.
+    const authoredChangedPathsForHashlessGuard = diffConfigLeafPaths(
+      snapshot.sourceConfig,
+      authoredCandidate,
+    );
+    const hashlessGuardedPaths = [
+      ...restoredChangedPaths,
+      ...authoredChangedPathsForHashlessGuard,
+    ].filter((path) => !isHashlessPatchLwwPath(path));
+    if (hashlessPatch && hashlessGuardedPaths.length > 0) {
+      respond(
+        false,
+        undefined,
+        errorShape(
+          ErrorCodes.INVALID_REQUEST,
+          `config base hash required for ${[...new Set(hashlessGuardedPaths)].join(", ")}; re-run config.get and retry with baseHash`,
         ),
       );
       return;
     }
     const actor = resolveControlPlaneActor(client);
-    if (restoredChangedPaths.length === 0) {
+    if (restoredChangedPaths.length === 0 && authoredChangedPaths.length === 0) {
       respondConfigPatchNoop({
         snapshot,
         config: snapshot.config,
-        uiHints: schemaPatch.uiHints,
+        uiHints: patchRedactionUiHints,
         actor,
         context,
         respond,
@@ -1120,13 +1460,14 @@ export const configHandlers: GatewayRequestHandlers = {
     const validatedSubmission = validateSubmittedConfigOrRespond({
       candidate: restoredMerge.result,
       sourceConfig: snapshot.sourceConfig,
+      authoredCandidate,
       modelIdNormalizationPolicies,
       respond,
     });
     if (!validatedSubmission) {
       return;
     }
-    const writeConfig = validatedSubmission.validationCandidate;
+    const writeConfig = validatedSubmission.writeCandidate;
     const validatedConfig = validatedSubmission.config;
     const preparedSecretsSnapshot = await ensureResolvableSecretRefsOrRespond({
       config: validatedConfig,
@@ -1141,11 +1482,17 @@ export const configHandlers: GatewayRequestHandlers = {
     // skip the file write and SIGUSR1 restart entirely. This avoids a full
     // gateway restart (and the resulting connection drop) when a control-plane
     // client re-sends the same config (e.g. hot-apply with no actual changes).
-    if (changedPaths.length === 0) {
+    if (changedPaths.length === 0 && authoredChangedPaths.length === 0) {
       respondConfigPatchNoop({
         snapshot,
         config: validatedConfig,
-        uiHints: schemaPatch.uiHints,
+        // writeConfig is the authored candidate this validated config was materialized from.
+        // Unioned with the restore-side hints for the same reason as the pre-validation no-op:
+        // this response echoes a stored config and must not narrow what `config.get` redacted.
+        uiHints: unionRedactionUiHints(
+          patchRedactionUiHints,
+          buildSchemaForConfig(validatedConfig, writeConfig).uiHints,
+        ),
         actor,
         context,
         respond,
@@ -1179,16 +1526,26 @@ export const configHandlers: GatewayRequestHandlers = {
     if (!writeResult) {
       return;
     }
+    const persistedOwnershipPaths = diffConfigLeafPaths(
+      snapshot.sourceConfig,
+      writeResult.config,
+    ).filter(isChannelOwnershipSourcePath);
     await respondWithConfigRestartWrite({
       requestParams: params,
       kind: "config-patch",
       mode: "config.patch",
       writeResult,
+      previousConfig: snapshot.config,
+      previousSourceConfig: snapshot.sourceConfig,
+      nextRuntimeConfig: validatedConfig,
+      persistedOwnershipPaths,
+      basePluginMetadataSnapshot: writeOptions.basePluginMetadataSnapshot,
+      buildSchemaForConfig,
+      restorationUiHints: patchRedactionUiHints,
       changedPaths,
       actor,
       context,
       respond,
-      uiHints: schemaPatch.uiHints,
       preparedSecretsSnapshot,
     });
   },
@@ -1205,11 +1562,13 @@ export const configHandlers: GatewayRequestHandlers = {
       return;
     }
     const { snapshot, writeOptions } = writeSnapshot;
+    const buildSchemaForConfig = createRequestScopedSchemaBuilder();
     const parsed = parseValidateConfigFromRawOrRespond(
       params,
       "config.apply",
       snapshot,
       respond,
+      buildSchemaForConfig,
       resolveModelIdNormalizationPolicies(writeOptions.basePluginMetadataSnapshot),
     );
     if (!parsed) {
@@ -1250,16 +1609,26 @@ export const configHandlers: GatewayRequestHandlers = {
     if (!writeResult) {
       return;
     }
+    const persistedOwnershipPaths = diffConfigLeafPaths(
+      snapshot.sourceConfig,
+      writeResult.config,
+    ).filter(isChannelOwnershipSourcePath);
     await respondWithConfigRestartWrite({
       requestParams: params,
       kind: "config-apply",
       mode: "config.apply",
       writeResult,
+      previousConfig: snapshot.config,
+      previousSourceConfig: snapshot.sourceConfig,
+      nextRuntimeConfig: parsed.config,
+      persistedOwnershipPaths,
+      basePluginMetadataSnapshot: writeOptions.basePluginMetadataSnapshot,
+      buildSchemaForConfig,
+      restorationUiHints: parsed.restorationUiHints,
       changedPaths,
       actor,
       context,
       respond,
-      uiHints: parsed.schema.uiHints,
       preparedSecretsSnapshot,
     });
   },

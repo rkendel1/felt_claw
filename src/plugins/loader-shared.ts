@@ -13,6 +13,8 @@ import {
   resolveMemoryDreamingPluginConfig,
 } from "../memory-host-sdk/dreaming.js";
 import { recordPluginCandidateInstallOwner } from "./candidate-install-owner.js";
+import type { AuthorizedDreamingSidecar } from "./channel-cede-planning.js";
+import { normalizeCededChannelId } from "./channel-validation.js";
 import {
   resolveEffectiveEnableState,
   type NormalizedPluginsConfig,
@@ -61,11 +63,6 @@ export function detailPluginStartupTrace(
     metrics,
   );
 }
-
-export type AuthorizedDreamingSidecar = {
-  engineId: string;
-  selectedMemoryPluginId: string;
-};
 
 function resolveDreamingSidecarEngineId(params: {
   cfg: OpenClawConfig;
@@ -140,20 +137,6 @@ export function isAuthorizedDreamingSidecarPlugin(params: {
   pluginId: string;
 }): boolean {
   return params.sidecar?.engineId === params.pluginId;
-}
-
-export function matchesScopedPluginOrDreamingSidecar(params: {
-  onlyPluginIdSet: ReadonlySet<string> | null;
-  pluginId: string;
-  sidecar: AuthorizedDreamingSidecar | null;
-}): boolean {
-  if (!params.onlyPluginIdSet || params.onlyPluginIdSet.has(params.pluginId)) {
-    return true;
-  }
-  return (
-    params.pluginId === params.sidecar?.engineId &&
-    params.onlyPluginIdSet.has(params.sidecar.selectedMemoryPluginId)
-  );
 }
 
 export function createPluginCandidatesFromManifestRegistry(
@@ -288,12 +271,77 @@ export function pushPluginValidationError(params: {
   });
 }
 
+/**
+ * Flags every ceded channel that finished the load with no registration at all. Restoring the
+ * ceding plugin instead is deliberately off the table: it would hand the channel to the fallback
+ * at runtime while the Gateway schema, computed from config and blind to load outcomes, still
+ * names the replacement. A rolled-back, quarantined, or unloadable replacement therefore leaves
+ * the channel dead, and only this diagnostic says why.
+ */
+export function pushCededChannelWithoutOwnerDiagnostics(params: {
+  registry: PluginRegistry;
+  cededChannelOwners: ReadonlyMap<string, string>;
+}): void {
+  // One dead channel is one diagnostic: a plugin id seen from two origins carries the cede on both
+  // records, and several claimants can cede the same channel to one replacement.
+  const reported = new Set<string>();
+  for (const record of params.registry.plugins) {
+    // Activation status is deliberately not a filter. The common shape of this feature disables the
+    // fallback — auto-enable turns it off when a replacement supersedes its only channel — so
+    // skipping records that never loaded would stay silent in exactly the case the diagnostic
+    // exists for. Bundle-format plugins register outside this loader, so their absence from the
+    // runtime catalog says nothing about whether the channel is served.
+    if (record.format === "bundle") {
+      continue;
+    }
+    for (const channelId of record.cededChannelIds ?? []) {
+      const claimedId = normalizeCededChannelId(channelId);
+      const cededTo = params.cededChannelOwners.get(claimedId);
+      const cededToRecord = params.registry.plugins.find((entry) => entry.id === cededTo);
+      if (cededTo === undefined || cededToRecord?.format === "bundle") {
+        continue;
+      }
+      // The registration has to be the declared winner's, not merely one whose channel id matches:
+      // matching on channel id alone reads an unrelated registration as success and suppresses the
+      // one diagnostic that reports a channel served by the wrong plugin. `registerChannel` now
+      // turns away a plugin that never claimed a declaration-contested channel, so the case this
+      // guarded -- a non-claimant loading between the ceding fallback and the replacement and
+      // taking the vacant channel -- no longer reaches here. What still does is the winner failing
+      // during its own register, which leaves the channel with no owner and is reported below.
+      const servedBy =
+        params.registry.channels.find(
+          (entry) => normalizeCededChannelId(entry.plugin.id) === claimedId,
+        )?.pluginId ??
+        params.registry.channelSetups.find(
+          (entry) => normalizeCededChannelId(entry.plugin.id) === claimedId,
+        )?.pluginId;
+      if (servedBy === cededTo) {
+        continue;
+      }
+      if (reported.has(claimedId)) {
+        continue;
+      }
+      reported.add(claimedId);
+      params.registry.diagnostics.push({
+        level: "error",
+        pluginId: record.id,
+        source: record.source,
+        message:
+          servedBy === undefined
+            ? `ceded channel has no registered owner: ${channelId} (ceded to ${cededTo})`
+            : `ceded channel is registered by ${servedBy}, not its declared owner: ${channelId} (ceded to ${cededTo})`,
+      });
+    }
+  }
+}
+
 /** Builds the common manifest-backed record shape used by runtime and CLI loaders. */
 export function createManifestPluginRecord(params: {
   candidate: PluginCandidate;
   manifestRecord: PluginManifestRecord;
   enabled: boolean;
   activationState: PluginActivationState;
+  cededChannelIds?: readonly string[];
 }): PluginRecord {
   const { candidate, manifestRecord } = params;
   return createPluginRecord({
@@ -319,6 +367,7 @@ export function createManifestPluginRecord(params: {
     activationState: params.activationState,
     syntheticAuthRefs: manifestRecord.syntheticAuthRefs,
     channelIds: manifestRecord.channels,
+    ...(params.cededChannelIds?.length ? { cededChannelIds: [...params.cededChannelIds] } : {}),
     providerIds: manifestRecord.providers,
     configSchema: Boolean(manifestRecord.configSchema),
     contracts: manifestRecord.contracts,

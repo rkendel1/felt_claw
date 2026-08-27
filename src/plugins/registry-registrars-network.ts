@@ -5,7 +5,7 @@ import { createPluginGatewayMethodDescriptor } from "../gateway/methods/registry
 import type { OperatorScope } from "../gateway/operator-scopes.js";
 import type { GatewayRequestHandler, RespondFn } from "../gateway/server-methods/types.js";
 import { normalizePluginGatewayMethodScope } from "../shared/gateway-method-policy.js";
-import { normalizeRegisteredChannelPlugin } from "./channel-validation.js";
+import { normalizeCededChannelId, normalizeRegisteredChannelPlugin } from "./channel-validation.js";
 import { normalizePluginHttpPath } from "./http-path.js";
 import { findPluginHttpRouteRegistrationConflicts } from "./http-route-overlap.js";
 import {
@@ -43,8 +43,13 @@ function adaptPluginGatewayMethodHandler(handler: GatewayRequestHandler): Gatewa
 }
 
 export function createNetworkRegistrars(state: PluginRegistryState) {
-  const { registry, coreGatewayMethods, pluginsWithChannelRegistrationConflict, pushDiagnostic } =
-    state;
+  const {
+    registry,
+    declaredChannelClaimants,
+    coreGatewayMethods,
+    pluginsWithChannelRegistrationConflict,
+    pushDiagnostic,
+  } = state;
   let reportedLegacyCatalogSkip = false;
 
   const registerGatewayMethod = (
@@ -330,6 +335,47 @@ export function createNetworkRegistrars(state: PluginRegistryState) {
       return;
     }
     const id = plugin.id;
+    // A channel this plugin ceded to a preferred replacement is not its to register. Skipping here
+    // rather than resolving a collision later keeps registration order out of the outcome, and
+    // leaves a genuine duplicate — two claimants with no declaration between them — on the
+    // diagnostic path below. Both sides compare canonicalized: a plugin may register the channel
+    // under a case or alias variant of the manifest claim the cede was recorded against.
+    const cededChannelId = normalizeCededChannelId(id);
+    if (
+      record.cededChannelIds?.some(
+        (channelId) => normalizeCededChannelId(channelId) === cededChannelId,
+      )
+    ) {
+      return;
+    }
+    // Skipping the cede losers above only covers plugins that claimed the channel. A plugin that
+    // never claimed it has no cede entry to skip on, so registering first would hand it the runtime
+    // slot and push the declared replacement onto the duplicate path below -- leaving schema
+    // ownership and message transport naming different plugins, the split the cede plan exists to
+    // close. Claimants stay admissible even when they are not the winner: a set-aside declaration
+    // deliberately leaves every member registering, and the first registrant keeps the channel.
+    // A claim here means `record.channels`, matching `collectChannelClaimants` and
+    // `collectConfiguredChannelCandidateSet`. `channelPluginIdBelongsToManifest` also accepts a
+    // plugin whose id is the channel id, but that check guards the setup-entry load path -- whether
+    // a channel plugin object belongs to the manifest that shipped it -- not who owns a contested
+    // channel. `plugin-auto-enable.prefer-over.ts` states the ownership rule directly: a plugin
+    // whose id matches a channel id must never have that read as a channel claim, or it carries the
+    // channel's replacement authority into a plugin that never configured the channel. Honouring
+    // the id here would let a namesake keep a channel the declaration gave to someone else.
+    const declaredClaimants = declaredChannelClaimants.get(cededChannelId);
+    if (
+      declaredClaimants &&
+      !record.channelIds.some((claimed) => normalizeCededChannelId(claimed) === cededChannelId)
+    ) {
+      pushDiagnostic({
+        level: "error",
+        pluginId: record.id,
+        source: record.source,
+        message: `channel registration rejected: ${id} is declared by ${declaredClaimants.join(", ")}`,
+      });
+      pluginsWithChannelRegistrationConflict.add(record.id);
+      return;
+    }
     const existingRuntime = registry.channels.find((entry) => entry.plugin.id === id);
     if (registrationCapabilities.runtimeChannel && existingRuntime) {
       if (existingRuntime.pluginId === record.id) {

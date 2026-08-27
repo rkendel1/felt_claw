@@ -1,8 +1,11 @@
 // Verifies plugin loader runtime registry behavior.
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { collectAutoEnableConfiguredChannelIds } from "../config/channel-activation-candidates.js";
 import { createPluginMetadataSnapshot } from "../config/plugin-auto-enable.test-helpers.js";
+import { isPluginExplicitlySelectedByAlias } from "../config/plugin-replacement-eligibility.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
+import { normalizePluginId, normalizePluginsConfig } from "./config-state.js";
 import { setCurrentPluginMetadataSnapshot } from "./current-plugin-metadata-snapshot.js";
 import {
   getRegisteredEmbeddingProvider,
@@ -181,6 +184,80 @@ describe("resolvePluginLoadCacheContext", () => {
 
     expect(setupKey).not.toBe(fullKey);
     expect(resolvePluginLoadCacheContext({ config: {} }).channelPluginLoadIntent).toBe("full");
+  });
+
+  // Codex P1 3845532973: explicit selection reads the AUTHORED entry, and normalization drops
+  // exactly the shapes `hasMaterialPluginEntryConfig` counts — an empty `hooks` object, an
+  // `apiKey` — so a key hashing only normalized entries and `enabled` flags stayed identical
+  // while `isPluginExplicitlySelectedByAlias` flipped, suppressed the replacement's `preferOver`
+  // edge, and a cache hit returned `cededChannelIds` computed under the previous ownership.
+  it.each([
+    { name: "an empty hooks object normalization empties", entry: { hooks: {} } },
+    { name: "an apiKey normalization drops", entry: { apiKey: "zz-proof" } },
+  ])("partitions material entry presence carried only by $name", ({ entry }) => {
+    const bareConfig: OpenClawConfig = { plugins: { entries: { "zzcache-material": {} } } };
+    const materialConfig: OpenClawConfig = {
+      plugins: { entries: { "zzcache-material": entry } },
+    };
+    // Fixture reachability through the production readers: normalization really erases the
+    // difference (the outer cache key hashes normalized entries), while explicit selection —
+    // the ownership input the cede map follows — really flips on it.
+    expect(normalizePluginsConfig(materialConfig.plugins)).toEqual(
+      normalizePluginsConfig(bareConfig.plugins),
+    );
+    expect(
+      isPluginExplicitlySelectedByAlias(bareConfig, "zzcache-material", normalizePluginId),
+    ).toBe(false);
+    expect(
+      isPluginExplicitlySelectedByAlias(materialConfig, "zzcache-material", normalizePluginId),
+    ).toBe(true);
+
+    expect(resolvePluginLoadCacheContext({ config: materialConfig }).cacheKey).not.toBe(
+      resolvePluginLoadCacheContext({ config: bareConfig }).cacheKey,
+    );
+  });
+
+  // Codex review P2 on #128904: the key recorded only `enabled: true` channels, while ownership
+  // reads `enabled: false` as disabling a bundled claimant. A lone disable is also not a
+  // "configured" channel, so it was invisible on both sides of the key and a load differing from a
+  // cached one only by that disable reused the first registry and its stale cede map.
+  it("separates the cache key when a channel is explicitly disabled", () => {
+    const disabledConfig = {
+      channels: { telegram: { enabled: false } },
+    } as unknown as OpenClawConfig;
+    const absentConfig = {} as unknown as OpenClawConfig;
+
+    // Fixture reachability through the production reader, asserted against a literal rather than
+    // against the other config: comparing the two calls to each other would hold vacuously if the
+    // reader ever returned `[]` unconditionally. The contrast case shows it does not, and that a
+    // disable alongside real config still leaves the channel configured -- which is the wider
+    // collision this key now separates.
+    expect(collectAutoEnableConfiguredChannelIds(disabledConfig, {})).toEqual([]);
+    expect(collectAutoEnableConfiguredChannelIds(absentConfig, {})).toEqual([]);
+    expect(
+      collectAutoEnableConfiguredChannelIds(
+        { channels: { telegram: { enabled: false, botToken: "zz" } } } as unknown as OpenClawConfig,
+        {},
+      ),
+    ).toEqual(["telegram"]);
+
+    expect(resolvePluginLoadCacheContext({ config: disabledConfig }).cacheKey).not.toBe(
+      resolvePluginLoadCacheContext({ config: absentConfig }).cacheKey,
+    );
+  });
+
+  // The guard against the over-invalidating fix: hashing whole authored entry bodies would
+  // rebuild the registry on edits that move no activation input. Two spellings that normalize
+  // identically and agree on material presence must share one cache key.
+  it("keeps the cache key stable across immaterial authored entry edits", () => {
+    const emptyHooksKey = resolvePluginLoadCacheContext({
+      config: { plugins: { entries: { "zzcache-material": { hooks: {} } } } },
+    }).cacheKey;
+    const droppedTimeoutKey = resolvePluginLoadCacheContext({
+      config: { plugins: { entries: { "zzcache-material": { hooks: { timeoutMs: -5 } } } } },
+    }).cacheKey;
+
+    expect(droppedTimeoutKey).toBe(emptyHooksKey);
   });
 
   it("keys concrete runtime bindings by identity", () => {

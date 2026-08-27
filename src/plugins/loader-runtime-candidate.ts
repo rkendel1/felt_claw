@@ -3,6 +3,10 @@ import { describeRootFileOpenFailure, openRootFileSync } from "../infra/boundary
 import { isBundleCapabilitySupported } from "./bundle-capability-support.js";
 import { inspectBundleMcpRuntimeSupport } from "./bundle-mcp.js";
 import {
+  type AuthorizedDreamingSidecar,
+  matchesScopedPluginOrDreamingSidecar,
+} from "./channel-cede-planning.js";
+import {
   resolveEffectiveEnableState,
   resolveEffectivePluginActivationState,
   resolveMemorySlotDecision,
@@ -33,11 +37,9 @@ import { resolvePluginRegistrationPlan } from "./loader-registration-plan.js";
 import {
   applyManifestSnapshotMetadata,
   applyPluginManifestRecordDetails,
-  type AuthorizedDreamingSidecar,
   createManifestPluginRecord,
   detailPluginStartupTrace,
   isAuthorizedDreamingSidecarPlugin,
-  matchesScopedPluginOrDreamingSidecar,
   pushPluginValidationError,
   safeRealpathOrResolve,
   validatePluginConfig,
@@ -76,6 +78,7 @@ export type PluginLoadLoopState = {
 export function loadRuntimePluginCandidate(params: {
   candidate: PluginCandidate;
   manifestRecord: PluginManifestRecord;
+  cededChannelIdsByPlugin: ReadonlyMap<string, string[]>;
   context: PluginLoadCacheContext;
   options: PluginLoadOptions;
   onlyPluginIdSet: ReadonlySet<string> | null;
@@ -129,6 +132,7 @@ export function loadRuntimePluginCandidate(params: {
       manifestRecord,
       enabled: false,
       activationState,
+      cededChannelIds: params.cededChannelIdsByPlugin.get(pluginId),
     });
     duplicate.status = "disabled";
     duplicate.error = `overridden by ${existingOrigin} plugin`;
@@ -153,6 +157,7 @@ export function loadRuntimePluginCandidate(params: {
     manifestRecord,
     enabled: enableState.enabled,
     activationState,
+    cededChannelIds: params.cededChannelIdsByPlugin.get(pluginId),
   });
   applyPluginManifestRecordDetails(record, manifestRecord);
   const pluginRoot = safeRealpathOrResolve(candidate.rootDir);

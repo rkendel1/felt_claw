@@ -2683,7 +2683,7 @@ src/config/normalize-exec-safe-bin.ts	2
 src/config/official-external-channel-secret-schema.ts	4
 src/config/plugin-auto-enable.apply.ts	1
 src/config/plugin-auto-enable.detect.ts	1
-src/config/plugin-auto-enable.shared.ts	5
+src/config/plugin-auto-enable.shared.ts	4
 src/config/plugin-install-record-map.ts	3
 src/config/plugins-allowlist.ts	1
 src/config/redact-snapshot.ts	4
@@ -2948,7 +2948,7 @@ src/gateway/server-methods/chat-transcript-persistence.ts	7
 src/gateway/server-methods/chat-tts-markers.ts	1
 src/gateway/server-methods/chat.ts	2
 src/gateway/server-methods/config-write-flow.ts	1
-src/gateway/server-methods/config.ts	7
+src/gateway/server-methods/config.ts	6
 src/gateway/server-methods/cron.ts	17
 src/gateway/server-methods/device-scope-upgrade.ts	2
 src/gateway/server-methods/devices.ts	6

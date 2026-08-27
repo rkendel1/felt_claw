@@ -4,6 +4,7 @@ import {
   recordPluginInstallOwnerLookup,
   resolvePluginCandidateInstallOwner,
 } from "./candidate-install-owner.js";
+import { collectCededChannelIdsByPlugin } from "./channel-cede-planning.js";
 import { resolveEffectivePluginActivationState } from "./config-state.js";
 import { isPluginEnabledByDefaultForPlatform } from "./default-enablement.js";
 import {
@@ -27,6 +28,7 @@ import {
   activatePluginRegistry,
   createPluginLoaderLogger,
   maybeThrowOnPluginLoadError,
+  pushCededChannelWithoutOwnerDiagnostics,
   resolveAuthorizedDreamingSidecar,
 } from "./loader-shared.js";
 import type { PluginLoadOptions } from "./loader-types.js";
@@ -221,6 +223,20 @@ function loadOpenClawPluginsInternal(
       manifestRegistry,
       memorySlot,
     });
+    const { cededChannelIdsByPlugin, cededChannelOwners, declaredChannelClaimants } =
+      collectCededChannelIdsByPlugin({
+        registry: manifestRegistry,
+        config: context.cfg,
+        sourceConfig: context.activationSourceConfig,
+        env: context.env,
+        onlyPluginIdSet,
+        dreamingSidecar,
+      });
+    // Populate in place rather than reassigning: the registrars captured this map when the
+    // registry was built, which happens before the cede plan can be computed.
+    for (const [channelId, claimantIds] of declaredChannelClaimants) {
+      registryBuilder.declaredChannelClaimants.set(channelId, claimantIds);
+    }
     const pluginLoadStartMs = performance.now();
     for (const candidate of orderedCandidates) {
       const manifestRecord = manifestBySource.get(candidate.source);
@@ -230,6 +246,7 @@ function loadOpenClawPluginsInternal(
       loadRuntimePluginCandidate({
         candidate,
         manifestRecord,
+        cededChannelIdsByPlugin,
         context,
         options,
         onlyPluginIdSet,
@@ -246,6 +263,12 @@ function loadOpenClawPluginsInternal(
       logger.debug?.(
         `[plugins] loaded ${registry.plugins.length} plugin(s) (${state.pluginLoadAttemptCount} attempted) in ${pluginLoadElapsedMs.toFixed(1)}ms`,
       );
+    }
+    // Registration for a ceded channel was skipped up front, so a replacement that failed after
+    // that leaves the channel silently dead; only the finished registry can tell. Metadata and
+    // validate loads never run register, and an empty runtime catalog there proves nothing.
+    if (context.shouldLoadModules && !validateOnly) {
+      pushCededChannelWithoutOwnerDiagnostics({ registry, cededChannelOwners });
     }
     // Scoped snapshots may omit the configured memory plugin intentionally.
     if (!onlyPluginIdSet && typeof memorySlot === "string" && !state.memorySlotMatched) {

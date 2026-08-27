@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { collectAutoEnableConfiguredChannelIds } from "../config/channel-activation-candidates.js";
 import { resolveConfigEnvVars } from "../config/env-substitution.js";
 import { createConfigRuntimeEnv } from "../config/env-vars.js";
+import { resolveExternalPluginCatalogPaths } from "../config/external-plugin-catalog-paths.js";
+import { hasMaterialPluginEntryConfig } from "../config/plugin-replacement-eligibility.js";
+import { getGatewayAmbientEnvTriggerPolicy } from "../config/runtime-snapshot.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
 import { resolveRealpathOrAbsolute } from "../infra/boundary-path.js";
@@ -29,6 +33,7 @@ import {
   fingerprintPluginDiscoveryContext,
   resolvePluginDiscoveryContext,
 } from "./plugin-control-plane-context.js";
+import { getPluginMetadataLifecycleGeneration } from "./plugin-metadata-lifecycle.js";
 import { normalizePluginIdScope, serializePluginIdScope } from "./plugin-scope.js";
 import type { PluginSdkResolutionPreference } from "./sdk-alias.js";
 
@@ -135,21 +140,52 @@ function resolveBundledPackageCacheIdentity(
 function buildActivationMetadataHash(params: {
   activationSource: PluginActivationConfigSource;
   autoEnabledReasons: Readonly<Record<string, string[]>>;
+  configuredChannelIds: readonly string[];
+  externalCatalogPaths: readonly string[];
+  metadataLifecycleGeneration: number;
 }): string {
-  const enabledSourceChannels = Object.entries(
+  const configuredChannels = [...new Set(params.configuredChannelIds)].toSorted((left, right) =>
+    left.localeCompare(right),
+  );
+  // Records an explicit `false` as well as an explicit `true`, because ownership reads `false` as
+  // disabling a bundled claimant. Unlike the plugin entries below, a channel whose `enabled` is
+  // absent or non-boolean is dropped rather than recorded as null: every reader collapses those to
+  // "not configured" (`hasMeaningfulChannelConfigShallow`), so hashing them like an absent entry is
+  // what keeps the key from moving on edits that move no activation input.
+  //
+  // Recording only the `true` entries left an explicit disable invisible on both
+  // sides of the key: `collectAutoEnableConfiguredChannelIds` treats a lone disable as unconfigured,
+  // so a load that differs from a cached one only by `channels.<id>.enabled: false` hashed the same
+  // and reused the first registry's cede map — leaving the disabled claimant owning a contested
+  // built-in channel it should have ceded.
+  const sourceChannelEnabledStates = Object.entries(
     (params.activationSource.rootConfig?.channels as Record<string, unknown>) ?? {},
   )
-    .filter(([, value]) => {
+    .flatMap(([channelId, value]) => {
       if (!value || typeof value !== "object" || Array.isArray(value)) {
-        return false;
+        return [];
       }
-      return (value as { enabled?: unknown }).enabled === true;
+      const enabled = (value as { enabled?: unknown }).enabled;
+      return enabled === true || enabled === false ? [[channelId, enabled] as const] : [];
     })
-    .map(([channelId]) => channelId)
-    .toSorted((left, right) => left.localeCompare(right));
+    .toSorted(([left], [right]) => left.localeCompare(right));
   const pluginEntryStates = Object.entries(params.activationSource.plugins.entries)
     .map(([pluginId, entry]) => [pluginId, entry?.enabled ?? null] as const)
     .toSorted(([left], [right]) => left.localeCompare(right));
+  // Explicit selection reads the AUTHORED entries (`isPluginExplicitlySelectedByAlias` counts a
+  // material entry through `hasMaterialPluginEntryConfig`), and normalization drops exactly the
+  // shapes that flip it — an empty `hooks`/`subagent`/`llm` object, an `apiKey`, an `env` — so
+  // neither the normalized entries in the outer cache key nor the `enabled` states above can see
+  // a `{}` -> `{ hooks: {} }` edit that suppresses a replacement's `preferOver` edge and moves
+  // the cede map baked into a cached registry. Hash material PRESENCE, not the entry bodies:
+  // hashing whole authored entries would rebuild the registry on edits that move no activation
+  // input, and hashing normalized entries would miss these shapes entirely.
+  const materialSourceEntryIds = Object.entries(
+    params.activationSource.rootConfig?.plugins?.entries ?? {},
+  )
+    .filter(([, entry]) => hasMaterialPluginEntryConfig(entry))
+    .map(([pluginId]) => pluginId)
+    .toSorted((left, right) => left.localeCompare(right));
   const autoEnableReasonEntries = Object.entries(params.autoEnabledReasons)
     .map(([pluginId, reasons]) => [pluginId, [...reasons]] as const)
     .toSorted(([left], [right]) => left.localeCompare(right));
@@ -162,7 +198,11 @@ function buildActivationMetadataHash(params: {
         deny: params.activationSource.plugins.deny,
         memorySlot: params.activationSource.plugins.slots.memory,
         entries: pluginEntryStates,
-        enabledChannels: enabledSourceChannels,
+        materialSourceEntries: materialSourceEntryIds,
+        channelEnabledStates: sourceChannelEnabledStates,
+        configuredChannels,
+        externalCatalogPaths: params.externalCatalogPaths,
+        metadataLifecycleGeneration: params.metadataLifecycleGeneration,
         autoEnabledReasons: autoEnableReasonEntries,
       }),
     )
@@ -372,6 +412,28 @@ export function resolvePluginLoadCacheContext(options: PluginLoadOptions = {}) {
     activationMetadataKey: buildActivationMetadataHash({
       activationSource,
       autoEnabledReasons: options.autoEnabledReasons ?? {},
+      // The cede map baked into a cached registry reads channel ownership, and ownership reads
+      // which channels are meaningfully configured — a wider set than the `enabled: true` entries
+      // hashed above. Making a contested channel meaningfully configured can move the runtime
+      // owner without touching plugin entries, auto-enable reasons, or any `enabled` flag, so the
+      // key must carry the same configured-channel set the ownership policy resolves
+      // (`createConfiguredChannelOwnershipPolicy` reads the activation source config with the
+      // Gateway's recorded ambient-env-trigger policy), or a hit returns the stale cede map.
+      configuredChannelIds: collectAutoEnableConfiguredChannelIds(
+        activationSourceConfig,
+        env,
+        undefined,
+        getGatewayAmbientEnvTriggerPolicy(),
+      ),
+      // Cede planning reads `preferOver` out of the external plugin catalogs too, and which files
+      // those are is decided entirely by `OPENCLAW_PLUGIN_CATALOG_PATHS`/`OPENCLAW_MPM_CATALOG_PATHS`
+      // (falling back to the config dir). Neither variable reaches the discovery fingerprint, so
+      // without them here two loads that differ only by catalog file share one cache entry and the
+      // second gets the first's cede map — the wrong runtime channel owner. Paths distinguish
+      // concurrent environments. Same-path rewrites are not watched; a later `plugins.refresh` or
+      // installed-index write advances the lifecycle generation below before the next load.
+      externalCatalogPaths: resolveExternalPluginCatalogPaths(env),
+      metadataLifecycleGeneration: getPluginMetadataLifecycleGeneration(),
     }),
     installs: installRecords,
     env,
