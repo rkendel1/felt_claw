@@ -18,6 +18,7 @@ import {
   resolveSessionFilePathCore,
   resolveSessionFilePathOptions,
 } from "../../config/sessions/paths.js";
+import { resolveSessionStorePathForScope } from "../../config/sessions/session-store-path.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import {
@@ -1198,21 +1199,77 @@ export const usageHandlers: GatewayRequestHandlers = {
               }
             }
 
+            // A durable store row owns a named session's agent attribution. A
+            // subagent spawned from a session can leave discovery transcripts that
+            // reuse the parent sessionId; without owner-aware attribution the
+            // all-agent list would label the durable row with the subagent's id
+            // (issue #128755). Attribute each named row to its store owner and
+            // de-duplicate by store key so a reused discovery transcript cannot
+            // shadow or duplicate the owner row.
+            const attributedStoreKeys = new Set<string>();
             for (const discovered of discoveredSessions) {
               const storeMatch = storeBySessionId.get(discovered.sessionId);
               if (visibilityFilter && !storeMatch) {
                 continue;
               }
               if (storeMatch) {
-                // Named session from store
+                if (attributedStoreKeys.has(storeMatch.key)) {
+                  continue;
+                }
+                attributedStoreKeys.add(storeMatch.key);
+                // #128755: a durable row must be attributed to the agent that
+                // owns it, not to whichever subagent transcript discovery
+                // surfaced (all-agent discovery is newest-first, so a newer
+                // subagent transcript could otherwise relabel the row). Agent-
+                // prefixed keys carry their owner in the key; global/unknown
+                // resolve to the logical owner via the canonical resolver. The
+                // one exception is a scoped list request, where discovery is
+                // limited to the explicitly requested agent and its own global
+                // row must keep that agent.
+                const parsedKey = parseAgentSessionKey(storeMatch.key);
+                const ownerAgentId =
+                  parsedKey?.agentId || !effectiveAgentId
+                    ? resolveSessionStoreAgentId(config, storeMatch.key)
+                    : discovered.agentId;
+                // Re-resolve the owner's own transcript; falling back to the
+                // discovered file would let a reused subagent transcript shadow
+                // the owner (#128755). When the owner transcript is absent the
+                // row stays attributed to the owner with no usage (cold cache).
+                const ownerSessionFile =
+                  ownerAgentId === discovered.agentId
+                    ? discovered.sessionFile
+                    : resolveExistingUsageSessionFile({
+                        agentId: ownerAgentId,
+                        sessionId: discovered.sessionId,
+                        // #128755: bind the owner transcript to the canonical
+                        // durable target instead of storeMatch.entry.sessionFile.
+                        // A reused subagent transcript can leave a cross-agent
+                        // legacy JSONL path on the durable entry, and the legacy
+                        // resolver accepts absolute paths from other agents
+                        // (src/config/sessions/paths.ts resolveSessionFilePathCore).
+                        // Loading that file would pull the subagent's usage into
+                        // the owner's group. The complete target validates owner
+                        // identity (agent id + store key agent + store entry
+                        // sessionId) and returns the owner's canonical SQLite
+                        // marker, so a cross-agent legacy file is never used.
+                        sessionTarget: {
+                          agentId: ownerAgentId,
+                          sessionId: discovered.sessionId,
+                          sessionKey: storeMatch.key,
+                          storePath: resolveSessionStorePathForScope({
+                            agentId: ownerAgentId,
+                            sessionKey: storeMatch.key,
+                          }),
+                        },
+                      });
                 maybeMergeFamilyEntry({
                   mergedEntries,
                   groupingMode,
                   base: {
                     key: storeMatch.key,
-                    agentId: discovered.agentId,
+                    agentId: ownerAgentId,
                     sessionId: discovered.sessionId,
-                    sessionFile: discovered.sessionFile,
+                    sessionFile: ownerSessionFile ?? "",
                     label: storeMatch.entry.label,
                     updatedAt: storeMatch.entry.updatedAt ?? discovered.mtime,
                     storeEntry: storeMatch.entry,
