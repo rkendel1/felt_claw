@@ -25,6 +25,10 @@ import {
   NODE_WORKER_SUPERVISOR_PROTOCOL_FEATURE,
   type NodeWorkerCapacitySnapshot,
 } from "../infra/node-runner-inventory.js";
+import {
+  resolveGatewayClientDeviceFamily,
+  resolveGatewayClientPlatform,
+} from "../shared/gateway-client-platform.js";
 import { VERSION } from "../version.js";
 import { configureNodeHost, type NodeHostGatewayConfig } from "./config.js";
 import { createNodeHostGatewayCandidateConnection } from "./gateway-candidate-connection.js";
@@ -539,6 +543,7 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
       writeStderrLine(`node host gateway endpoint persistence failed: ${String(error)}`);
     });
   };
+  const gatewayDeviceFamily = resolveGatewayClientDeviceFamily(process.platform);
 
   const client = createNodeHostGatewayCandidateConnection({
     candidates: gatewayCandidates,
@@ -552,7 +557,8 @@ export async function runNodeHost(opts: NodeHostRunOptions): Promise<void> {
       clientName: GATEWAY_CLIENT_NAMES.NODE_HOST,
       clientDisplayName: displayName,
       clientVersion: VERSION,
-      ...resolveNodeHostGatewayPlatformIdentity(process.platform),
+      platform: resolveGatewayClientPlatform(process.platform),
+      deviceFamily: gatewayDeviceFamily,
       mode: GATEWAY_CLIENT_MODES.NODE,
       role: "node",
       scopes: [],
