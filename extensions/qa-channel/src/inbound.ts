@@ -1,6 +1,6 @@
 import {
   buildChannelInboundEventContext,
-  resolveChannelInboundRouteEnvelope,
+  createChannelInboundEnvelopeBuilder,
   toInboundMediaFactsWithMetadata,
 } from "openclaw/plugin-sdk/channel-inbound";
 // Qa Channel plugin module implements inbound behavior.
@@ -14,6 +14,7 @@ import {
   sanitizeQaBusToolCallArguments,
   type QaBusToolCall,
 } from "openclaw/plugin-sdk/qa-channel-protocol";
+import { resolveAgentRoute, resolveThreadSessionKeys } from "openclaw/plugin-sdk/routing";
 import {
   buildQaTarget,
   deleteQaBusMessage,
@@ -270,11 +271,11 @@ export async function handleQaInbound(params: {
   channelRuntime?: PluginRuntime["channel"];
 }) {
   const channelRuntime = params.channelRuntime ?? getQaChannelRuntime().channel;
+  const config = params.config as OpenClawConfig;
   const inbound = params.message;
   const target = buildQaTarget({
     chatType: inbound.conversation.kind,
     conversationId: inbound.conversation.id,
-    threadId: inbound.threadId,
   });
   const toolCalls: QaBusToolCall[] = [];
   const preview = createQaReplyPreview({
@@ -283,8 +284,8 @@ export async function handleQaInbound(params: {
     target,
     toolCalls,
   });
-  const { route, buildEnvelope } = resolveChannelInboundRouteEnvelope({
-    cfg: params.config as OpenClawConfig,
+  const route = resolveAgentRoute({
+    cfg: config,
     channel: params.channelId,
     accountId: params.account.accountId,
     peer: {
@@ -298,10 +299,19 @@ export async function handleQaInbound(params: {
     },
   });
   const isGroup = inbound.conversation.kind !== "direct";
+  const threadKeys = resolveThreadSessionKeys({
+    baseSessionKey: route.sessionKey,
+    threadId: inbound.threadId,
+    parentSessionKey: isGroup ? route.sessionKey : undefined,
+  });
+  const buildEnvelope = createChannelInboundEnvelopeBuilder({
+    cfg: config,
+    route: { agentId: route.agentId, sessionKey: threadKeys.sessionKey },
+  });
   const wasMentioned = isGroup
     ? channelRuntime.mentions.matchesMentionPatterns(
         inbound.text,
-        channelRuntime.mentions.buildMentionRegexes(params.config as OpenClawConfig, route.agentId),
+        channelRuntime.mentions.buildMentionRegexes(config, route.agentId),
       )
     : undefined;
   const groupConfig = isGroup
@@ -317,10 +327,10 @@ export async function handleQaInbound(params: {
         agentId: route.agentId,
         sessionPrefix: "qa-channel:slash",
         userId: inbound.senderId,
-        targetSessionKey: route.sessionKey,
+        targetSessionKey: threadKeys.sessionKey,
       })
     : undefined;
-  const sessionKey = commandTargets?.sessionKey ?? route.sessionKey;
+  const sessionKey = commandTargets?.sessionKey ?? threadKeys.sessionKey;
   const access = await resolveStableChannelMessageIngress({
     channelId: params.channelId,
     accountId: params.account.accountId,
@@ -393,6 +403,7 @@ export async function handleQaInbound(params: {
       accountId: route.accountId,
       routeSessionKey: sessionKey,
       dispatchSessionKey: sessionKey,
+      parentSessionKey: threadKeys.parentSessionKey,
     },
     reply: {
       to: target,
@@ -422,10 +433,10 @@ export async function handleQaInbound(params: {
   });
 
   await channelRuntime.inbound.dispatch({
-    cfg: params.config as OpenClawConfig,
+    cfg: config,
     channel: params.channelId,
     accountId: params.account.accountId,
-    route: { agentId: route.agentId, dmScope: route.dmScope, sessionKey: route.sessionKey },
+    route: { agentId: route.agentId, dmScope: route.dmScope, sessionKey: threadKeys.sessionKey },
     ctxPayload,
     delivery: {
       deliver: async (payload, info) => {
@@ -463,10 +474,7 @@ export async function handleQaInbound(params: {
             text,
             isError: reply?.isError,
             mediaUrls,
-            mediaLocalRoots: getAgentScopedMediaLocalRoots(
-              params.config as OpenClawConfig,
-              route.agentId,
-            ),
+            mediaLocalRoots: getAgentScopedMediaLocalRoots(config, route.agentId),
             threadId: inbound.threadId,
             replyToId: inbound.id,
           });
