@@ -1439,6 +1439,60 @@ describe("runGatewayUpdate", () => {
     const { runCommand } = await createDevGitRunner({
       candidateShas: ["upstream123", "older123"],
       onCommand: (key, options) => {
+        if (
+          key === "pnpm install --ignore-scripts" &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          preflightInstallAttempts += 1;
+        }
+        if (key === "pnpm build" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightBuildAttempts += 1;
+          if (preflightBuildAttempts === 1) {
+            return { stderr: "tip build failed", code: 1 };
+          }
+        }
+        return undefined;
+      },
+    });
+
+    const result = await withMockedWindowsPlatform(() =>
+      runWithCommand(runCommand, { channel: "dev" }),
+    );
+
+    expect(result.status).toBe("ok");
+    expect(preflightInstallAttempts).toBe(1);
+    expect(preflightBuildAttempts).toBe(2);
+    expect(
+      result.steps.some(
+        (step) =>
+          step.name === "preflight deps install (ignore scripts) (older123)" &&
+          step.stdoutTail?.includes("dependency fingerprint already installed") === true,
+      ),
+    ).toBe(true);
+  });
+
+  it("does not reuse dependency state when lifecycle scripts can run", async () => {
+    await setupGitPackageManagerFixture();
+    let preflightBuildAttempts = 0;
+    let preflightInstallAttempts = 0;
+    const { runCommand } = await createDevGitRunner({
+      candidateShas: ["upstream123", "older123"],
+      onCommand: async (key, options) => {
+        if (
+          key.startsWith("git -C ") &&
+          key.includes(" checkout --detach ") &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          await fs.mkdir(path.join(options.cwd, "scripts"), { recursive: true });
+          const script = key.endsWith(" upstream123") ? "first" : "second";
+          await fs.writeFile(
+            path.join(options.cwd, "scripts", "postinstall-bundled-plugins.mjs"),
+            `console.log(${JSON.stringify(script)});\n`,
+            "utf-8",
+          );
+        }
         if (key === "pnpm install" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
           preflightInstallAttempts += 1;
         }
@@ -1455,7 +1509,7 @@ describe("runGatewayUpdate", () => {
     const result = await runWithCommand(runCommand, { channel: "dev" });
 
     expect(result.status).toBe("ok");
-    expect(preflightInstallAttempts).toBe(1);
+    expect(preflightInstallAttempts).toBe(2);
     expect(preflightBuildAttempts).toBe(2);
     expect(
       result.steps.some(
@@ -1463,7 +1517,7 @@ describe("runGatewayUpdate", () => {
           step.name === "preflight deps install (older123)" &&
           step.stdoutTail?.includes("dependency fingerprint already installed") === true,
       ),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("reinstalls dependencies when package-manager configuration changes", async () => {

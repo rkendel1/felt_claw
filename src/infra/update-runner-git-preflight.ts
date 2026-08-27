@@ -435,12 +435,18 @@ async function testPreflightCandidates(params: {
         ? `preflight deps install (ignore scripts) (${shortSha})`
         : `preflight deps install (${shortSha})`;
       const installEnv = resolveInstallEnv(manager.manager, manager.env);
-      const dependencyFingerprint = await resolvePreflightDependencyFingerprint(
-        params.worktreeDir,
-        manager.manager,
-        installArgv,
-        installEnv,
-      );
+      // Normal installs execute lifecycle scripts whose source and side effects
+      // are not fully represented by the dependency metadata fingerprint. Only
+      // script-suppressed installs can safely reuse a prior candidate's state.
+      const canReuseDependencyInstall = installArgv.includes("--ignore-scripts");
+      const dependencyFingerprint = canReuseDependencyInstall
+        ? await resolvePreflightDependencyFingerprint(
+            params.worktreeDir,
+            manager.manager,
+            installArgv,
+            installEnv,
+          )
+        : null;
       const dependenciesAlreadyInstalled =
         dependencyFingerprint !== null &&
         installedDependencyFingerprints.has(dependencyFingerprint);
