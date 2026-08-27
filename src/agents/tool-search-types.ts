@@ -135,7 +135,7 @@ export type ToolSearchCatalogRef = {
   onDispose?: () => void;
 };
 
-export type CodeModeBridgeMethod = "search" | "describe" | "call";
+export type CodeModeBridgeMethod = "search" | "describe" | "call" | "callValue";
 
 export type CodeModeChildMessage =
   | { type: "result"; ok: true; value: unknown }
