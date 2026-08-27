@@ -6,6 +6,7 @@ import {
 } from "../../../context-engine/types.js";
 import { listActiveProcessSessionReferences } from "../../bash-process-references.js";
 import { resolveProcessToolScopeKey } from "../../bash-process-scope.js";
+import { normalizeUsage } from "../../usage.js";
 import { buildEmbeddedCompactionRuntimeContext } from "../compaction-runtime-context.js";
 import {
   compactContextEngineWithSafetyTimeout,
@@ -13,6 +14,7 @@ import {
 } from "../compaction-safety-timeout.js";
 import { resolveContextEngineCapabilities } from "../context-engine-capabilities.js";
 import { log } from "../logger.js";
+import { mergeUsageIntoAccumulator } from "../usage-accumulator.js";
 import type { EmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
 import type { PreparedEmbeddedRunInput } from "./execution-context.js";
 import type { RunEmbeddedAgentParams } from "./params.js";
@@ -66,6 +68,7 @@ export type EmbeddedRunCompactionRecoveryInput = {
   };
   prepareCompactedTranscriptRetry: () => Promise<void>;
   armPostCompactionGuard: () => void;
+  usageAccumulator?: import("../usage-accumulator.js").UsageAccumulator;
 };
 
 /** Preserve one prepared owner snapshot for both timeout and overflow recovery. */
@@ -177,6 +180,9 @@ export async function compactEmbeddedRunForRecovery(
     resolveCompactionTimeoutMs(runParams.config),
     runParams.abortSignal,
   );
+  if (input.usageAccumulator && result.ok && result.compacted && result.result?.usage) {
+    mergeUsageIntoAccumulator(input.usageAccumulator, normalizeUsage(result.result.usage));
+  }
   return { result, runtimeContext, runtimeSettings };
 }
 

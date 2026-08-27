@@ -530,6 +530,7 @@ export async function executePreparedCompactionSession(runtime: PreparedCompacti
                 ? {
                     summary: clientResult.summary,
                     firstKeptEntryId: clientResult.firstKeptEntryId,
+                    ...(clientResult.usage ? { usage: clientResult.usage } : {}),
                   }
                 : { kind: "server-endpoint" as const }),
               tokensBefore: serverResult

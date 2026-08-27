@@ -267,5 +267,6 @@ export async function generateBranchSummary(
     summary,
     readFiles,
     modifiedFiles,
+    usage: response.usage,
   });
 }
