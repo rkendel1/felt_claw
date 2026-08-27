@@ -86,11 +86,37 @@ describe("prepareEmbeddedAttemptTrajectory", () => {
       "session.started",
       expect.objectContaining({ toolCount: 7, clientToolCount: 2 }),
     );
+    expect(recorder.recordEvent).toHaveBeenNthCalledWith(
+      1,
+      "session.started",
+      expect.not.objectContaining({ authProfileId: expect.anything() }),
+    );
     expect(recorder.recordEvent).toHaveBeenNthCalledWith(2, "trace.metadata", {
       trace: "metadata",
     });
     expect(hoisted.buildTrajectoryRunMetadata).toHaveBeenCalledWith(
       expect.objectContaining({ fastMode: true, provider: "provider-1" }),
+    );
+  });
+
+  it("records the runtime-forwarded authProfileId in session.started when present", async () => {
+    const recorder = { recordEvent: vi.fn() };
+    hoisted.createTrajectoryRuntimeRecorder.mockReturnValue(recorder);
+    const base = createInput();
+    const result = await prepareEmbeddedAttemptTrajectory({
+      ...base,
+      attempt: {
+        ...base.attempt,
+        runtimePlan: { auth: { forwardedAuthProfileId: "profile-42" } },
+      },
+    } as never);
+
+    expect(result).toBe(recorder);
+
+    expect(recorder.recordEvent).toHaveBeenNthCalledWith(
+      1,
+      "session.started",
+      expect.objectContaining({ authProfileId: expect.stringMatching(/^[a-f0-9]{16}$/) }),
     );
   });
 
