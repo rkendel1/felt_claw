@@ -483,11 +483,13 @@ function createNpmUpdateFixture(params: {
   installerVersion?: string;
   installerResolvedSpec?: string;
   peerDependencies?: Record<string, string>;
+  runnable?: boolean;
 }) {
   const installPath = createInstalledPackageDir({
     name: params.packageName,
     version: params.installedVersion,
     ...(params.peerDependencies ? { peerDependencies: params.peerDependencies } : {}),
+    runnable: params.runnable,
   });
   if (params.registryVersion) {
     mockNpmViewMetadata({
@@ -1034,6 +1036,102 @@ describe("updateNpmInstalledPlugins", () => {
       );
     },
   );
+
+  it.each([
+    { channel: "stable" as const, expectedSpec: "@openclaw/codex@2026.5.3" },
+    { channel: "beta" as const, expectedSpec: "@openclaw/codex@beta" },
+  ])(
+    "uses the same $channel release-bound Codex spec as update preflight",
+    async ({ channel, expectedSpec }) => {
+      const registryVersion = channel === "stable" ? "2026.5.3" : "2026.5.3-beta.1";
+      const { config } = createNpmUpdateFixture({
+        pluginId: "codex",
+        packageName: "@openclaw/codex",
+        installedVersion: "2026.5.2",
+        registryVersion,
+        installerVersion: registryVersion,
+        installerResolvedSpec: `@openclaw/codex@${registryVersion}`,
+      });
+
+      await updatePlugin(config, "codex", {
+        officialPluginUpdateChannel: channel,
+        coreVersion: "2026.5.3",
+        versionBoundToCorePluginIds: new Set(["codex"]),
+      });
+
+      expect(npmInstallCall()?.spec).toBe(expectedSpec);
+    },
+  );
+
+  it("preserves a runnable version-bound companion when its stable cohort is unavailable", async () => {
+    runCommandWithTimeoutMock.mockResolvedValueOnce({
+      code: 1,
+      stdout: "",
+      stderr:
+        "npm ERR! code ETARGET\\nnpm ERR! No matching version found for @openclaw/codex@2026.5.3",
+    });
+    const { config, installPath } = createNpmUpdateFixture({
+      pluginId: "codex",
+      packageName: "@openclaw/codex",
+      installedVersion: "2026.5.2",
+      runnable: true,
+    });
+
+    const result = await updatePlugin(config, "codex", {
+      updateChannel: "stable",
+      coreVersion: "2026.5.3",
+      versionBoundToCorePluginIds: new Set(["codex"]),
+      disableOnFailure: true,
+    });
+
+    expect(installPluginFromNpmSpecMock).not.toHaveBeenCalled();
+    expect(result.changed).toBe(false);
+    expect(result.config.plugins?.installs?.codex?.installPath).toBe(installPath);
+    expect(result.config.plugins?.entries?.codex?.enabled).not.toBe(false);
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({
+        pluginId: "codex",
+        status: "unchanged",
+        currentVersion: "2026.5.2",
+        nextVersion: "2026.5.2",
+      }),
+    ]);
+  });
+
+  it("preserves a runnable version-bound companion when npm normalizes E404", async () => {
+    runCommandWithTimeoutMock.mockResolvedValueOnce({
+      code: 1,
+      stdout: "",
+      stderr:
+        "npm ERR! code E404\nnpm ERR! 404 '@openclaw/codex@2026.5.3' is not in this registry.",
+    });
+    const { config, installPath } = createNpmUpdateFixture({
+      pluginId: "codex",
+      packageName: "@openclaw/codex",
+      installedVersion: "2026.5.2",
+      runnable: true,
+    });
+
+    const result = await updatePlugin(config, "codex", {
+      updateChannel: "stable",
+      coreVersion: "2026.5.3",
+      versionBoundToCorePluginIds: new Set(["codex"]),
+      disableOnFailure: true,
+    });
+
+    expect(installPluginFromNpmSpecMock).not.toHaveBeenCalled();
+    expect(result.changed).toBe(false);
+    expect(result.config.plugins?.installs?.codex?.installPath).toBe(installPath);
+    expect(result.config.plugins?.entries?.codex?.enabled).not.toBe(false);
+    expect(result.outcomes).toEqual([
+      expect.objectContaining({
+        pluginId: "codex",
+        status: "unchanged",
+        currentVersion: "2026.5.2",
+        nextVersion: "2026.5.2",
+      }),
+    ]);
+  });
 
   it("retains the default fallback for a targeted official beta update", async () => {
     installPluginFromNpmSpecMock

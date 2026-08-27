@@ -64,6 +64,7 @@ import {
   type UpdateCommandOptions,
 } from "./shared.js";
 import { suppressDeprecations } from "./suppress-deprecations.js";
+import { assessUpdateCommandCompanions } from "./update-command-companions.js";
 import { maybeRepairLegacyConfigForUpdateChannel } from "./update-command-config.js";
 import { printUpdateDryRun } from "./update-command-dry-run.js";
 import { executeMutableUpdate } from "./update-command-execution.js";
@@ -511,7 +512,22 @@ async function updateCommandInternal(
     return;
   }
 
+  const assessCompanions = async () =>
+    updateInstallKind === "package" && targetVersion
+      ? await assessUpdateCommandCompanions({
+          root,
+          processEnv: process.env,
+          invocationCwd,
+          allowBlockedServiceRead: opts.dryRun === true,
+          configSnapshot,
+          channel,
+          targetVersion,
+          timeoutMs: updateStepTimeoutMs,
+        })
+      : undefined;
+
   if (opts.dryRun) {
+    const companionAssessment = await assessCompanions();
     await printUpdateDryRun({
       root,
       installKind,
@@ -532,6 +548,8 @@ async function updateCommandInternal(
       managedServiceRootRedirect,
       explicitTag,
       packageSchemaPreflight,
+      companionPlugins: companionAssessment?.companions,
+      companionPluginWarning: companionAssessment?.warning,
       timeoutMs: updateStepTimeoutMs,
       opts,
     });
@@ -614,6 +632,24 @@ async function updateCommandInternal(
   await assertOpenClawStateWriteAllowedAtPath({
     databasePath: resolveOpenClawStateSqlitePath(process.env),
   });
+  // Keep the registry evidence adjacent to the mutation it describes, but before service stop.
+  const companionAssessment = await assessCompanions();
+  if (!opts.json && companionAssessment) {
+    defaultRuntime.log(theme.heading("Configured companion availability (advisory):"));
+    for (const plugin of companionAssessment.companions ?? []) {
+      const resolved = plugin.resolvedVersion ? ` -> ${plugin.resolvedVersion}` : "";
+      defaultRuntime.log(
+        theme.muted(
+          `  ${plugin.pluginId}: ${plugin.status}${resolved}${plugin.reason ? ` (${plugin.reason})` : ""}`,
+        ),
+      );
+    }
+    if (companionAssessment.warning) {
+      defaultRuntime.log(theme.warn(`  Omitted: ${companionAssessment.warning}.`));
+    }
+    defaultRuntime.log("");
+  }
+
   await disableCurrentOpenClawUpdateLaunchdJob().catch(() => undefined);
 
   const showProgress = !opts.json && process.stdout.isTTY;
@@ -624,7 +660,8 @@ async function updateCommandInternal(
 
   const { progress, stop } = createUpdateProgress(showProgress);
   const startedAt = Date.now();
-  const preUpdatePluginInstallRecords = await loadInstalledPluginIndexInstallRecords();
+  const preUpdatePluginInstallRecords =
+    companionAssessment?.installRecords ?? (await loadInstalledPluginIndexInstallRecords());
 
   const execution = await executeMutableUpdate({
     root,

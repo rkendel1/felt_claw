@@ -1,5 +1,9 @@
 import path from "node:path";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import {
+  collectConfiguredRuntimePluginIds,
+  VERSION_BOUND_RUNTIME_PLUGIN_IDS,
+} from "../../commands/doctor/shared/configured-runtime-plugin-installs.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { PluginInstallRecord } from "../../config/types.plugins.js";
 import { pathExists } from "../../infra/fs-safe.js";
@@ -36,6 +40,14 @@ export function resolvePostSyncPluginUpdateSkipIds(params: {
     ...params.switchedToNpm,
     ...params.repairedMissingPayloadIds,
   ]);
+}
+
+export function resolveVersionBoundToCorePluginIds(config: OpenClawConfig): ReadonlySet<string> {
+  return new Set(
+    collectConfiguredRuntimePluginIds(config).filter((pluginId) =>
+      VERSION_BOUND_RUNTIME_PLUGIN_IDS.has(pluginId),
+    ),
+  );
 }
 
 function isTrackedPackageInstallRecord(record: PluginInstallRecord): boolean {

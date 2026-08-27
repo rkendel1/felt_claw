@@ -563,6 +563,11 @@ describe("update-cli", () => {
   };
 
   const baseConfig = {} as OpenClawConfig;
+  const codexRuntimeConfig = {
+    agents: {
+      defaults: { models: { "openai/gpt-5.6": { agentRuntime: { id: "codex" } } } },
+    },
+  } satisfies OpenClawConfig;
   const baseSnapshot: ConfigFileSnapshot = {
     path: "/tmp/openclaw-config.json",
     exists: true,
@@ -3605,11 +3610,65 @@ describe("update-cli", () => {
   });
 
   it("does not clean managed-service handoffs during a JSON dry run", async () => {
+    vi.mocked(readConfigFileSnapshot).mockResolvedValue(configSnapshot(codexRuntimeConfig));
     await updateCommand({ dryRun: true, json: true, channel: "beta" });
 
     expect(cleanupStaleManagedServiceUpdateHandoffs).not.toHaveBeenCalled();
     expectNoSideEffects(replaceConfigFile, runGatewayUpdate, runDaemonInstall);
-    expect(defaultRuntime.writeJson).toHaveBeenCalled();
+    expect(lastWriteJsonCall()).toMatchObject({
+      dryRun: true,
+      companionPlugins: [{ pluginId: "codex", status: "unknown" }],
+    });
+  });
+
+  it("assesses companions from the matching managed profile during a dry run", async () => {
+    const tempDir = tempDirs.make("openclaw-update-managed-companion-");
+    const { nodeModules, pkgRoot, entryPath } = await setupInstalledPackageRoot(tempDir);
+    mockNpmGlobalRoot(nodeModules);
+    primeServiceCommand(["node", entryPath, "gateway", "run"], {
+      OPENCLAW_PROFILE: "work",
+      NPM_CONFIG_USERCONFIG: "/managed/.npmrc",
+    });
+    vi.mocked(readConfigFileSnapshot).mockImplementation(async () =>
+      configSnapshot(process.env.OPENCLAW_PROFILE === "work" ? codexRuntimeConfig : {}),
+    );
+
+    await updateCommand({ dryRun: true, json: true });
+
+    const companionCall = commandCalls().find(
+      ([argv]) => argv[0] === "npm" && argv[1] === "view" && argv[2]?.includes("@openclaw/codex"),
+    );
+    expect(companionCall?.[1]?.baseEnv).toMatchObject({ OPENCLAW_PROFILE: "work" });
+    expect(lastWriteJsonCall()).toMatchObject({
+      root: pkgRoot,
+      companionPlugins: [{ pluginId: "codex" }],
+    });
+  });
+
+  it("does not fall back to the caller profile when the managed profile cannot be read", async () => {
+    const tempDir = tempDirs.make("openclaw-update-managed-companion-failure-");
+    const { nodeModules, entryPath } = await setupInstalledPackageRoot(tempDir);
+    mockNpmGlobalRoot(nodeModules);
+    primeServiceCommand(["node", entryPath, "gateway", "run"], { OPENCLAW_PROFILE: "work" });
+    vi.mocked(readConfigFileSnapshot).mockImplementation(async () => {
+      if (process.env.OPENCLAW_PROFILE === "work") {
+        throw new Error("managed profile unreadable");
+      }
+      return configSnapshot(codexRuntimeConfig);
+    });
+
+    await updateCommand({ dryRun: true, json: true });
+
+    expect(
+      commandCalls().find(
+        ([argv]) => argv[0] === "npm" && argv[1] === "view" && argv[2]?.includes("@openclaw/codex"),
+      ),
+    ).toBeUndefined();
+    expect(lastWriteJsonCall()).toMatchObject({
+      companionPluginWarning: "managed Gateway profile could not be read",
+    });
+    expect(lastWriteJsonCall()).not.toHaveProperty("companionPlugins");
+    expectNoSideEffects(replaceConfigFile, runGatewayUpdate, runDaemonInstall);
   });
 
   it("does not clean managed-service handoffs before rejecting an invalid timeout", async () => {
@@ -4792,6 +4851,7 @@ describe("update-cli", () => {
     mockRunningManagedGateway();
     mockFileBackedPathExists();
     mockNpmGlobalRoot(nodeModules);
+    vi.mocked(readConfigFileSnapshot).mockResolvedValue(configSnapshot(codexRuntimeConfig));
 
     await runWithGatewayServiceEnv({ yes: true });
     platformSpy.mockRestore();
@@ -4809,6 +4869,16 @@ describe("update-cli", () => {
     expect(serviceStopCall?.env?.OPENCLAW_SERVICE_MARKER).toBe("openclaw");
     expect(serviceStopCall?.env?.OPENCLAW_SERVICE_KIND).toBe("gateway");
     const serviceStopCallOrder = serviceStop.mock.invocationCallOrder[0];
+    const companionProbeIndex = vi
+      .mocked(runCommandWithTimeout)
+      .mock.calls.findIndex(
+        ([argv]) =>
+          argv[0] === "npm" && argv[1] === "view" && argv[2]?.startsWith("@openclaw/codex@"),
+      );
+    const companionProbeOrder = requireValue(
+      vi.mocked(runCommandWithTimeout).mock.invocationCallOrder[companionProbeIndex],
+      "companion probe order",
+    );
     const requiredServiceStopCallOrder = requireValue(
       serviceStopCallOrder,
       "service stop call order",
@@ -4840,6 +4910,7 @@ describe("update-cli", () => {
       }),
     );
     expect(sigintListenerOrder).toBeLessThan(suspendOrder);
+    expect(companionProbeOrder).toBeLessThan(requiredServiceStopCallOrder);
     expect(suspendOrder).toBeLessThan(requiredServiceStopCallOrder);
     expect(requiredServiceStopCallOrder).toBeLessThan(requiredNpmInstallCallOrder);
     expect(requiredNpmInstallCallOrder).toBeLessThan(resumeOrder);

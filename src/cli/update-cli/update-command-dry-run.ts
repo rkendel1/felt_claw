@@ -5,6 +5,7 @@ import type { UpdateRunResult } from "../../infra/update-runner.js";
 import { defaultRuntime } from "../../runtime.js";
 import type { OpenClawDatabaseSchemaPreflight } from "../../state/openclaw-database-preflight.js";
 import { resolveGlobalManager } from "./shared.js";
+import type { UpdateCandidateCompanion } from "./update-candidate-companions.js";
 import { formatSchemaRefusalLines, hasSchemaRefusal } from "./update-command-git.js";
 import type { ManagedServiceRootRedirect } from "./update-command-service.js";
 
@@ -24,6 +25,8 @@ type UpdateDryRunPreview = {
   currentVersion: string | null;
   targetVersion: string | null;
   downgradeRisk: boolean;
+  companionPlugins?: UpdateCandidateCompanion[];
+  companionPluginWarning?: string;
   actions: string[];
   notes: string[];
 };
@@ -50,6 +53,24 @@ function printDryRunPreview(preview: UpdateDryRunPreview, jsonMode: boolean): vo
   }
   if (preview.downgradeRisk) {
     defaultRuntime.log(theme.warn("  Downgrade confirmation would be required in a real run."));
+  }
+  if (preview.companionPlugins) {
+    defaultRuntime.log("");
+    defaultRuntime.log(theme.heading("Configured companion availability:"));
+    for (const plugin of preview.companionPlugins) {
+      const resolved = plugin.resolvedVersion ? ` -> ${plugin.resolvedVersion}` : "";
+      const reason = plugin.reason ? ` (${plugin.reason})` : "";
+      defaultRuntime.log(`  - ${plugin.pluginId}: ${plugin.status}${resolved}${reason}`);
+    }
+    if (preview.companionPlugins.length === 0) {
+      defaultRuntime.log(`  ${theme.muted("No configured version-bound companions found.")}`);
+    }
+    defaultRuntime.log(theme.muted("  Advisory only; this does not change update policy."));
+  }
+  if (preview.companionPluginWarning) {
+    defaultRuntime.log(
+      theme.warn(`  Companion availability omitted: ${preview.companionPluginWarning}`),
+    );
   }
 
   defaultRuntime.log("");
@@ -87,6 +108,8 @@ export async function printUpdateDryRun(params: {
   managedServiceRootRedirect: ManagedServiceRootRedirect | null;
   explicitTag: string | null;
   packageSchemaPreflight: OpenClawDatabaseSchemaPreflight;
+  companionPlugins?: UpdateCandidateCompanion[];
+  companionPluginWarning?: string;
   timeoutMs: number;
   opts: { tag?: string; json?: boolean };
 }): Promise<void> {
@@ -171,6 +194,10 @@ export async function printUpdateDryRun(params: {
       currentVersion: params.currentVersion,
       targetVersion: params.targetVersion,
       downgradeRisk: params.downgradeRisk,
+      ...(params.companionPlugins ? { companionPlugins: params.companionPlugins } : {}),
+      ...(params.companionPluginWarning
+        ? { companionPluginWarning: params.companionPluginWarning }
+        : {}),
       actions,
       notes,
     },

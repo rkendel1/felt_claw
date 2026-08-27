@@ -30,7 +30,6 @@ import {
   resolveClawHubInstallSpecsForUpdateChannel,
   resolveNpmInstallSpecsForUpdateChannel,
 } from "./install-channel-specs.js";
-import { PLUGIN_INSTALL_ERROR_CODE } from "./install.js";
 import { checkMinHostVersion } from "./min-host-version.js";
 import * as officialInstallRecords from "./official-external-install-records.js";
 import {
@@ -38,6 +37,9 @@ import {
   resolveOfficialExternalPluginInstall,
 } from "./official-external-plugin-catalog.js";
 import { satisfiesPluginApiRange, resolvePackagePluginApiRange } from "./package-compat.js";
+import { isUnavailableNpmTarget } from "./update-source-availability.js";
+
+export { isUnavailableNpmTarget };
 
 /** Logger surface used by plugin update flows. */
 export type PluginUpdateLogger = {
@@ -427,13 +429,6 @@ export function shouldFallbackBetaClawHubUpdate(result: { ok: false; code?: stri
   return shouldFallbackClawHubToDefault(result);
 }
 
-function isUnavailableNpmTarget(result: { ok: false; code?: string; error: string }): boolean {
-  return (
-    result.code === PLUGIN_INSTALL_ERROR_CODE.NPM_PACKAGE_NOT_FOUND ||
-    /\b(ETARGET|notarget)\b|No matching version found|dist-tag|tag .*not found/i.test(result.error)
-  );
-}
-
 export function describeBetaNpmFallback(params: {
   pluginId: string;
   betaSpec: string | undefined;
@@ -667,6 +662,7 @@ export function resolveNpmUpdateSpecs(params: {
   updateChannel?: UpdateChannel;
   officialPackageName?: string;
   coreVersion?: string;
+  versionBoundToCore?: boolean;
 }): {
   installSpec?: string;
   recordSpec?: string;
@@ -686,6 +682,7 @@ export function resolveNpmUpdateSpecs(params: {
     updateChannel: params.updateChannel,
     officialPackageName: params.officialPackageName,
     coreVersion: params.coreVersion,
+    versionBoundToCore: params.versionBoundToCore,
   });
 }
 

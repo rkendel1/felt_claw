@@ -1,9 +1,13 @@
 import { readConfigFileSnapshot } from "../../config/config.js";
 import type { ConfigFileSnapshot } from "../../config/types.openclaw.js";
 import type { PluginInstallRecord } from "../../config/types.plugins.js";
+import { mergeGatewayServiceEnv } from "../../daemon/service-env-merge.js";
+import { resolveGatewayService } from "../../daemon/service.js";
 import { loadInstalledPluginIndexInstallRecords } from "../../plugins/installed-plugin-index-records.js";
 import { resolveOwnedManagedUpdateEnv } from "./update-command-service-env.js";
 import {
+  gatewayServiceCommandUsesRoot,
+  isGatewayServiceManagementAllowedForUpdate,
   stripGatewayServiceMarkerEnv,
   type PreManagedServiceStop,
 } from "./update-command-service.js";
@@ -13,6 +17,20 @@ export type OwnedManagedUpdateContext = {
   configSnapshot: ConfigFileSnapshot;
   pluginInstallRecords: Record<string, PluginInstallRecord>;
 };
+
+type OwnedManagedUpdateContextInspection =
+  | { status: "none" }
+  | { status: "ready"; context: OwnedManagedUpdateContext }
+  | { status: "unavailable" };
+
+function resolveOwnedManagedContextEnv(params: {
+  processEnv: NodeJS.ProcessEnv;
+  serviceEnv: NodeJS.ProcessEnv;
+  serviceDefinitionEnv?: NodeJS.ProcessEnv;
+  invocationCwd?: string;
+}): NodeJS.ProcessEnv {
+  return stripGatewayServiceMarkerEnv(resolveOwnedManagedUpdateEnv(params));
+}
 
 /** Run one update phase under the stopped managed Gateway's authoritative environment. */
 export async function withOwnedManagedUpdateEnv<T>(
@@ -68,4 +86,44 @@ export async function captureOwnedManagedUpdateContext(params: {
     const pluginInstallRecords = await loadInstalledPluginIndexInstallRecords({ env });
     return { env, configSnapshot, pluginInstallRecords };
   });
+}
+
+/** Read the matching managed Gateway profile without stopping or mutating it. */
+export async function inspectOwnedManagedUpdateContext(params: {
+  root: string;
+  processEnv?: NodeJS.ProcessEnv;
+  invocationCwd?: string;
+  allowBlockedServiceRead?: boolean;
+}): Promise<OwnedManagedUpdateContextInspection> {
+  const processEnv = params.processEnv ?? process.env;
+  if (!params.allowBlockedServiceRead && !isGatewayServiceManagementAllowedForUpdate(processEnv)) {
+    return { status: "none" };
+  }
+  try {
+    const command = await resolveGatewayService().readCommand(processEnv);
+    if (!command) {
+      return { status: "none" };
+    }
+    if ((await gatewayServiceCommandUsesRoot({ root: params.root, command })) !== true) {
+      return { status: "none" };
+    }
+    const env = resolveOwnedManagedContextEnv({
+      processEnv,
+      serviceEnv: mergeGatewayServiceEnv(processEnv, command),
+      serviceDefinitionEnv: command.environment,
+      invocationCwd: params.invocationCwd,
+    });
+    const context = await withOwnedManagedUpdateEnv(env, async () => ({
+      env,
+      configSnapshot: await readConfigFileSnapshot({
+        skipPluginValidation: true,
+        observe: false,
+      }),
+      pluginInstallRecords: await loadInstalledPluginIndexInstallRecords({ env }),
+    }));
+    return { status: "ready", context };
+  } catch {
+    // Falling back here could describe a different profile from the one being updated.
+    return { status: "unavailable" };
+  }
 }

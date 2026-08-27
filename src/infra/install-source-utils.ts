@@ -126,6 +126,7 @@ export async function resolveNpmSpecMetadata(params: {
   spec: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
 }): Promise<
   | {
       ok: true;
@@ -153,6 +154,7 @@ export async function resolveNpmSpecMetadata(params: {
       timeoutMs: Math.max(params.timeoutMs ?? 60_000, 60_000),
       signal: params.signal,
       killProcessTree: true,
+      baseEnv: params.env,
       env: createNpmMetadataEnv(),
     },
   );

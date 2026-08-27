@@ -34,6 +34,7 @@ import {
   buildInvalidConfigPostCoreUpdateResult,
   collectMissingPluginInstallPayloads,
   resolvePostSyncPluginUpdateSkipIds,
+  resolveVersionBoundToCorePluginIds,
   type MissingPluginInstallPayload,
   type PostCorePluginUpdateResult,
 } from "./update-command-plugins-internals.js";
@@ -289,6 +290,7 @@ export async function updatePluginsAfterCoreUpdate(params: {
     warnings.push(createPostUpdatePluginWarning({ reason: error }));
   }
   let pluginConfig = syncResult.config;
+  const versionBoundToCorePluginIds = resolveVersionBoundToCorePluginIds(pluginConfig);
   const integrityDrifts: PostCorePluginUpdateResult["integrityDrifts"] = [];
   const pluginUpdateOutcomes: PluginUpdateOutcome[] = [];
   let pluginsChanged = syncResult.changed || params.configChanged === true;
@@ -354,6 +356,7 @@ export async function updatePluginsAfterCoreUpdate(params: {
       coreVersion: coreVersion ?? undefined,
       skipDisabledPlugins: true,
       syncOfficialPluginInstalls: true,
+      versionBoundToCorePluginIds,
       disableOnFailure: true,
       logger: pluginLogger,
       onIntegrityDrift: onPluginIntegrityDrift,
@@ -380,6 +383,7 @@ export async function updatePluginsAfterCoreUpdate(params: {
     }),
     skipDisabledPlugins: true,
     syncOfficialPluginInstalls: true,
+    versionBoundToCorePluginIds,
     disableOnFailure: true,
     logger: pluginLogger,
     onIntegrityDrift: onPluginIntegrityDrift,
