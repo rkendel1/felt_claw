@@ -82,6 +82,7 @@ import {
   resolveSessionSelectedModelRef,
   resolveTranscriptUsageFallback,
 } from "./session-utils-projection.js";
+import { resolveGatewaySessionReasoningLevel } from "./session-utils-reasoning.js";
 import { isGroupOrChannelDisplaySession, parseGroupKey } from "./session-utils-store.js";
 import type { GatewaySessionRow, SessionListModelCatalog } from "./session-utils.types.js";
 import { projectWorkerPlacementAgentRuntime } from "./worker-environments/placement-session-runtime.js";
@@ -459,15 +460,13 @@ export function buildGatewaySessionRow(params: {
 
   const thinkingProvider = rowModelProvider ?? DEFAULT_PROVIDER;
   const thinkingModel = rowModel ?? DEFAULT_MODEL;
-  // A per-agent catalog map keeps unscoped listings owner-scoped: each row uses
-  // its own agent's completed catalog instead of a shared default-agent catalog.
+  // Reuse each row owner's completed catalog without starting provider discovery.
   const rowModelCatalog =
     params.modelCatalog instanceof Map
       ? params.modelCatalog.get(sessionAgentId)
       : params.modelCatalog;
-  // Event/list rows must not rediscover plugin-backed configured catalog metadata.
-  // Lightweight projections may use an already-active provider policy, but must
-  // not fall through to public artifacts that reload the manifest registry.
+  const reasoningModelCatalog = rowModelCatalog;
+  // Event/list rows must not rediscover plugin-backed catalog metadata.
   const thinkingModelCatalog = rowModelCatalog ?? (lightweight ? [] : undefined);
   const thinkingProjection = resolveGatewaySessionThinkingProjectionInternal({
     cfg,
@@ -521,6 +520,16 @@ export function buildGatewaySessionRow(params: {
     agentHarnessId: thinkingProjection.agentRuntime.id,
     resolvedContextTokens: resolvedCurrentContextTokens,
     authoredContextTokens,
+  });
+
+  const effectiveReasoningLevel = resolveGatewaySessionReasoningLevel({
+    cfg,
+    agentId: sessionAgentId,
+    provider: thinkingProvider,
+    model: thinkingModel,
+    entry,
+    modelCatalog: reasoningModelCatalog,
+    effectiveThinkingLevel: thinkingProjection.effectiveThinkingLevel,
   });
   const fastModeState = resolveFastModeState({
     cfg,
@@ -635,6 +644,7 @@ export function buildGatewaySessionRow(params: {
     verboseLevel: entry?.verboseLevel,
     traceLevel: entry?.traceLevel,
     reasoningLevel: entry?.reasoningLevel,
+    ...(effectiveReasoningLevel !== undefined ? { effectiveReasoningLevel } : {}),
     elevatedLevel: entry?.elevatedLevel,
     sendPolicy: entry?.sendPolicy,
     inputTokens: entry?.inputTokens,

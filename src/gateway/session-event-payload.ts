@@ -85,6 +85,9 @@ export function buildGatewaySessionEventFields(params: {
     verboseLevel: sessionRow.verboseLevel,
     traceLevel: sessionRow.traceLevel,
     reasoningLevel: sessionRow.reasoningLevel,
+    ...(sessionRow.effectiveReasoningLevel !== undefined
+      ? { effectiveReasoningLevel: sessionRow.effectiveReasoningLevel }
+      : {}),
     elevatedLevel: sessionRow.elevatedLevel,
     sendPolicy: sessionRow.sendPolicy,
     systemSent: sessionRow.systemSent,

@@ -277,14 +277,11 @@ async function executeSessionPatchMutations(params: {
 
   const modelCatalogByAgent = new Map<string, Promise<ModelCatalog>>();
   const loadModelCatalog = (agentId: string) => {
-    let promise = modelCatalogByAgent.get(agentId);
-    if (!promise) {
-      promise = params.context.loadGatewayModelCatalog({ agentId });
-      modelCatalogByAgent.set(agentId, promise);
-    }
+    const promise =
+      modelCatalogByAgent.get(agentId) ?? params.context.loadGatewayModelCatalog({ agentId });
+    modelCatalogByAgent.set(agentId, promise);
     return promise;
   };
-
   if (prepared.length > 0) {
     try {
       await runExclusiveSessionLifecycleMutation({
@@ -578,10 +575,14 @@ async function executeSessionPatchMutations(params: {
       sessionKey: target.canonicalKey,
       targetAgentId: target.targetAgentId,
     });
+    const modelCatalog = await modelCatalogByAgent
+      .get(target.targetAgentId)
+      ?.catch(() => undefined);
     emitSessionsChanged(params.context, {
       sessionKey: target.canonicalKey,
       ...(target.requestedAgentId ? { agentId: target.requestedAgentId } : {}),
       reason: "patch",
+      ...(modelCatalog !== undefined ? { modelCatalog } : {}),
     });
     patched = true;
     if (target.fullPatch.archived === true) {
