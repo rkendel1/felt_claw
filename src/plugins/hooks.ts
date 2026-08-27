@@ -56,13 +56,9 @@ import type {
   PluginHookBeforePromptBuildEvent,
   PluginHookBeforePromptBuildResult,
   PluginHookBeforeCompactionEvent,
-  PluginHookModelCallEndedEvent,
-  PluginHookModelCallStartedEvent,
   PluginHookInboundClaimContext,
   PluginHookInboundClaimEvent,
   PluginHookInboundClaimResult,
-  PluginHookLlmInputEvent,
-  PluginHookLlmOutputEvent,
   PluginHookBeforeResetEvent,
   PluginHookBeforeToolCallEvent,
   PluginHookBeforeToolCallResult,
@@ -71,21 +67,15 @@ import type {
   PluginHeartbeatPromptContributionEvent,
   PluginHeartbeatPromptContributionResult,
   PluginHookBeforeAgentRunEvent,
-  PluginHookCronReconciledContext,
-  PluginHookCronReconciledEvent,
-  PluginHookCronChangedEvent,
   PluginHookGatewayContext,
   PluginHookGatewayStartEvent,
-  PluginHookGatewayStopEvent,
   PluginHookMessageContext,
-  PluginHookMessageReceivedEvent,
   PluginHookMessageSendingEvent,
   PluginHookMessageSendingResult,
   PluginHookMessageSentEvent,
   PluginHookName,
   PluginHookRegistration,
   PluginHookSessionContext,
-  PluginHookSessionEndEvent,
   PluginHookSessionStartEvent,
   PluginHookSubagentContext,
   PluginHookSubagentDeliveryTargetEvent,
@@ -259,7 +249,8 @@ type SyncHookName = "tool_result_persist" | "before_message_write";
 type SyncHookHandler<K extends SyncHookName> = NonNullable<PluginHookRegistration<K>["handler"]>;
 type SyncHookEvent<K extends SyncHookName> = Parameters<SyncHookHandler<K>>[0];
 type SyncHookContext<K extends SyncHookName> = Parameters<SyncHookHandler<K>>[1];
-type SyncHookResult<K extends SyncHookName> = ReturnType<SyncHookHandler<K>>;
+type SyncHookMessage = PluginHookToolResultPersistEvent["message"];
+type SyncMessageHookStepResult = { message?: SyncHookMessage; block?: true };
 
 /**
  * Get hooks for a specific hook name, sorted by priority (higher first).
@@ -721,27 +712,70 @@ export function createHookRunner(
     }
   };
 
-  const runSyncHookHandler = <K extends SyncHookName>(
+  const runSyncMessageHookStep = <K extends SyncHookName>(
     hook: PluginHookRegistration<K>,
-    event: SyncHookEvent<K>,
+    hookName: K,
+    event: SyncHookEvent<K> & { message: SyncHookMessage },
+    message: SyncHookMessage,
     ctx: SyncHookContext<K>,
-  ): SyncHookResult<K> | undefined => {
-    const handler = hook.handler as SyncHookHandler<K>;
-    const out = handler(event, ctx) as SyncHookResult<K> | PromiseLike<unknown>;
-    if (!isPromiseLike(out)) {
-      return out;
+  ): SyncMessageHookStepResult | undefined => {
+    try {
+      const handler = hook.handler as (
+        event: SyncHookEvent<K>,
+        ctx: SyncHookContext<K>,
+      ) => { message?: SyncHookMessage; block?: boolean } | PromiseLike<unknown> | void;
+      const result = handler({ ...event, message }, ctx);
+      if (isPromiseLike(result)) {
+        // Sync-only hooks ignore async results; observe rejections so the global fatal handler cannot crash.
+        void Promise.resolve(result).catch(() => undefined);
+        const msg =
+          `[hooks] ${hookName} handler from ${hook.pluginId} returned a Promise; ` +
+          `this hook is synchronous and the result was ignored.`;
+        if (!shouldCatchHookErrors(hookName)) {
+          throw new Error(msg);
+        }
+        logger?.warn?.(msg);
+        return undefined;
+      }
+      if (!result) {
+        return undefined;
+      }
+      if (hookName === "before_message_write" && result.block) {
+        return { block: true };
+      }
+      const nextMessage = result.message;
+      return nextMessage ? { message: nextMessage } : undefined;
+    } catch (err) {
+      const msg = `[hooks] ${hookName} handler from ${hook.pluginId} failed: ${String(err)}`;
+      if (shouldCatchHookErrors(hookName)) {
+        logger?.error(msg);
+        return undefined;
+      }
+      throw new Error(msg, { cause: err });
     }
+  };
 
-    // Sync-only hooks ignore async results; observe rejections so the global fatal handler cannot crash.
-    void Promise.resolve(out).catch(() => undefined);
-    const msg =
-      `[hooks] ${hook.hookName} handler from ${hook.pluginId} returned a Promise; ` +
-      `this hook is synchronous and the result was ignored.`;
-    if (shouldCatchHookErrors(hook.hookName)) {
-      logger?.warn?.(msg);
+  const runSyncMessageHooks = <K extends SyncHookName>(
+    hookName: K,
+    event: SyncHookEvent<K> & { message: SyncHookMessage },
+    ctx: SyncHookContext<K>,
+  ): { message: SyncHookMessage; block?: true } | undefined => {
+    const hooks = getHooksForName(registry, hookName);
+    if (hooks.length === 0) {
       return undefined;
     }
-    throw new Error(msg);
+
+    let current = event.message;
+    for (const hook of hooks) {
+      const result = runSyncMessageHookStep(hook, hookName, event, current, ctx);
+      if (result?.block) {
+        return { message: current, block: true };
+      }
+      if (result?.message) {
+        current = result.message;
+      }
+    }
+    return { message: current };
   };
 
   /**
@@ -779,6 +813,13 @@ export function createHookRunner(
     });
 
     await Promise.all(promises);
+  }
+
+  function bindVoidHook<K extends PluginHookName>(hookName: K) {
+    return async (
+      event: Parameters<PluginHookHandlerMap[K]>[0],
+      ctx: Parameters<PluginHookHandlerMap[K]>[1],
+    ): Promise<void> => runVoidHook(hookName, event, ctx);
   }
 
   /**
@@ -1418,6 +1459,7 @@ export function createHookRunner(
     receipt?: Readonly<{
       token: ExecutionIdentityAdmissionToken;
       assertAuthority: () => boolean | void;
+      markOwnerDecision?: () => void;
     }>,
   ): Promise<PluginHookBeforeToolCallResult | undefined> {
     return runModifyingHook<"before_tool_call", PluginHookBeforeToolCallResult>(
@@ -1454,22 +1496,26 @@ export function createHookRunner(
         },
         shouldStop: (result) => result.block === true,
         terminalLabel: "block=true",
-        onHandlerResult: ({ hook, result }) =>
+        onHandlerResult: ({ hook, result }) => {
+          receipt?.markOwnerDecision?.();
           recordBeforeToolCallDecision({
             event,
             hook,
             token: receipt?.token,
             result,
             receiptAuthority: receipt?.assertAuthority,
-          }),
-        onHandlerError: (hook, failOpen) =>
+          });
+        },
+        onHandlerError: (hook, failOpen) => {
+          receipt?.markOwnerDecision?.();
           recordBeforeToolCallDecision({
             event,
             hook,
             token: receipt?.token,
             failOpen,
             receiptAuthority: receipt?.assertAuthority,
-          }),
+          });
+        },
       },
       event.toolName,
     );
@@ -1500,31 +1546,8 @@ export function createHookRunner(
     event: PluginHookToolResultPersistEvent,
     ctx: PluginHookToolResultPersistContext,
   ): PluginHookToolResultPersistResult | undefined {
-    const hooks = getHooksForName(registry, "tool_result_persist");
-    if (hooks.length === 0) {
-      return undefined;
-    }
-
-    let current = event.message;
-
-    for (const hook of hooks) {
-      try {
-        const out = runSyncHookHandler(hook, { ...event, message: current }, ctx);
-        const next = (out as PluginHookToolResultPersistResult | undefined)?.message;
-        if (next) {
-          current = next;
-        }
-      } catch (err) {
-        const msg = `[hooks] tool_result_persist handler from ${hook.pluginId} failed: ${String(err)}`;
-        if (shouldCatchHookErrors("tool_result_persist")) {
-          logger?.error(msg);
-        } else {
-          throw new Error(msg, { cause: err });
-        }
-      }
-    }
-
-    return { message: current };
+    const result = runSyncMessageHooks("tool_result_persist", event, ctx);
+    return result ? { message: result.message } : undefined;
   }
 
   // =========================================================================
@@ -1547,43 +1570,11 @@ export function createHookRunner(
     event: PluginHookBeforeMessageWriteEvent,
     ctx: { agentId?: string; sessionKey?: string },
   ): PluginHookBeforeMessageWriteResult | undefined {
-    const hooks = getHooksForName(registry, "before_message_write");
-    if (hooks.length === 0) {
-      return undefined;
+    const result = runSyncMessageHooks("before_message_write", event, ctx);
+    if (result?.block) {
+      return { block: true };
     }
-
-    let current = event.message;
-
-    for (const hook of hooks) {
-      try {
-        const out = runSyncHookHandler(hook, { ...event, message: current }, ctx);
-        const result = out as PluginHookBeforeMessageWriteResult | undefined;
-
-        // If any handler blocks, return immediately.
-        if (result?.block) {
-          return { block: true };
-        }
-
-        // If handler provided a modified message, use it for subsequent handlers.
-        if (result?.message) {
-          current = result.message;
-        }
-      } catch (err) {
-        const msg = `[hooks] before_message_write handler from ${hook.pluginId} failed: ${String(err)}`;
-        if (shouldCatchHookErrors("before_message_write")) {
-          logger?.error(msg);
-        } else {
-          throw new Error(msg, { cause: err });
-        }
-      }
-    }
-
-    // If message was modified by any handler, return it.
-    if (current !== event.message) {
-      return { message: current };
-    }
-
-    return undefined;
+    return result && result.message !== event.message ? { message: result.message } : undefined;
   }
 
   // =========================================================================
@@ -1766,22 +1757,10 @@ export function createHookRunner(
     runBeforePromptBuild,
     runAuthorizedPromptBuild,
     runBeforeAgentReply,
-    runModelCallStarted: async (
-      event: PluginHookModelCallStartedEvent,
-      ctx: PluginHookAgentContext,
-    ): Promise<void> => runVoidHook("model_call_started", event, ctx),
-    runModelCallEnded: async (
-      event: PluginHookModelCallEndedEvent,
-      ctx: PluginHookAgentContext,
-    ): Promise<void> => runVoidHook("model_call_ended", event, ctx),
-    runLlmInput: async (
-      event: PluginHookLlmInputEvent,
-      ctx: PluginHookAgentContext,
-    ): Promise<void> => runVoidHook("llm_input", event, ctx),
-    runLlmOutput: async (
-      event: PluginHookLlmOutputEvent,
-      ctx: PluginHookAgentContext,
-    ): Promise<void> => runVoidHook("llm_output", event, ctx),
+    runModelCallStarted: bindVoidHook("model_call_started"),
+    runModelCallEnded: bindVoidHook("model_call_ended"),
+    runLlmInput: bindVoidHook("llm_input"),
+    runLlmOutput: bindVoidHook("llm_output"),
     runBeforeAgentFinalize,
     runAgentEnd,
     runBeforeCompaction,
@@ -1796,14 +1775,8 @@ export function createHookRunner(
     runInboundClaim,
     runInboundClaimForPlugin,
     runInboundClaimForPluginOutcome,
-    runChannelPairingRequested: async (
-      event: Parameters<PluginHookHandlerMap["channel_pairing_requested"]>[0],
-      ctx: Parameters<PluginHookHandlerMap["channel_pairing_requested"]>[1],
-    ): Promise<void> => runVoidHook("channel_pairing_requested", event, ctx),
-    runMessageReceived: async (
-      event: PluginHookMessageReceivedEvent,
-      ctx: PluginHookMessageContext,
-    ): Promise<void> => runVoidHook("message_received", event, ctx),
+    runChannelPairingRequested: bindVoidHook("channel_pairing_requested"),
+    runMessageReceived: bindVoidHook("message_received"),
     runBeforeDispatch,
     runReplyDispatch,
     runReplyPayloadSending,
@@ -1823,10 +1796,7 @@ export function createHookRunner(
       event: PluginHookSessionStartEvent,
       ctx: PluginHookSessionContext,
     ): Promise<void> => runVoidHook("session_start", event, ctx),
-    runSessionEnd: async (
-      event: PluginHookSessionEndEvent,
-      ctx: PluginHookSessionContext,
-    ): Promise<void> => runVoidHook("session_end", event, ctx),
+    runSessionEnd: bindVoidHook("session_end"),
     runSubagentDeliveryTarget,
     runSubagentSpawned: async (
       event: PluginHookSubagentSpawnedEvent,
@@ -1845,19 +1815,10 @@ export function createHookRunner(
       event: PluginHookGatewayStartEvent,
       ctx: PluginHookGatewayContext,
     ): Promise<void> => runVoidHook("gateway_start", event, ctx),
-    runGatewayStop: async (
-      event: PluginHookGatewayStopEvent,
-      ctx: PluginHookGatewayContext,
-    ): Promise<void> => runVoidHook("gateway_stop", event, ctx),
+    runGatewayStop: bindVoidHook("gateway_stop"),
     runHeartbeatPromptContribution,
-    runCronReconciled: async (
-      event: PluginHookCronReconciledEvent,
-      ctx: PluginHookCronReconciledContext,
-    ): Promise<void> => runVoidHook("cron_reconciled", event, ctx),
-    runCronChanged: async (
-      event: PluginHookCronChangedEvent,
-      ctx: PluginHookGatewayContext,
-    ): Promise<void> => runVoidHook("cron_changed", event, ctx),
+    runCronReconciled: bindVoidHook("cron_reconciled"),
+    runCronChanged: bindVoidHook("cron_changed"),
     // Skill hooks
     runSkillProposalEvaluate,
     runSkillProposalChanged,
