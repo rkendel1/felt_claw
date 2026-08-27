@@ -1611,6 +1611,65 @@ describe("runGatewayUpdate", () => {
     ).toBe(false);
   });
 
+  it("reinstalls dependencies when a workspace package manifest changes", async () => {
+    await setupGitPackageManagerFixture();
+    let preflightBuildAttempts = 0;
+    let preflightInstallAttempts = 0;
+    const { runCommand } = await createDevGitRunner({
+      candidateShas: ["upstream123", "older123"],
+      onCommand: async (key, options) => {
+        if (
+          key.startsWith("git -C ") &&
+          key.includes(" checkout --detach ") &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          await fs.mkdir(path.join(options.cwd, "packages", "example"), { recursive: true });
+          await fs.writeFile(
+            path.join(options.cwd, "pnpm-workspace.yaml"),
+            "packages:\n  - .\n  - packages/*\n",
+            "utf-8",
+          );
+          const dependency = key.endsWith(" upstream123") ? "one" : "two";
+          await fs.writeFile(
+            path.join(options.cwd, "packages", "example", "package.json"),
+            JSON.stringify({ name: "example", version: "1.0.0", dependencies: { dependency } }),
+            "utf-8",
+          );
+        }
+        if (
+          key === "pnpm install --ignore-scripts" &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          preflightInstallAttempts += 1;
+        }
+        if (key === "pnpm build" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightBuildAttempts += 1;
+          if (preflightBuildAttempts === 1) {
+            return { stderr: "tip build failed", code: 1 };
+          }
+        }
+        return undefined;
+      },
+    });
+
+    const result = await withMockedWindowsPlatform(() =>
+      runWithCommand(runCommand, { channel: "dev" }),
+    );
+
+    expect(result.status).toBe("ok");
+    expect(preflightInstallAttempts).toBe(2);
+    expect(preflightBuildAttempts).toBe(2);
+    expect(
+      result.steps.some(
+        (step) =>
+          step.name === "preflight deps install (ignore scripts) (older123)" &&
+          step.stdoutTail?.includes("dependency fingerprint already installed") === true,
+      ),
+    ).toBe(false);
+  });
+
   it("resolves the dev preflight package manager from the checked-out candidate worktree", async () => {
     await setupGitCheckout({ packageManager: "npm@10.0.0" });
     await setupUiIndex();

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { globSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import { parse as parseYaml } from "yaml";
 import { trimLogTail } from "./restart-sentinel.js";
 import { DEV_BRANCH, resolveDevUpstreamRefs } from "./update-channels.js";
 import { resolveDevUpdateTargetRevision, type DevUpdateTarget } from "./update-dev-target.js";
@@ -114,6 +116,70 @@ function resolvePreflightWorktreeDir(preflightRoot: string) {
   return path.join(preflightRoot, PREFLIGHT_WORKTREE_DIRNAME);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveWorkspaceManifestPattern(pattern: string): { negative: boolean; value: string } {
+  const negative = pattern.startsWith("!");
+  const value = (negative ? pattern.slice(1) : pattern).replace(/^\.\//u, "").replace(/\/+$/u, "");
+  return {
+    negative,
+    value:
+      value === "." || value === ""
+        ? "package.json"
+        : value === "package.json" || value.endsWith("/package.json")
+          ? value
+          : `${value}/package.json`,
+  };
+}
+
+async function resolvePreflightWorkspaceManifestPaths(
+  worktreeDir: string,
+): Promise<string[] | null> {
+  let workspaceSource: string;
+  try {
+    workspaceSource = await fs.readFile(path.join(worktreeDir, "pnpm-workspace.yaml"), "utf8");
+  } catch (error) {
+    // SAFETY: Node fs errors expose an optional errno code property.
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
+  }
+
+  try {
+    const workspace = parseYaml(workspaceSource) as unknown;
+    const packagePatterns = isRecord(workspace) ? workspace.packages : undefined;
+    if (packagePatterns === undefined) {
+      return [];
+    }
+    if (!Array.isArray(packagePatterns)) {
+      return null;
+    }
+    const stringPatterns = packagePatterns.filter(
+      (pattern): pattern is string => typeof pattern === "string",
+    );
+    if (stringPatterns.length !== packagePatterns.length) {
+      return null;
+    }
+    const manifests = new Set<string>();
+    for (const rawPattern of stringPatterns) {
+      const { negative, value } = resolveWorkspaceManifestPattern(rawPattern);
+      const matches = globSync(value, { cwd: worktreeDir });
+      for (const match of matches) {
+        const relativePath = match.split(path.sep).join("/").replace(/^\.\//u, "");
+        if (negative) {
+          manifests.delete(relativePath);
+        } else {
+          manifests.add(relativePath);
+        }
+      }
+    }
+    return [...manifests].toSorted((left, right) => left.localeCompare(right));
+  } catch {
+    // Invalid workspace metadata must disable reuse rather than omit a manifest.
+    return null;
+  }
+}
+
 async function hashPreflightPatchFiles(hash: ReturnType<typeof createHash>, worktreeDir: string) {
   const visit = async (relativeDir: string): Promise<void> => {
     const absoluteDir = path.join(worktreeDir, relativeDir);
@@ -167,7 +233,15 @@ async function resolvePreflightDependencyFingerprint(
         hash.update("env=" + key + "\0" + value + "\0");
       }
     }
-    for (const relativePath of PREFLIGHT_DEPENDENCY_INPUTS) {
+    const dependencyInputPaths = new Set<string>(PREFLIGHT_DEPENDENCY_INPUTS);
+    const workspaceManifestPaths = await resolvePreflightWorkspaceManifestPaths(worktreeDir);
+    if (workspaceManifestPaths === null) {
+      return null;
+    }
+    for (const relativePath of workspaceManifestPaths) {
+      dependencyInputPaths.add(relativePath);
+    }
+    for (const relativePath of dependencyInputPaths) {
       try {
         const contents = await fs.readFile(path.join(worktreeDir, relativePath));
         hash.update(relativePath).update("\0").update(contents).update("\0");
