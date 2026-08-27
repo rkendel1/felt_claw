@@ -1611,6 +1611,7 @@ export interface WorkspacePathAliases {
 
 export interface WorkspaceSetupState {
   bootstrap_seeded_at: string | null;
+  profile_preseeded: number | null;
   setup_completed_at: string | null;
   updated_at: number;
   version: number;
