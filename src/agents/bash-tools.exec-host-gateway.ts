@@ -5,12 +5,15 @@
  */
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import { getRuntimeConfig } from "../config/config.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   buildCronExecOperationBinding,
   consumeCronStandingGrant,
   validateCronStandingGrant,
 } from "../gateway/operator-approval-standing-grants.js";
 import { emitAgentEvent } from "../infra/agent-events.js";
+import { resolveApprovalCommandAuthorization } from "../infra/channel-approval-auth.js";
 import { describeInterpreterInlineEval } from "../infra/command-analysis/inline-eval.js";
 import { detectPolicyInlineEval } from "../infra/command-analysis/policy.js";
 import { lookupCronRunExecSource } from "../infra/cron-run-exec-source.js";
@@ -61,7 +64,11 @@ import {
   GatewayDrainingError,
   runWithGatewayIndependentRootWorkAdmission,
 } from "../process/gateway-work-admission.js";
-import { isNativeApprovalChannel, normalizeMessageChannel } from "../utils/message-channel.js";
+import {
+  isInternalMessageChannel,
+  isNativeApprovalChannel,
+  normalizeMessageChannel,
+} from "../utils/message-channel.js";
 import { markBackgrounded, tail } from "./bash-process-registry.js";
 import { formatExecApprovalContinuationSourceOutput } from "./bash-tools.exec-approval-output.js";
 import {
@@ -130,6 +137,11 @@ type ProcessGatewayAllowlistParams = {
   turnSourceTo?: string;
   turnSourceAccountId?: string;
   turnSourceThreadId?: string | number;
+  turnSourceSenderId?: string;
+  /** Turn's selected exec runtime config, so the inline-wait gate reads the
+   *  same account-scoped approval policy this exec run resolved, instead of
+   *  an ambient process-global config snapshot. */
+  config?: OpenClawConfig;
   scopeKey?: string;
   approvalFollowupText?: string;
   approvalFollowup?: ExecApprovalFollowupFactory;
@@ -404,8 +416,12 @@ function buildGatewayExecApprovalFollowupSummary(params: {
 
 function shouldAwaitGatewayApprovalInline(params: {
   turnSourceChannel?: string;
+  turnSourceAccountId?: string;
+  turnSourceTo?: string;
+  turnSourceSenderId?: string;
   approvalFollowupMode?: "agent" | "direct";
   trigger?: string;
+  config?: OpenClawConfig;
 }): boolean {
   if (params.approvalFollowupMode !== undefined) {
     return false;
@@ -425,7 +441,49 @@ function shouldAwaitGatewayApprovalInline(params: {
   // mirrors the webchat path that PR #85239 fixed; without it the agent run
   // terminates on the "approval-pending" tool result and the operator must
   // send a follow-up chat message to recover the turn (issue #93918).
-  return isNativeApprovalChannel(normalizeMessageChannel(params.turnSourceChannel));
+  const normalizedTurnSourceChannel = normalizeMessageChannel(params.turnSourceChannel);
+  if (!isNativeApprovalChannel(normalizedTurnSourceChannel)) {
+    return false;
+  }
+  // A turn with no identified sender (a cron/subagent run, for instance) has
+  // nobody who could resolve a native *external* approval prompt back into
+  // this session. `resolveApprovalCommandAuthorization` and its
+  // channel-plugin fallbacks treat a missing sender as authorized-by-default
+  // (no senderId to check against), which would wait this turn inline on a
+  // decision nobody watching it can make. Fail closed before consulting
+  // authorization at all: fall through to the async pending/follow-up path,
+  // exactly as already happens when the channel has no native approval UI.
+  // The internal webchat surface is exempt: it has no external-sender
+  // concept and no channel-plugin approval capability at all -- the browser
+  // tab issuing the command *is* the same session that would resolve the
+  // approval, which is the same-session case PR #85239 already covers.
+  if (!params.turnSourceSenderId && !isInternalMessageChannel(normalizedTurnSourceChannel)) {
+    return false;
+  }
+  // The channel being approval-capable is not enough: the turn's own sender
+  // must be the one who can resolve it. A counterpart conversation (the agent
+  // serving someone other than an approver) can still have approvers
+  // configured for the channel/account as a whole -- delivery just routes the
+  // prompt to a different person's DM, or on a guild/group surface to the
+  // whole channel/group rather than one user. `turnSourceTo` is that delivery
+  // route (a channel/group id on guild/group surfaces, the peer id on 1:1
+  // DMs) and must not stand in for the sender: use `turnSourceSenderId`, the
+  // real per-message sender id, instead. Waiting inline on the wrong identity
+  // blocks this turn on a decision nobody watching it can make, past this
+  // turn's own liveness watchdog, long before the approval timeout elapses.
+  // Fall through to the async pending/follow-up path instead, exactly as
+  // already happens when the channel has no native approval UI at all.
+  return resolveApprovalCommandAuthorization({
+    // The turn's own selected exec config -- not an ambient getRuntimeConfig()
+    // read -- so an account-scoped approval policy picks the branch that
+    // matches the config this exec run actually resolved, not whatever
+    // happens to be the process-global runtime config at call time.
+    cfg: params.config ?? getRuntimeConfig(),
+    channel: params.turnSourceChannel,
+    accountId: params.turnSourceAccountId,
+    senderId: params.turnSourceSenderId,
+    kind: "exec",
+  }).authorized;
 }
 
 function buildGatewayExecApprovalDeniedToolResult(params: {

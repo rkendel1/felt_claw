@@ -67,6 +67,8 @@ vi.mock("../utils/message-channel.js", () => {
       return Boolean(channel && channel !== INTERNAL_MESSAGE_CHANNEL && channel !== "tui");
     },
     isGatewayMessageChannel,
+    isInternalMessageChannel: (value?: string | null) =>
+      normalizeMessageChannel(value) === INTERNAL_MESSAGE_CHANNEL,
     normalizeMessageChannel,
     resolveGatewayMessageChannel: normalizeMessageChannel,
     resolveMessageChannel: (primary?: string | null, fallback?: string | null) =>
@@ -123,6 +125,17 @@ vi.mock("../infra/exec-approval-surface.js", () => ({
 vi.mock("../infra/shell-env.js", () => ({
   getShellPathFromLoginShell: vi.fn(() => null),
   resolveShellEnvFallbackTimeoutMs: vi.fn(() => 0),
+}));
+
+// This file doesn't exercise the turn-sender authorization gate itself, only
+// the gateway approval-id plumbing around it. Stub it out so the inline-wait
+// check doesn't fall through to a real config load, which this file's fixture
+// environment doesn't set up.
+vi.mock("../infra/channel-approval-auth.js", () => ({
+  resolveApprovalCommandAuthorization: () => ({ authorized: true, explicit: false }),
+}));
+vi.mock("../config/config.js", () => ({
+  getRuntimeConfig: () => ({}),
 }));
 
 vi.mock("../process/supervisor/index.js", () => {
@@ -1163,6 +1176,9 @@ describe("exec approvals", () => {
       currentChannelId: "123",
       accountId: "default",
       currentThreadTs: "456",
+      // A real Discord inbound turn always carries the per-message sender; the
+      // inline wait is gated on it, so the fixture has to supply one.
+      senderId: "discord-sender-1",
     });
 
     let settled = false;

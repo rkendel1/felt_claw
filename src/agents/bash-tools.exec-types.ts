@@ -93,6 +93,11 @@ export type ExecToolDefaults = {
   /** Channel-owned sender/chat metadata. Exec subprocesses receive only sender/chat IDs. */
   channelContext?: PluginHookChannelContext;
   accountId?: string;
+  /** Real per-message sender id of the turn that triggered this exec call, distinct
+   *  from `currentChannelId` (a delivery route: a channel/group id on guild/group
+   *  surfaces, not the person who sent the message). Used to gate inline exec-approval
+   *  waits on whether this turn's own sender can actually resolve the approval. */
+  senderId?: string;
   approvalReviewerDeviceId?: string;
   /** Deny approval-requiring commands without creating operator approval events. */
   nonInteractiveApproval?: boolean;
@@ -100,6 +105,18 @@ export type ExecToolDefaults = {
   notifyOnExitEmptySuccess?: boolean;
   cwd?: string;
 };
+
+/** Projects the turn's delivery route out of the exec defaults. Both host paths
+ *  need the same four fields, and `senderId` is deliberately not part of it: it
+ *  identifies the person, not the route, and only the gateway path gates on it. */
+export function resolveExecTurnSourceRoute(defaults?: ExecToolDefaults) {
+  return {
+    turnSourceChannel: defaults?.messageProvider,
+    turnSourceTo: defaults?.currentChannelId,
+    turnSourceAccountId: defaults?.accountId,
+    turnSourceThreadId: defaults?.currentThreadTs,
+  };
+}
 
 /** Outcome passed to approval follow-up factories after approved async exec. */
 export type ExecApprovalFollowupOutcome = {
