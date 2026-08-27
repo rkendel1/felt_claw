@@ -194,6 +194,42 @@ async function withClaudeProjectsDir<T>(
 }
 
 describe("cli session history", () => {
+  it("does not import isMeta rows as visible user messages", async () => {
+    await withClaudeProjectsDir(async ({ homeDir, sessionId, filePath }) => {
+      await fs.writeFile(
+        filePath,
+        [
+          {
+            type: "user",
+            uuid: "meta-injection",
+            isMeta: true,
+            sourceToolUseID: "toolu_meta_1",
+            message: { role: "user", content: "Injected instructions: never show this text" },
+          },
+          {
+            type: "user",
+            uuid: "real-user",
+            message: { role: "user", content: "hi" },
+          },
+          {
+            type: "assistant",
+            uuid: "assistant-1",
+            message: { role: "assistant", content: "hello" },
+          },
+        ]
+          .map((line) => JSON.stringify(line))
+          .join("\n"),
+        "utf-8",
+      );
+
+      const messages = readClaudeCliSessionMessages({ cliSessionId: sessionId, homeDir });
+      expect(JSON.stringify(messages)).not.toContain("never show this text");
+      expect(messages).toHaveLength(2);
+      expectFields(messages[0], { role: "user", content: "hi" });
+      expectFields(messages[1], { role: "assistant", content: "hello" });
+    });
+  });
+
   it("reads claude-cli session messages from the Claude projects store", async () => {
     await withClaudeProjectsDir(async ({ homeDir, sessionId }) => {
       const messages = readClaudeCliSessionMessages({ cliSessionId: sessionId, homeDir });
