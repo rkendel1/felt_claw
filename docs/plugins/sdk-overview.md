@@ -313,12 +313,26 @@ canonical plain-text rejection is acceptable, since it both answers and
 releases the request for you.
 
 An endpoint that writes its rejection some other way calls
-`closeRequestAfterResponse(req, res)` once, after that response is written. It
-sets `Connection: close` while headers are still open, then ends the socket
-after the response closes, so queued response bytes drain before the request is
-released. Destroying the request instead discards them: a sender that uploads an
-over-limit body in a single write receives nothing, while the same body
-delivered in small pieces arrives intact, which is why that loss looks
+`closeRequestAfterResponse(req, res)` once, **before** it writes that response —
+after the decision to reject, but ahead of the first `setHeader`/`writeHead` and
+of `res.end()`. The order is load-bearing in both directions: the helper sets
+`Connection: close`, which it can only do while `res.headersSent` is still
+false, and it registers the `close` listener that ends the socket, which has to
+be attached before `res.end()` can emit that event. Calling it afterwards
+silently drops the header and may miss the event entirely:
+
+```ts
+// Correct: arm the release, then answer.
+closeRequestAfterResponse(req, res);
+res.statusCode = 413;
+res.end(JSON.stringify({ error: "Payload Too Large" }));
+```
+
+Arming it first is still a response-first teardown — the socket is ended from
+the response's own `close` event, so queued response bytes drain before the
+request is released. Destroying the request instead discards them: a sender that
+uploads an over-limit body in a single write receives nothing, while the same
+body delivered in small pieces arrives intact, which is why that loss looks
 intermittent. Do not re-implement this teardown per endpoint.
 
 #### Requester-scoped MCP connections
