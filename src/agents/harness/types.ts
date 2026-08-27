@@ -163,6 +163,8 @@ type AgentHarnessIsolatedCompletionParams = {
   streamParams?: {
     maxTokens?: number;
     temperature?: number;
+    /** Hides ambiguous unclosed reasoning tags instead of recovering them as visible text. */
+    reasoningTagMode?: "strict";
   };
 };
 export type AgentHarnessIsolatedCompletionAuthorization =

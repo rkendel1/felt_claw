@@ -76,6 +76,7 @@ describe("Codex agent harness supports()", () => {
       agentId: "main",
       agentDir: "/tmp/agent",
       workspaceDir: "/tmp/workspace",
+      streamParams: { reasoningTagMode: "strict" },
     } as unknown as Parameters<NonNullable<typeof harness.runIsolatedCompletion>>[0];
 
     await expect(harness.runIsolatedCompletion?.(params)).resolves.toEqual({ assistant });
@@ -88,6 +89,7 @@ describe("Codex agent harness supports()", () => {
           messages: [expect.objectContaining({ role: "user", content: "user" })],
           tools: [],
         },
+        options: expect.objectContaining({ strictReasoningTags: true }),
       }),
     );
   });
@@ -120,6 +122,7 @@ describe("Codex agent harness supports()", () => {
       agentId: "main",
       agentDir: "/tmp/agent",
       workspaceDir: "/tmp/workspace",
+      streamParams: { reasoningTagMode: "strict" },
     } as unknown as Parameters<NonNullable<typeof harness.runIsolatedCompletionV2>>[0];
 
     await expect(harness.runIsolatedCompletionV2?.(params)).resolves.toBe(result);
@@ -162,6 +165,7 @@ describe("Codex agent harness supports()", () => {
       agentId: "main",
       agentDir: "/tmp/agent",
       workspaceDir: "/tmp/workspace",
+      streamParams: { reasoningTagMode: "strict" },
     } as unknown as Parameters<NonNullable<typeof harness.runIsolatedCompletionV2>>[0];
 
     await expect(websocketHarness.runIsolatedCompletionV2?.(params)).resolves.toEqual({
@@ -172,6 +176,7 @@ describe("Codex agent harness supports()", () => {
         model: hostModel,
         auth: hostAuth,
         context: expect.objectContaining({ tools: [] }),
+        options: expect.objectContaining({ strictReasoningTags: true }),
       }),
     );
     expect(runCodexIsolatedCompletion).toHaveBeenCalledTimes(nativeCallCount);

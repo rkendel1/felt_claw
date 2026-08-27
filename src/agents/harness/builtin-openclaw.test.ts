@@ -113,6 +113,7 @@ describe("createOpenClawAgentHarness", () => {
       agentId: "main",
       agentDir: "/tmp/agent",
       workspaceDir: "/tmp/workspace",
+      streamParams: { reasoningTagMode: "strict" },
     } as unknown as Parameters<
       NonNullable<ReturnType<typeof createOpenClawAgentHarness>["runIsolatedCompletionV2"]>
     >[0];
@@ -129,6 +130,7 @@ describe("createOpenClawAgentHarness", () => {
           messages: [expect.objectContaining({ role: "user", content: "user" })],
           tools: [],
         },
+        options: expect.objectContaining({ strictReasoningTags: true }),
       }),
     );
     expect(runEmbeddedAttempt).not.toHaveBeenCalled();

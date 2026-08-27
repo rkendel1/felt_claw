@@ -63,7 +63,7 @@ describe("generateConversationLabel", () => {
       systemPrompt: "Generate a label",
       prompt: "Need help with invoices",
       timeoutMs: 15_000,
-      streamParams: { maxTokens: 4_096 },
+      streamParams: { maxTokens: 4_096, reasoningTagMode: "strict" },
     });
   });
 
@@ -134,6 +134,23 @@ describe("generateConversationLabel", () => {
         maxLength: 12,
       }),
     ).resolves.toBe("a".repeat(11));
+  });
+
+  it.each([
+    ["unclosed reasoning", "<think>internal notes", null],
+    ["trailing reasoning", "Invoice follow-up<think>internal notes", "Invoice follow-up"],
+    ["literal code tags", "Debug `<think>` parsing", "Debug `<think>` parsing"],
+  ])("keeps only visible title text for %s", async (_name, text, expected) => {
+    runIsolatedCompletion.mockResolvedValue({ text });
+
+    await expect(
+      generateConversationLabel({
+        userMessage: "Message",
+        prompt: "Prompt",
+        cfg: {},
+        modelRef: "openai/gpt-mini@work",
+      }),
+    ).resolves.toBe(expected);
   });
 });
 

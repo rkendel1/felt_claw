@@ -90,32 +90,57 @@ describe("openai completions stream", () => {
   });
 
   it.each([
-    {
-      title: "keeps literal reasoning tag examples visible without mirrored reasoning",
-      text: "Use `<think>private</think>` only as an example.",
-      expectedText: "Use `<think>private</think>` only as an example.",
-    },
-    {
-      title: "keeps prose mentions of unclosed reasoning tags visible without mirrored reasoning",
-      text: "The <reasoning> tag is deprecated in this example.",
-      expectedText: "The <reasoning> tag is deprecated in this example.",
-    },
-    {
-      title: "keeps prose mentions of unmatched close tags visible without mirrored reasoning",
-      text: "Use </think> to close the tag.",
-      expectedText: "Use </think> to close the tag.",
-    },
-    {
-      title: "strips content-only closed reasoning tags from OpenAI-compatible visible text",
-      text: "Before <think>private reasoning</think> after",
-      expectedText: "Before  after",
-    },
-    {
-      title: "keeps content-only unclosed mid-answer reasoning-looking tags visible",
-      text: "Before <think>literal tag text after",
-      expectedText: "Before <think>literal tag text after",
-    },
-  ])("$title", async ({ text, expectedText }) => {
+    [
+      "keeps literal tag examples visible",
+      "Use `<think>private</think>` only as an example.",
+      "Use `<think>private</think>` only as an example.",
+      false,
+    ],
+    [
+      "keeps prose mentions of unclosed tags visible",
+      "The <reasoning> tag is deprecated in this example.",
+      "The <reasoning> tag is deprecated in this example.",
+      false,
+    ],
+    [
+      "keeps unmatched close tags visible",
+      "Use </think> to close the tag.",
+      "Use </think> to close the tag.",
+      false,
+    ],
+    [
+      "strips closed reasoning",
+      "Before <think>private reasoning</think> after",
+      "Before  after",
+      false,
+    ],
+    [
+      "recovers unclosed mid-answer tags",
+      "Before <think>literal tag text after",
+      "Before <think>literal tag text after",
+      false,
+    ],
+    [
+      "strictly hides closed reasoning",
+      "<think>private</think>Invoice follow-up",
+      "Invoice follow-up",
+      true,
+    ],
+    ["strictly hides unclosed reasoning", "<think>private", "", true],
+    ["strictly hides namespaced reasoning", "<mm:think>private", "", true],
+    [
+      "strictly keeps text before trailing reasoning",
+      "Invoice follow-up<think>private",
+      "Invoice follow-up",
+      true,
+    ],
+    [
+      "strictly keeps literal code tags",
+      "Debug `<think>` parsing",
+      "Debug `<think>` parsing",
+      true,
+    ],
+  ] as const)("%s", async (_title, text, expectedText, strictReasoningTags) => {
     const model = createDeepSeekCompletionsModel();
     const output = createAssistantOutput(model);
 
@@ -131,12 +156,15 @@ describe("openai completions stream", () => {
       output,
       model,
       { push() {} },
+      { strictReasoningTags },
     );
 
-    expect(output.content).toContainEqual({
-      type: "text",
-      text: expectedText,
-    });
+    expect(
+      output.content
+        .filter((block): block is { type: "text"; text: string } => block.type === "text")
+        .map((block) => block.text)
+        .join(""),
+    ).toBe(expectedText);
     expect(output.content.some((block) => block.type === "thinking")).toBe(false);
   });
 

@@ -11,7 +11,7 @@ import { getEnvApiKey } from "../env-api-keys.js";
 import { getAiTransportHost } from "../host.js";
 import { clampThinkingLevel } from "../model-utils.js";
 import { convertMessages, hasToolCallHistory } from "../openai-completions-messages.js";
-import type { OpenAICompletionsOptions } from "../provider-options.js";
+import { reasoningTagTextPolicy, type OpenAICompletionsOptions } from "../provider-options.js";
 import {
   resolveOpenAICompletionsCompat,
   type ResolvedOpenAICompletionsCompat,
@@ -208,6 +208,7 @@ export const streamOpenAICompletions: StreamFunction<
           provisionalCommentaryTags,
           signal: options?.signal,
           emitReasoning: shouldEmitReasoning,
+          strictReasoningTags: reasoningTagTextPolicy.isStrict(options),
           firstEventTimeoutMs: getFirstStreamEventTimeoutMs(options),
           abortFirstEventStream: firstEventAbort.abort,
           onFirstEventTimeout: getFirstStreamEventTimeoutHandler(options),
@@ -282,11 +283,13 @@ export const streamSimpleOpenAICompletions: StreamFunction<
         : clampedReasoning;
   const toolChoice = (options as OpenAICompletionsOptions | undefined)?.toolChoice;
 
-  return streamOpenAICompletions(model, context, {
+  const streamOptions = {
     ...base,
     reasoningEffort,
     toolChoice,
-  } satisfies OpenAICompletionsOptions);
+  } satisfies OpenAICompletionsOptions;
+  reasoningTagTextPolicy.copy(options, streamOptions);
+  return streamOpenAICompletions(model, context, streamOptions);
 };
 
 function createClient(
