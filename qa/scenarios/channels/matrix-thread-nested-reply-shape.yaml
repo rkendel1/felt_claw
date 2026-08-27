@@ -8,7 +8,7 @@ scenario:
   execution:
     kind: flow
     channel: matrix
-    timeoutMs: 60000
+    deadlineOwner: provider
     retryCount: 0
 
 flow:
