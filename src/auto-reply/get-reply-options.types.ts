@@ -72,6 +72,12 @@ export type TurnAdoptionLifecycle = {
   onAdopted: () => void | Promise<void>;
   /** Return false to reject followup enqueue. */
   onDeferred?: () => boolean | void;
+  /**
+   * Fires each time the queue re-checks a deferred run and it is still queued
+   * behind an active turn. Durable ingress uses it as liveness so a healthy wait
+   * is never mistaken for a stalled handler.
+   */
+  onDeferredHeartbeat?: () => void;
   /** Deferred turn finished without owning the reply lane. */
   onAbandoned?: () => void;
   /** Always fires when the followup ownership cycle ends (admitted or not). Gateway cleanup. */

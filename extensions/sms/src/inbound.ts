@@ -160,6 +160,7 @@ export async function dispatchSmsInboundEvent(params: {
                 throw error;
               }
             },
+            onDeferredHeartbeat: () => params.turnAdoptionLifecycle?.onDeferredHeartbeat?.(),
             onDeferred: () => {
               const deferred = params.turnAdoptionLifecycle?.onDeferred?.();
               if (deferred !== false) {
