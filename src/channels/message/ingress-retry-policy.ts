@@ -74,6 +74,46 @@ export function resolveIngressRetryDelayMs(
   return Math.max(0, event.lastAttemptAt + delayMs - now);
 }
 
+/** Retry gates for one drain pass over pending rows in claim order. */
+type IngressRetryLaneGates = {
+  /** Events still inside their backoff; never claim candidates this pass. */
+  delayedEventIds: Set<string>;
+  /** Lanes whose oldest pending row is still inside its backoff. */
+  delayedLaneKeys: Set<string>;
+};
+
+/**
+ * Retry backoff gates one event, not its whole lane. Pending rows arrive in claim
+ * order, so the first row seen per lane is the row a claim would take next: only
+ * that head may hold its lane. Gating on any pending row instead parks every
+ * message queued ahead of a newer failing sibling until that sibling drains.
+ */
+export function resolveIngressRetryLaneGates<
+  TEvent extends IngressRetryEventFacts & { id: string },
+>(
+  pending: Iterable<TEvent>,
+  resolveEventLaneKey: (event: TEvent) => string,
+  config: IngressRetryPolicyConfig | undefined,
+  now: number,
+): IngressRetryLaneGates {
+  const delayedEventIds = new Set<string>();
+  const delayedLaneKeys = new Set<string>();
+  const seenLaneHeads = new Set<string>();
+  for (const event of pending) {
+    const laneKey = resolveEventLaneKey(event);
+    const isLaneHead = !seenLaneHeads.has(laneKey);
+    seenLaneHeads.add(laneKey);
+    if (resolveIngressRetryDelayMs(event, config, now) <= 0) {
+      continue;
+    }
+    delayedEventIds.add(event.id);
+    if (isLaneHead) {
+      delayedLaneKeys.add(laneKey);
+    }
+  }
+  return { delayedEventIds, delayedLaneKeys };
+}
+
 /**
  * Dead-letter requires BOTH attempt floor and minimum age.
  * Over-limit events keep retrying at the capped delay until age is met.
