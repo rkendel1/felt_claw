@@ -7,7 +7,15 @@ import { pathToFileURL } from "node:url";
 import { expectDefined } from "@openclaw/normalization-core";
 import { describe, expect, it, vi } from "vitest";
 import {
+  buildReleaseExecutionPlanArtifact,
+  composeReleaseChildAttemptEvidence,
+  HISTORICAL_CONTINUATION_SOURCE_MODE,
+  releaseCompositeJobsSha256,
+} from "../../scripts/full-release-validation-policy.mjs";
+import {
   artifactDownloadArgs,
+  artifactDownloadTimeoutMs,
+  createReleaseEvidenceClient,
   expectedChildDispatches,
   expectedSelectedChildDispatches,
   githubRestArgs,
@@ -38,6 +46,32 @@ const SCRIPT = "scripts/release-ci-summary.mjs";
 const MANIFEST_ARTIFACT_ENTRY = "full-release-validation-manifest.json";
 const hasUnzip = spawnSync("unzip", ["-v"], { stdio: "ignore" }).status === 0;
 
+function releaseCandidate() {
+  return {
+    imageArchiveSha256: "1".repeat(64),
+    imageArtifactDigest: "2".repeat(64),
+    imageArtifactId: "12",
+    imageArtifactName: "image-77-1",
+    imageArtifactRunAttempt: "1",
+    imageArtifactRunId: "77",
+    packageArtifactDigest: "3".repeat(64),
+    packageArtifactId: "13",
+    packageArtifactName: "package-77-1",
+    packageArtifactRunAttempt: "1",
+    packageArtifactRunId: "77",
+    packageFileName: "openclaw-current.tgz",
+    packageSha256: "4".repeat(64),
+    packageSourceSha: "a".repeat(40),
+    packageVersion: "2026.8.1-beta.3",
+    prepublishPluginRegistryArtifactDigest: "5".repeat(64),
+    prepublishPluginRegistryArtifactId: "14",
+    prepublishPluginRegistryArtifactName: "plugins-77-1",
+    prepublishPluginRegistryArtifactRunAttempt: "1",
+    prepublishPluginRegistryArtifactRunId: "77",
+    prepublishPluginRegistryManifestSha256: "6".repeat(64),
+  };
+}
+
 describe("GitHub API commands", () => {
   it("delegates authentication to gh for REST and artifact requests", () => {
     expect(githubRestArgs("actions/runs/123", "owner/repo")).toEqual([
@@ -48,6 +82,12 @@ describe("GitHub API commands", () => {
       "api",
       "repos/owner/repo/actions/artifacts/456/zip",
     ]);
+  });
+
+  it("budgets large artifact downloads for a conservative transfer rate", () => {
+    expect(artifactDownloadTimeoutMs(55 * 1024 * 1024)).toBeGreaterThan(60_000);
+    expect(artifactDownloadTimeoutMs(245 * 1024 * 1024)).toBeGreaterThan(15 * 60_000);
+    expect(() => artifactDownloadTimeoutMs(0)).toThrow("artifact download size is invalid");
   });
 
   it.skipIf(!hasUnzip)("uses cached gh for evidence reads and plain gh only for ZIP bytes", () => {
@@ -95,6 +135,7 @@ const fixtures = JSON.parse(readFileSync(process.env.FIXTURES, "utf8"));
 const endpoint = args[1] ?? "";
 let output;
 if (args[0] === "run" && args[1] === "view") output = fixtures.parentView;
+else if (args[0] === "auth" && args[1] === "token") output = "wrapper-only-token";
 else if (endpoint === "rate_limit") output = fixtures.rate;
 else if (endpoint === "repos/openclaw/openclaw/actions/runs/${runId}") output = fixtures.parent;
 else if (endpoint.startsWith("repos/openclaw/openclaw/actions/runs/${runId}/artifacts?")) output = fixtures.artifactList;
@@ -113,6 +154,10 @@ process.stdout.write(typeof output === "string" ? output : JSON.stringify(output
 import { appendFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 appendFileSync(process.env.PLAIN_LOG, JSON.stringify(args) + "\\n");
+if (process.env.GH_TOKEN !== "wrapper-only-token") {
+  console.error("plain gh did not receive wrapper authentication");
+  process.exit(41);
+}
 if (args[0] !== "api" || args[1] !== "repos/openclaw/openclaw/actions/artifacts/${artifactId}/zip") {
   console.error("plain gh used for evidence read: " + args.join(" "));
   process.exit(42);
@@ -124,7 +169,7 @@ process.stdout.write(readFileSync(process.env.ARCHIVE));
     chmodSync(plainGh, 0o755);
 
     try {
-      const env = {
+      const env: NodeJS.ProcessEnv = {
         ...process.env,
         ARCHIVE: archivePath,
         FIXTURES: fixturesPath,
@@ -133,6 +178,10 @@ process.stdout.write(readFileSync(process.env.ARCHIVE));
         PLAIN_LOG: plainLog,
         SHIM_LOG: shimLog,
       };
+      delete env.GH_ENTERPRISE_TOKEN;
+      delete env.GITHUB_ENTERPRISE_TOKEN;
+      delete env.GITHUB_TOKEN;
+      delete env.GH_TOKEN;
       const lineageResult = spawnSync(
         process.execPath,
         [
@@ -159,6 +208,7 @@ process.stdout.write(readFileSync(process.env.ARCHIVE));
       const shimCalls = readFileSync(shimLog, "utf8");
       const plainCalls = readFileSync(plainLog, "utf8");
       expect(shimCalls).toContain('"run","view"');
+      expect(shimCalls).toContain('"auth","token"');
       expect(shimCalls).toContain(`"repos/openclaw/openclaw/actions/runs/${runId}"`);
       expect(shimCalls).toContain(
         `"repos/openclaw/openclaw/compare/${workflowSha}...${verifierSha}?per_page=1&page=2"`,
@@ -316,8 +366,50 @@ describe("runReleaseCiGh", () => {
   });
 });
 
+describe("Release execution plan artifact reads", () => {
+  it("treats GitHub CLI 2.93 missing named artifacts as unavailable", () => {
+    const root = mkdtempSync(join(tmpdir(), "release-plan-missing-artifact-"));
+    const ghPath = join(root, "gh");
+    writeFileSync(
+      ghPath,
+      `#!${process.execPath}
+console.error("no artifact matches any of the names or patterns provided");
+process.exit(1);
+`,
+    );
+    chmodSync(ghPath, 0o755);
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${root}:${previousPath ?? ""}`;
+    try {
+      expect(createReleaseEvidenceClient("openclaw/openclaw").loadExecutionPlan("123")).toBe(
+        undefined,
+      );
+    } finally {
+      if (previousPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = previousPath;
+      }
+      rmSync(root, { force: true, recursive: true });
+    }
+  });
+});
+
 describe("Release Decision artifact polling", () => {
   const parent = { attempt: 1, headSha: "a".repeat(40) };
+
+  it("treats GitHub CLI 2.93 missing named artifacts as unavailable", () => {
+    expect(
+      tryReadReleaseDecisionArtifact(parent, "123", "openclaw/openclaw", () => {
+        throw Object.assign(
+          new Error("no artifact matches any of the names or patterns provided"),
+          {
+            stderr: "no artifact matches any of the names or patterns provided",
+          },
+        );
+      }),
+    ).toBeUndefined();
+  });
 
   it("treats transient download transport failures as unavailable this poll", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -691,6 +783,528 @@ function trustedMainPackageFixture({
   };
 }
 
+function strictContinuationFixture({
+  sourceLineageDiverged = false,
+  sourceManifestPresent = true,
+  sourceInputLogTransform,
+}: {
+  sourceLineageDiverged?: boolean;
+  sourceManifestPresent?: boolean;
+  sourceInputLogTransform?: (log: string) => string;
+} = {}) {
+  const sourceRunId = "77";
+  const rootRunId = "88";
+  const targetSha = "a".repeat(40);
+  const toolingSha = "b".repeat(40);
+  const sourceWorkflowSha = "d".repeat(40);
+  const sourceRef = `release-ci/${sourceWorkflowSha.slice(0, 12)}-${sourceRunId}`;
+  const rootRef = `release-ci/${toolingSha.slice(0, 12)}-${sourceRunId}`;
+  const validationInputs = {
+    allowUnreleasedChangelog: "false",
+    codexPluginSpec: "",
+    crossOsSuiteFilter: "",
+    liveSuiteFilter: "",
+    mode: "direct",
+    npmTelegramPackageSpec: "",
+    npmTelegramProviderMode: "mock-openai",
+    npmTelegramScenario: "",
+    packageAcceptancePackageSpec: "",
+    pluginPrereleaseNodeExcludePatternsJson: "[]",
+    provider: "openai",
+    releasePackageSpec: "",
+    skipPackageTelegramE2e: "false",
+    targetContextRef: targetSha,
+  };
+  const candidate = releaseCandidate();
+  const selected = expectedChildDispatches(sourceRunId, 1, sourceRef);
+  const runIds = {
+    normalCi: "101",
+    pluginPrerelease: "202",
+    productPerformance: "303",
+    releaseChecks: "404",
+  };
+  const children = selected
+    .filter((child) => child.manifestKey in runIds)
+    .map((child) => ({
+      dispatchName: `Dispatch ${child.name}`,
+      displayTitle: child.displayTitle,
+      key: child.manifestKey,
+      required: true,
+      result: "success",
+      runAttempt: 1,
+      runId: runIds[child.manifestKey as keyof typeof runIds],
+      selected: true,
+      source: "continuation",
+      sourceParentAttempt: 1,
+      url: `https://github.com/openclaw/openclaw/actions/runs/${runIds[child.manifestKey as keyof typeof runIds]}`,
+      workflow: child.workflow,
+      workflowRef: sourceRef,
+      workflowSha: sourceWorkflowSha,
+    }));
+  const continuation = {
+    candidate,
+    publicationEnabled: false,
+    releaseProfile: "beta",
+    rerunGroup: "all",
+    runReleaseSoak: "false",
+    sourceDisplayTitle: "Full Release Validation",
+    sourceEvent: "workflow_dispatch",
+    sourceRepository: "openclaw/openclaw",
+    sourceRunAttempt: 1,
+    sourceRunId,
+    sourceWorkflowPath: ".github/workflows/full-release-validation.yml",
+    sourceWorkflowRef: sourceRef,
+    sourceWorkflowSha,
+    sourceEvidenceMode: HISTORICAL_CONTINUATION_SOURCE_MODE,
+    toolingSha,
+    validationInputs: structuredClone(validationInputs),
+  };
+  const executionPlan = buildReleaseExecutionPlanArtifact({
+    attemptEvidenceVersion: 1,
+    children,
+    continuation,
+    evidenceReuse: { requested: false },
+    expected: {
+      parentRunAttempt: 1,
+      parentRunId: rootRunId,
+      targetSha,
+      workflowRef: rootRef,
+      workflowSha: toolingSha,
+    },
+    gates: [{ name: "Resolve target ref", required: true, result: "success" }],
+    releaseProfile: "beta",
+    rerunGroup: "all",
+    trustedWorkflow: { fullRef: "refs/heads/main", ref: "main", sha: toolingSha },
+  });
+  const childRuns = {
+    normalCi: runIds.normalCi,
+    npmTelegram: "",
+    pluginPrerelease: runIds.pluginPrerelease,
+    productPerformance: {
+      blocking: false,
+      conclusion: "success",
+      runId: runIds.productPerformance,
+    },
+    releaseChecks: runIds.releaseChecks,
+  };
+  const manifest = (
+    runId: string,
+    workflowRef: string,
+    workflowSha: string,
+    continuationSource?: unknown,
+  ) => ({
+    childRuns,
+    continuationSource,
+    controls: {
+      performanceBlocking: false,
+      performanceReportPublication: "artifact-only",
+      stableSoakRequired: false,
+    },
+    executionPlanSha256: executionPlan.sha256,
+    releaseProfile: "beta",
+    rerunGroup: "all",
+    runAttempt: "1",
+    runId,
+    runReleaseSoak: "false",
+    sourceParentRunAttempt: 1,
+    targetRef: targetSha,
+    targetSha,
+    validationInputs,
+    version: 3,
+    workflowFullRef: `refs/heads/${workflowRef}`,
+    workflowName: "Full Release Validation",
+    workflowRef,
+    workflowRefType: "branch",
+    workflowSha,
+  });
+  const sourceManifest = manifest(sourceRunId, sourceRef, sourceWorkflowSha);
+  const rootManifest = manifest(rootRunId, rootRef, toolingSha, continuation);
+  const run = (id: string, ref: string, workflowSha: string, conclusion: string) => ({
+    conclusion,
+    event: "workflow_dispatch",
+    head_branch: ref,
+    head_sha: workflowSha,
+    html_url: `https://github.com/openclaw/openclaw/actions/runs/${id}`,
+    id: Number(id),
+    path: `.github/workflows/full-release-validation.yml@refs/heads/${ref}`,
+    repository: { full_name: "openclaw/openclaw" },
+    run_attempt: 1,
+    status: "completed",
+  });
+  const sourceRun = {
+    ...run(sourceRunId, sourceRef, sourceWorkflowSha, "failure"),
+    display_title: continuation.sourceDisplayTitle,
+  };
+  const rootRun = run(rootRunId, rootRef, toolingSha, "success");
+  const childById = new Map(
+    children.map((child) => [
+      child.runId,
+      {
+        actor: { login: "github-actions[bot]" },
+        conclusion: "success",
+        display_title: child.displayTitle,
+        event: "workflow_dispatch",
+        head_branch: child.workflowRef,
+        head_sha: child.workflowSha,
+        html_url: child.url,
+        id: Number(child.runId),
+        path: `.github/workflows/${child.workflow}`,
+        repository: { full_name: "openclaw/openclaw" },
+        run_attempt: 1,
+        status: "completed",
+        triggering_actor: { login: "github-actions[bot]" },
+      },
+    ]),
+  );
+  const childJobs = new Map(
+    children.map((child) => [
+      child.runId,
+      [
+        {
+          completed_at: "2026-08-22T00:01:00Z",
+          conclusion: "success",
+          html_url: `https://example.invalid/jobs/${child.key}`,
+          name: child.key === "productPerformance" ? "Verify artifact-only report mode" : "test",
+          started_at: "2026-08-22T00:00:00Z",
+          status: "completed",
+        },
+      ],
+    ]),
+  );
+  Object.assign(rootManifest, {
+    childEvidence: Object.fromEntries(
+      children.map((child) => [
+        child.key,
+        composeReleaseChildAttemptEvidence({
+          attempts: [{ jobs: childJobs.get(child.runId)!, runAttempt: 1 }],
+          expected: {
+            ...child,
+            plannedRunAttempt: child.runAttempt,
+            repository: "openclaw/openclaw",
+          },
+          run: childById.get(child.runId)!,
+        }),
+      ]),
+    ),
+  });
+  const rootResolveJob = {
+    conclusion: "success",
+    id: 899,
+    name: "Resolve target ref",
+    run_attempt: 1,
+    status: "completed",
+  };
+  const evidenceReuseJob = {
+    conclusion: "skipped",
+    id: 898,
+    name: "Check for reusable validation evidence",
+    run_attempt: 1,
+    status: "completed",
+  };
+  const reusableInputJob = {
+    conclusion: "success",
+    id: 897,
+    name: "Prepare shared release candidate / validate_selected_ref",
+    run_attempt: 1,
+    status: "completed",
+  };
+  const sourceJobs = [
+    rootResolveJob,
+    evidenceReuseJob,
+    reusableInputJob,
+    ...selected
+      .filter((child) => child.manifestKey in runIds)
+      .map((child, index) => ({
+        conclusion: "success",
+        id: 900 + index,
+        name: child.parentJobName,
+        run_attempt: 1,
+        status: "completed",
+      })),
+  ];
+  const rootResolveEnvironment = {
+    ALLOW_UNRELEASED_CHANGELOG: validationInputs.allowUnreleasedChangelog,
+    CODEX_PLUGIN_SPEC: validationInputs.codexPluginSpec,
+    CROSS_OS_SUITE_FILTER: validationInputs.crossOsSuiteFilter,
+    LIVE_SUITE_FILTER: validationInputs.liveSuiteFilter,
+    NPM_TELEGRAM_PACKAGE_SPEC: validationInputs.npmTelegramPackageSpec,
+    PACKAGE_ACCEPTANCE_PACKAGE_SPEC: validationInputs.packageAcceptancePackageSpec,
+    PLUGIN_PRERELEASE_NODE_EXCLUDE_PATTERNS_JSON:
+      validationInputs.pluginPrereleaseNodeExcludePatternsJson,
+    RELEASE_PACKAGE_SPEC: validationInputs.releasePackageSpec,
+    RELEASE_PROFILE: continuation.releaseProfile,
+    RUN_RELEASE_SOAK: continuation.runReleaseSoak,
+    SKIP_PACKAGE_TELEGRAM_E2E: validationInputs.skipPackageTelegramE2e,
+  };
+  const rootResolveLog = [
+    "2026-08-22T00:00:00Z ##[group]Run summarize",
+    "2026-08-22T00:00:00Z   env:",
+    ...Object.entries(rootResolveEnvironment).map(
+      ([key, value]) => `2026-08-22T00:00:00Z     ${key}: ${value}`,
+    ),
+    "2026-08-22T00:00:00Z ##[endgroup]",
+  ].join("\n");
+  const releaseChecksResolveEnvironment = {
+    CANDIDATE_ARTIFACT_JSON_INPUT: JSON.stringify(candidate),
+    RELEASE_MODE_INPUT: validationInputs.mode,
+    RELEASE_PROVIDER_INPUT: validationInputs.provider,
+    RELEASE_REF_INPUT: targetSha,
+  };
+  const releaseChecksResolveLog = [
+    "2026-08-22T00:00:00Z ##[group]Run capture",
+    "2026-08-22T00:00:00Z   env:",
+    ...Object.entries(releaseChecksResolveEnvironment).map(
+      ([key, value]) => `2026-08-22T00:00:00Z     ${key}: ${value}`,
+    ),
+    "2026-08-22T00:00:00Z ##[endgroup]",
+  ].join("\n");
+  const reusableInputsLog = [
+    "2026-08-22T00:00:00Z ##[group] Inputs",
+    ...Object.entries({
+      advisory: "false",
+      allow_unreleased_changelog: validationInputs.allowUnreleasedChangelog,
+      codex_plugin_spec: validationInputs.codexPluginSpec,
+      cross_os_suite_filter: validationInputs.crossOsSuiteFilter,
+      dispatch_release_evidence: "false",
+      expected_sha: targetSha,
+      fail_fast: "false",
+      live_suite_filter: validationInputs.liveSuiteFilter,
+      mode: validationInputs.mode,
+      npm_telegram_package_spec: validationInputs.npmTelegramPackageSpec,
+      npm_telegram_provider_mode: validationInputs.npmTelegramProviderMode,
+      npm_telegram_scenario: validationInputs.npmTelegramScenario,
+      package_acceptance_package_spec: validationInputs.packageAcceptancePackageSpec,
+      plugin_prerelease_node_exclude_patterns_json:
+        validationInputs.pluginPrereleaseNodeExcludePatternsJson,
+      prepare_only: "true",
+      provider: validationInputs.provider,
+      ref: targetSha,
+      release_package_spec: validationInputs.releasePackageSpec,
+      release_profile: continuation.releaseProfile,
+      rerun_group: "all",
+      reuse_evidence: "false",
+      run_release_soak: continuation.runReleaseSoak,
+      skip_package_telegram_e2e: validationInputs.skipPackageTelegramE2e,
+      target_context_ref: validationInputs.targetContextRef,
+    })
+      .filter(([key, value]) => key !== "npm_telegram_scenario" || value !== "")
+      .map(([key, value]) => `2026-08-22T00:00:00Z   ${key}: ${value}`),
+    "2026-08-22T00:00:00Z ##[endgroup]",
+  ].join("\n");
+  const logByJobId = new Map(
+    sourceJobs
+      .filter((job) => selected.some((entry) => entry.parentJobName === job.name))
+      .map((job) => {
+        const child = selected.find((entry) => entry.parentJobName === job.name)!;
+        const runId = runIds[child.manifestKey as keyof typeof runIds];
+        return [
+          job.id,
+          [
+            `TARGET_SHA: ${targetSha}`,
+            ...(["pluginPrerelease", "releaseChecks"].includes(child.manifestKey)
+              ? [`CANDIDATE_ARTIFACT_JSON: ${JSON.stringify(candidate)}`]
+              : []),
+            ...(child.manifestKey === "productPerformance" ? ["-f publish_reports=false"] : []),
+            `Dispatched ${child.workflow}: https://github.com/openclaw/openclaw/actions/runs/${runId} (attempt 1)`,
+          ].join("\n"),
+        ];
+      }),
+  );
+  logByJobId.set(
+    rootResolveJob.id,
+    sourceInputLogTransform ? sourceInputLogTransform(rootResolveLog) : rootResolveLog,
+  );
+  logByJobId.set(
+    reusableInputJob.id,
+    sourceInputLogTransform ? sourceInputLogTransform(reusableInputsLog) : reusableInputsLog,
+  );
+  logByJobId.set(
+    896,
+    sourceInputLogTransform
+      ? sourceInputLogTransform(releaseChecksResolveLog)
+      : releaseChecksResolveLog,
+  );
+  const artifact = (runId: string, ref: string, workflowSha: string, id: number) => ({
+    digest: `sha256:${String(id).padStart(64, "0")}`,
+    expired: false,
+    id,
+    name: `full-release-validation-${runId}-1`,
+    size_in_bytes: 507,
+    workflow_run: { head_branch: ref, head_sha: workflowSha, id: Number(runId) },
+  });
+  const sourceArtifact = artifact(sourceRunId, sourceRef, sourceWorkflowSha, 701);
+  const rootArtifact = artifact(rootRunId, rootRef, toolingSha, 702);
+  const sourceWorkflow = [
+    "name: Full Release Validation",
+    "on:",
+    "  workflow_dispatch:",
+    "    inputs:",
+    ...Object.entries({
+      allow_unreleased_changelog: "false",
+      codex_plugin_spec: '""',
+      cross_os_suite_filter: '""',
+      live_suite_filter: '""',
+      mode: "both",
+      npm_telegram_package_spec: '""',
+      npm_telegram_provider_mode: "mock-openai",
+      npm_telegram_scenario: '""',
+      package_acceptance_package_spec: '""',
+      plugin_prerelease_node_exclude_patterns_json: '"[]"',
+      provider: "openai",
+      release_package_spec: '""',
+      skip_package_telegram_e2e: "false",
+      target_context_ref: '""',
+    }).flatMap(([key, value]) => {
+      const lines = [`      ${key}:`, `        default: ${value}`, "        type: string"];
+      if (key === "provider") {
+        lines.push("        options:", "          - openai", "          - anthropic");
+      }
+      return lines;
+    }),
+    "permissions:",
+    "  contents: read",
+  ].join("\n");
+  const candidateArtifactBase = (id: string, name: string, digest: string) => ({
+    archiveSha256: digest,
+    digest: `sha256:${digest}`,
+    expired: false,
+    id,
+    name,
+    runAttempt: 1,
+    runId: sourceRunId,
+    workflowRef: sourceRef,
+    workflowSha: sourceWorkflowSha,
+  });
+  const candidateArtifacts = {
+    image: {
+      ...candidateArtifactBase(
+        candidate.imageArtifactId,
+        candidate.imageArtifactName,
+        candidate.imageArtifactDigest,
+      ),
+      imageArchiveSha256: candidate.imageArchiveSha256,
+      imageArchiveFileName: "shared-images.tar.zst",
+      imageArchiveFormat: "docker-tar+zstd",
+      imageArchiveManifestSha256: candidate.imageArchiveSha256,
+      imageConclusion: "success",
+      imageKind: "docker-e2e",
+      imageSchema: "openclaw.shared-docker-image-artifact/v1",
+      imageSchemaVersion: 1,
+      imageWorkflowSha: sourceWorkflowSha,
+      manifestRunAttempt: 1,
+      manifestRunId: sourceRunId,
+      packageSha256: candidate.packageSha256,
+      packageSourceSha: candidate.packageSourceSha,
+      targetSha: candidate.packageSourceSha,
+    },
+    package: {
+      ...candidateArtifactBase(
+        candidate.packageArtifactId,
+        candidate.packageArtifactName,
+        candidate.packageArtifactDigest,
+      ),
+      fileName: candidate.packageFileName,
+      fileSha256: candidate.packageSha256,
+      packageName: "openclaw",
+      packageSourceSha: candidate.packageSourceSha,
+      packageVersion: candidate.packageVersion,
+    },
+    pluginRegistry: {
+      ...candidateArtifactBase(
+        candidate.prepublishPluginRegistryArtifactId,
+        candidate.prepublishPluginRegistryArtifactName,
+        candidate.prepublishPluginRegistryArtifactDigest,
+      ),
+      candidateVersion: candidate.packageVersion,
+      manifestSha256: candidate.prepublishPluginRegistryManifestSha256,
+      schema: "openclaw.prepublish-plugin-registry/v1",
+      schemaVersion: 1,
+      sourceSha: candidate.packageSourceSha,
+    },
+  };
+  const lineageComparisons: string[] = [];
+  const client = {
+    compareCommitLineage: (base: string) => {
+      lineageComparisons.push(base);
+      return base === sourceWorkflowSha && sourceLineageDiverged
+        ? { merge_base_commit: { sha: toolingSha }, status: "diverged" }
+        : { merge_base_commit: { sha: base }, status: "ahead" };
+    },
+    compareCommits: () => ({ status: "identical" }),
+    getJobLog: (jobId: number) => logByJobId.get(jobId) ?? "",
+    getRunAttemptJobs: (runId: string) => childJobs.get(runId) ?? [],
+    getParentJobs: (runId: string) =>
+      runId === sourceRunId
+        ? sourceJobs
+        : runId === runIds.releaseChecks
+          ? [
+              {
+                conclusion: "success",
+                id: 896,
+                name: "resolve_target",
+                run_attempt: 1,
+                status: "completed",
+              },
+            ]
+          : runId === runIds.productPerformance
+            ? [
+                {
+                  conclusion: "success",
+                  name: "Verify artifact-only report mode",
+                  run_attempt: 1,
+                  status: "completed",
+                },
+              ]
+            : [],
+    getRef: () => ({ object: { sha: toolingSha } }),
+    getRun: (runId: string) => {
+      if (runId === rootRunId) {
+        return rootRun;
+      }
+      if (runId === sourceRunId) {
+        return sourceRun;
+      }
+      const childRun = childById.get(runId);
+      if (!childRun) {
+        throw new Error(`unexpected run: ${runId}`);
+      }
+      return childRun;
+    },
+    getRunView: () => ({
+      attempt: 1,
+      conclusion: "success",
+      headBranch: rootRef,
+      headSha: toolingSha,
+      jobs: [],
+      status: "completed",
+      url: rootRun.html_url,
+    }),
+    getWorkflowSource: () => sourceWorkflow,
+    loadHistoricalCandidateArtifacts: () => structuredClone(candidateArtifacts),
+    loadExecutionPlan: (runId: string) => (runId === rootRunId ? executionPlan : undefined),
+    loadManifest: (runId: string) =>
+      runId === rootRunId
+        ? { artifact: rootArtifact, manifest: rootManifest }
+        : sourceManifestPresent
+          ? { artifact: sourceArtifact, manifest: sourceManifest }
+          : undefined,
+  };
+  return {
+    candidateArtifacts,
+    client,
+    executionPlan,
+    lineageComparisons,
+    rootManifest,
+    rootRunId,
+    sourceManifest,
+    sourceRunId,
+    sourceWorkflow,
+    sourceWorkflowSha,
+    targetSha,
+    toolingSha,
+  };
+}
+
 type ReleaseCiWatchState = {
   attempt: number;
   conclusion: string;
@@ -818,7 +1432,7 @@ describe("release CI summary child correlation", () => {
       {
         attempt: 1,
         conclusion: "",
-        jobs: [...jobs].reverse().map((job) => ({ ...job, url: `${job.url}-changed` })),
+        jobs: jobs.toReversed().map((job) => Object.assign({}, job, { url: `${job.url}-changed` })),
         status: "queued",
         url: "changed",
       },
@@ -1132,11 +1746,363 @@ describe("release CI summary child correlation", () => {
     });
   });
 
+  it("recomputes mixed-attempt child evidence and binds the original dispatch attempt", () => {
+    const fixture = trustedMainPackageFixture({
+      manifestVersion: 3,
+      workflowSha: "a".repeat(40),
+    });
+    const manifest = fixture.manifest as typeof fixture.manifest & {
+      childEvidence: Record<
+        string,
+        {
+          compositeJobsSha256: string;
+          effectiveRunAttempt: number;
+          jobs: Array<{
+            acceptedRunAttempt: number;
+            completedAt: string;
+            conclusion: string;
+            name: string;
+            startedAt: string;
+            status: string;
+            url: string;
+          }>;
+          observedRunAttempts: number[];
+          plannedRunAttempt: number;
+          runId: string;
+        }
+      >;
+      executionPlanSha256: string;
+      sourceParentRunAttempt: number;
+    };
+    const client = fixture.client as typeof fixture.client & {
+      getRunAttemptJobs: (runId: string, runAttempt: number) => Array<Record<string, unknown>>;
+      loadExecutionPlan: () => Record<string, unknown>;
+    };
+    const plannedChild = {
+      dispatchName: "Dispatch release checks",
+      displayTitle: fixture.childRun.display_title,
+      key: "releaseChecks",
+      required: true,
+      result: "success",
+      runAttempt: 1,
+      runId: String(fixture.childRun.id),
+      selected: true,
+      source: "fresh",
+      url: fixture.childRun.html_url,
+      workflow: "openclaw-release-checks.yml",
+      workflowRef: fixture.childRun.head_branch,
+      workflowSha: fixture.childRun.head_sha,
+    };
+    const executionPlan = buildReleaseExecutionPlanArtifact({
+      attemptEvidenceVersion: 1,
+      children: [plannedChild],
+      evidenceReuse: { requested: false },
+      expected: {
+        parentRunAttempt: 1,
+        parentRunId: fixture.runId,
+        targetSha: fixture.targetSha,
+        workflowRef: fixture.parentRun.head_branch,
+        workflowSha: fixture.workflowSha,
+      },
+      gates: [{ name: "Resolve target ref", required: true, result: "success" }],
+      releaseProfile: "full",
+      rerunGroup: "package",
+      trustedWorkflow: {
+        fullRef: "refs/heads/main",
+        ref: "main",
+        sha: fixture.workflowSha,
+      },
+    });
+    fixture.childRun.run_attempt = 2;
+    fixture.childRun.triggering_actor = { login: "release-operator" };
+    const firstAttemptJob = {
+      completed_at: "2026-08-22T00:01:00Z",
+      conclusion: "failure",
+      html_url: "https://example.invalid/jobs/test",
+      name: "test",
+      started_at: "2026-08-22T00:00:00Z",
+      status: "completed",
+    };
+    const secondAttemptJob = { ...firstAttemptJob, conclusion: "success" };
+    const compositeJobs = [
+      {
+        acceptedRunAttempt: 2,
+        completedAt: secondAttemptJob.completed_at,
+        conclusion: "success",
+        name: "test",
+        startedAt: secondAttemptJob.started_at,
+        status: "completed",
+        url: secondAttemptJob.html_url,
+      },
+    ];
+    const releaseChecksEvidence = {
+      compositeJobsSha256: releaseCompositeJobsSha256({
+        effectiveRunAttempt: 2,
+        jobs: compositeJobs,
+        plannedRunAttempt: 1,
+      }),
+      dispatchActor: "github-actions[bot]",
+      effectiveRunAttempt: 2,
+      jobs: compositeJobs,
+      observedRunAttempts: [1, 2],
+      plannedRunAttempt: 1,
+      repository: "openclaw/openclaw",
+      runId: String(fixture.childRun.id),
+      triggeringActor: "release-operator",
+    };
+    manifest.executionPlanSha256 = String(executionPlan.sha256);
+    manifest.sourceParentRunAttempt = 1;
+    manifest.childEvidence = {
+      releaseChecks: releaseChecksEvidence,
+    };
+    client.loadExecutionPlan = () => executionPlan;
+    client.getRunAttemptJobs = (_runId: string, attempt: number) =>
+      attempt === 1 ? [firstAttemptJob] : [secondAttemptJob];
+    fixture.client.getJobLog = () =>
+      [
+        `TARGET_SHA: ${fixture.targetSha}`,
+        `Dispatched openclaw-release-checks.yml: ${fixture.childRun.html_url} (attempt 1)`,
+      ].join("\n");
+
+    const evidence = validateReleaseRunEvidence(
+      {
+        repository: "openclaw/openclaw",
+        runId: fixture.runId,
+        verifierSourceContent: readFileSync(SCRIPT),
+        verifierSourceSha: "c".repeat(40),
+      },
+      fixture.client,
+    );
+    expect(evidence.children).toEqual([
+      expect.objectContaining({
+        compositeJobsSha256: releaseChecksEvidence.compositeJobsSha256,
+        plannedRunAttempt: 1,
+        runAttempt: 2,
+      }),
+    ]);
+
+    releaseChecksEvidence.jobs[0]!.conclusion = "failure";
+    expect(() =>
+      validateReleaseRunEvidence(
+        {
+          repository: "openclaw/openclaw",
+          runId: fixture.runId,
+          verifierSourceContent: readFileSync(SCRIPT),
+          verifierSourceSha: "c".repeat(40),
+        },
+        fixture.client,
+      ),
+    ).toThrow("composite digest is invalid");
+
+    releaseChecksEvidence.jobs[0]!.conclusion = "success";
+    fixture.childRun.actor = { login: "release-operator" };
+    expect(() =>
+      validateReleaseRunEvidence(
+        {
+          repository: "openclaw/openclaw",
+          runId: fixture.runId,
+          verifierSourceContent: readFileSync(SCRIPT),
+          verifierSourceSha: "c".repeat(40),
+        },
+        fixture.client,
+      ),
+    ).toThrow("execution plan child dispatch tuple mismatch");
+  });
+
+  it("strictly verifies a continuation source and its recorded frozen candidate", () => {
+    const fixture = strictContinuationFixture();
+    const options = {
+      repository: "openclaw/openclaw",
+      runId: fixture.rootRunId,
+      verifierSourceContent: readFileSync(SCRIPT),
+      verifierSourceSha: "c".repeat(40),
+    };
+    const evidence = validateReleaseRunEvidence(options, fixture.client) as {
+      children: Array<{ role: string }>;
+    };
+    expect(evidence.children.map((child) => child.role).toSorted()).toEqual([
+      "normalCi",
+      "pluginPrerelease",
+      "productPerformance",
+      "releaseChecks",
+    ]);
+
+    const recorded = fixture.rootManifest.continuationSource as {
+      candidate: Record<string, unknown>;
+    };
+    recorded.candidate = { ...recorded.candidate, packageSha256: "f".repeat(64) };
+    expect(() => validateReleaseRunEvidence(options, fixture.client)).toThrow(
+      "recorded continuation source differs from the immutable plan",
+    );
+  });
+
+  it("accepts a manifestless historical source only when no canonical source plan exists", () => {
+    const fixture = strictContinuationFixture({ sourceManifestPresent: false });
+    const evidence = validateReleaseRunEvidence(
+      {
+        repository: "openclaw/openclaw",
+        runId: fixture.rootRunId,
+        verifierSourceContent: readFileSync(SCRIPT),
+        verifierSourceSha: "c".repeat(40),
+      },
+      fixture.client,
+    );
+    expect(evidence.children).toHaveLength(4);
+    expect(evidence.children).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          dispatchNonce: `full-release-validation-${fixture.sourceRunId}-1-release-checks`,
+          sourceParentRunId: fixture.sourceRunId,
+        }),
+      ]),
+    );
+  });
+
+  it("rejects untrusted historical source lineage before reading source artifacts", () => {
+    const fixture = strictContinuationFixture({
+      sourceLineageDiverged: true,
+      sourceManifestPresent: false,
+    });
+    let artifactReads = 0;
+    fixture.client.loadHistoricalCandidateArtifacts = () => {
+      artifactReads += 1;
+      return structuredClone(fixture.candidateArtifacts);
+    };
+    const loadManifest = fixture.client.loadManifest;
+    fixture.client.loadManifest = (runId: string) => {
+      if (runId === fixture.sourceRunId) {
+        artifactReads += 1;
+      }
+      return loadManifest(runId);
+    };
+    expect(() =>
+      validateReleaseRunEvidence(
+        {
+          repository: "openclaw/openclaw",
+          runId: fixture.rootRunId,
+          verifierSourceContent: readFileSync(SCRIPT),
+          verifierSourceSha: "c".repeat(40),
+        },
+        fixture.client,
+      ),
+    ).toThrow("release evidence producer is not on the trusted main verifier lineage");
+    expect(artifactReads).toBe(0);
+  });
+
+  it("rejects manifestless historical source input drift during strict publication", () => {
+    const fixture = strictContinuationFixture({
+      sourceInputLogTransform: (log) =>
+        log.replace("  RELEASE_PROVIDER_INPUT: openai", "  RELEASE_PROVIDER_INPUT: anthropic"),
+      sourceManifestPresent: false,
+    });
+    expect(() =>
+      validateReleaseRunEvidence(
+        {
+          repository: "openclaw/openclaw",
+          runId: fixture.rootRunId,
+          verifierSourceContent: readFileSync(SCRIPT),
+          verifierSourceSha: "c".repeat(40),
+        },
+        fixture.client,
+      ),
+    ).toThrow(
+      "historical continuation release-checks resolver input changed: RELEASE_PROVIDER_INPUT",
+    );
+  });
+
+  it("rejects manifestless historical candidate artifact drift during strict publication", () => {
+    const fixture = strictContinuationFixture({ sourceManifestPresent: false });
+    fixture.candidateArtifacts.image.imageArchiveSha256 = "f".repeat(64);
+    expect(() =>
+      validateReleaseRunEvidence(
+        {
+          repository: "openclaw/openclaw",
+          runId: fixture.rootRunId,
+          verifierSourceContent: readFileSync(SCRIPT),
+          verifierSourceSha: "c".repeat(40),
+        },
+        fixture.client,
+      ),
+    ).toThrow("historical continuation image artifact contents changed");
+  });
+
+  it("rejects an unknown historical dispatch schema during strict publication", () => {
+    const fixture = strictContinuationFixture({ sourceManifestPresent: false });
+    fixture.client.getWorkflowSource = () =>
+      fixture.sourceWorkflow.replace(
+        / {6}npm_telegram_scenario:\n {8}default: ""\n {8}type: string\n/u,
+        "",
+      );
+    expect(() =>
+      validateReleaseRunEvidence(
+        {
+          repository: "openclaw/openclaw",
+          runId: fixture.rootRunId,
+          verifierSourceContent: readFileSync(SCRIPT),
+          verifierSourceSha: "c".repeat(40),
+        },
+        fixture.client,
+      ),
+    ).toThrow("historical continuation workflow input default is missing: npm_telegram_scenario");
+  });
+
+  it("rejects manifestless historical mode when the source has a canonical plan", () => {
+    const fixture = strictContinuationFixture({ sourceManifestPresent: false });
+    fixture.client.loadExecutionPlan = () => fixture.executionPlan;
+    expect(() =>
+      validateReleaseRunEvidence(
+        {
+          repository: "openclaw/openclaw",
+          runId: fixture.rootRunId,
+          verifierSourceContent: readFileSync(SCRIPT),
+          verifierSourceSha: "c".repeat(40),
+        },
+        fixture.client,
+      ),
+    ).toThrow("continuation source manifest is missing");
+  });
+
+  it("rejects a present historical source manifest when its exact inputs were tampered", () => {
+    const fixture = strictContinuationFixture();
+    fixture.sourceManifest.validationInputs.provider = "anthropic";
+    expect(() =>
+      validateReleaseRunEvidence(
+        {
+          repository: "openclaw/openclaw",
+          runId: fixture.rootRunId,
+          verifierSourceContent: readFileSync(SCRIPT),
+          verifierSourceSha: "c".repeat(40),
+        },
+        fixture.client,
+      ),
+    ).toThrow("continuation source identity differs from the immutable plan");
+  });
+
+  it("rejects a diverged source SHA even when continuation tooling uses a protected tag", () => {
+    const fixture = strictContinuationFixture({ sourceLineageDiverged: true });
+    const trustedTag = `release-publish/${fixture.toolingSha.slice(0, 12)}-88`;
+    expect(() =>
+      validateReleaseRunEvidence(
+        {
+          repository: "openclaw/openclaw",
+          runId: fixture.rootRunId,
+          trustedWorkflowFullRef: `refs/tags/${trustedTag}`,
+          trustedWorkflowRef: trustedTag,
+          trustedWorkflowSha: fixture.toolingSha,
+          verifierSourceContent: readFileSync(SCRIPT),
+          verifierSourceSha: "c".repeat(40),
+        },
+        fixture.client,
+      ),
+    ).toThrow("producer is not on the trusted main verifier lineage");
+    expect(fixture.lineageComparisons).toEqual([fixture.sourceWorkflowSha]);
+  });
+
   it("accepts beta advisory release-check failures through canonical policy", () => {
     const fixture = trustedMainPackageFixture();
     fixture.manifest.releaseProfile = "beta";
     fixture.childRun.conclusion = "failure";
-    const getParentJobs = fixture.client.getParentJobs;
+    const originalClient = { ...fixture.client };
     fixture.client.getParentJobs = (requestedRunId: string) =>
       requestedRunId === String(fixture.childRun.id)
         ? [
@@ -1161,7 +2127,7 @@ describe("release CI summary child correlation", () => {
               steps: [],
             },
           ]
-        : getParentJobs(requestedRunId);
+        : originalClient.getParentJobs(requestedRunId);
 
     const evidence = validateReleaseRunEvidence(
       {
@@ -1907,7 +2873,7 @@ describe("release CI summary child correlation", () => {
       runId: "29090000000",
     });
     const selected = requiredChildKeysForRerunGroup(manifest.rerunGroup, manifest.validationInputs);
-    expect([...selected].toSorted()).toEqual([
+    expect([...selected].toSorted((left, right) => left.localeCompare(right))).toEqual([
       "normalCi",
       "npmTelegram",
       "pluginPrerelease",
@@ -2334,6 +3300,77 @@ describe("release CI summary child correlation", () => {
     ).toThrow("release validation manifest run attempt mismatch");
   });
 
+  it("enforces the frozen candidate when publication validates candidate-bound children", () => {
+    const child = expectDefined(
+      expectedChildDispatches("77", 1, "main").find(
+        (entry) => entry.manifestKey === "releaseChecks",
+      ),
+      "expected release checks child",
+    );
+    const parentManifest = {
+      runAttempt: 1,
+      runId: "77",
+      targetSha: "a".repeat(40),
+      workflowSha: "b".repeat(40),
+    };
+    const parentJobs = [
+      {
+        conclusion: "failure",
+        id: 901,
+        name: child.parentJobName,
+        run_attempt: 1,
+        status: "completed",
+      },
+    ];
+    const candidate = releaseCandidate();
+    const run = {
+      actor: { login: "github-actions[bot]" },
+      display_title: child.displayTitle,
+      event: "workflow_dispatch",
+      head_branch: child.headBranch,
+      head_sha: parentManifest.workflowSha,
+      id: 303,
+      path: `.github/workflows/${child.workflow}@refs/heads/main`,
+      repository: { full_name: "openclaw/openclaw" },
+      run_attempt: 1,
+      triggering_actor: { login: "github-actions[bot]" },
+    };
+    const parentLog = (observedCandidate: Record<string, unknown>) =>
+      [
+        `TARGET_SHA: ${parentManifest.targetSha}`,
+        `CANDIDATE_ARTIFACT_JSON: ${JSON.stringify(observedCandidate)}`,
+        `Dispatched ${child.workflow}: https://github.com/openclaw/openclaw/actions/runs/303 (attempt 1)`,
+      ].join("\n");
+    expect(
+      validateManifestChildRun(
+        run,
+        child,
+        "303",
+        parentManifest,
+        parentJobs,
+        parentLog(candidate),
+        "openclaw/openclaw",
+        1,
+        candidate,
+        1,
+      ),
+    ).toBe(run);
+    expect(() =>
+      validateManifestChildRun(
+        run,
+        child,
+        "303",
+        parentManifest,
+        parentJobs,
+        parentLog({ ...candidate, packageSha256: "f".repeat(64) }),
+        "openclaw/openclaw",
+        1,
+        candidate,
+        1,
+      ),
+    ).toThrow("release child candidate identity changed");
+  });
+
   it("accepts strongly bound legacy and correlated children across parent attempts", () => {
     const parentManifest = {
       runAttempt: 2,
@@ -2442,7 +3479,7 @@ describe("release CI summary child correlation", () => {
             parentJobs,
             parentLog.replace("-f publish_reports=false\n", ""),
           ),
-        ).toThrow("manifest performance child is not dispatched in artifact-only mode");
+        ).toThrow("release performance child is not dispatched in artifact-only mode");
       }
     }
 

@@ -12,16 +12,27 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import {
   classifyReleaseGhTransportError,
+  composeReleaseChildAttemptEvidence,
   formatReleaseStateOutcome,
+  HISTORICAL_CONTINUATION_SOURCE_MODE,
+  isCanonicalReleaseContinuationWorkflowRef,
+  isReleaseGhArtifactMissingError,
+  releaseCompositeJobsSha256,
+  selectHistoricalReleaseChecksResolveJob,
+  selectHistoricalReusableInputJob,
+  selectHistoricalRootResolveJob,
   terminalPolicyPass,
+  validateReleaseChildDispatchBinding,
   validateReleaseExecutionPlanArtifact,
+  validateReleaseChildRunProvenance,
   validateReleaseStateArtifact,
+  verifyReleaseContinuationSource,
+  verifyReleaseContinuationSourceIdentity,
 } from "./full-release-validation-policy.mjs";
-import { execGhRead, plainGhEnv, resolvePlainGhBin } from "./lib/plain-gh.mjs";
+import { execGhRead, plainGhAuthenticatedEnv, resolvePlainGhBin } from "./lib/plain-gh.mjs";
 
 const DEFAULT_REPO = process.env.OPENCLAW_RELEASE_REPO || "openclaw/openclaw";
 const RELEASE_EVIDENCE_SCHEMA = "openclaw.release-validation-evidence/v3";
-const SHA_PINNED_BRANCH_PATTERN = /^release-ci\/[a-f0-9]{12}-[1-9][0-9]*$/u;
 const TRUSTED_RELEASE_PUBLISH_TAG_PATTERN =
   /^refs\/tags\/release-publish\/([a-f0-9]{12})-[1-9][0-9]*$/u;
 const RELEASE_EVIDENCE_SCRIPT = "scripts/release-ci-summary.mjs";
@@ -37,6 +48,10 @@ const MAX_EXECUTION_PLAN_BYTES = 128 * 1024;
 // headroom for GitHub latency while preventing one stalled read from consuming
 // the workflow budget.
 const GH_COMMAND_TIMEOUT_MS = 60_000;
+const ARTIFACT_DOWNLOAD_MIN_BYTES_PER_SECOND = 256 * 1024;
+const ARTIFACT_DOWNLOAD_OVERHEAD_MS = 60_000;
+const ARTIFACT_DOWNLOAD_MAX_TIMEOUT_MS = 30 * 60_000;
+const ARTIFACT_DOWNLOAD_ATTEMPTS = 2;
 const SUCCESSFUL_PARENT_JOB_CONCLUSIONS = new Set(["neutral", "skipped", "success"]);
 
 const CHILD_DISPATCHES = [
@@ -145,18 +160,227 @@ export function artifactDownloadArgs(artifactId, repository = DEFAULT_REPO) {
   return ["api", `repos/${repository}/actions/artifacts/${artifactId}/zip`];
 }
 
-function downloadArtifactZip(artifactId, destination, repository = DEFAULT_REPO) {
+export function artifactDownloadTimeoutMs(sizeInBytes) {
+  const size = Number(sizeInBytes);
+  if (!Number.isSafeInteger(size) || size < 1) {
+    throw new Error("artifact download size is invalid");
+  }
+  return Math.min(
+    ARTIFACT_DOWNLOAD_MAX_TIMEOUT_MS,
+    Math.max(
+      GH_COMMAND_TIMEOUT_MS,
+      Math.ceil((size / ARTIFACT_DOWNLOAD_MIN_BYTES_PER_SECOND) * 1000) +
+        ARTIFACT_DOWNLOAD_OVERHEAD_MS,
+    ),
+  );
+}
+
+function downloadArtifactZip(artifactId, destination, sizeInBytes, repository = DEFAULT_REPO) {
+  const timeout = sizeInBytes ? artifactDownloadTimeoutMs(sizeInBytes) : GH_COMMAND_TIMEOUT_MS;
+  for (let attempt = 1; attempt <= ARTIFACT_DOWNLOAD_ATTEMPTS; attempt += 1) {
+    const output = openSync(destination, "w");
+    try {
+      execFileSync(resolvePlainGhBin(), artifactDownloadArgs(artifactId, repository), {
+        env: plainGhAuthenticatedEnv(),
+        killSignal: "SIGKILL",
+        maxBuffer: 64 * 1024 * 1024,
+        stdio: ["ignore", output, "pipe"],
+        timeout,
+      });
+      return;
+    } catch (error) {
+      if (
+        attempt === ARTIFACT_DOWNLOAD_ATTEMPTS ||
+        classifyReleaseGhTransportError(error) !== "transient"
+      ) {
+        throw error;
+      }
+    } finally {
+      closeSync(output);
+    }
+  }
+}
+
+function sha256File(file) {
+  const output = execFileSync("shasum", ["-a", "256", file], {
+    encoding: "utf8",
+    maxBuffer: 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const digest = output.trim().split(/\s+/u, 1)[0];
+  if (!/^[a-f0-9]{64}$/u.test(digest)) {
+    throw new Error(`cannot compute SHA-256 for ${file}`);
+  }
+  return digest;
+}
+
+function listZipEntries(archivePath) {
+  const output = execFileSync("unzip", ["-Z", "-1", archivePath], {
+    encoding: "utf8",
+    maxBuffer: 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return output.split(/\r?\n/u).filter(Boolean);
+}
+
+function extractZipEntry(archivePath, entry, destination) {
   const output = openSync(destination, "w");
   try {
-    execFileSync(resolvePlainGhBin(), artifactDownloadArgs(artifactId, repository), {
-      env: plainGhEnv(),
-      killSignal: "SIGKILL",
-      maxBuffer: 64 * 1024 * 1024,
+    execFileSync("unzip", ["-p", archivePath, entry], {
+      maxBuffer: 1024,
       stdio: ["ignore", output, "pipe"],
-      timeout: GH_COMMAND_TIMEOUT_MS,
     });
   } finally {
     closeSync(output);
+  }
+}
+
+function exactCandidateArtifactMetadata(candidate, kind, repository) {
+  const fields =
+    kind === "image"
+      ? ["imageArtifactId", "imageArtifactName", "imageArtifactDigest"]
+      : kind === "package"
+        ? ["packageArtifactId", "packageArtifactName", "packageArtifactDigest"]
+        : [
+            "prepublishPluginRegistryArtifactId",
+            "prepublishPluginRegistryArtifactName",
+            "prepublishPluginRegistryArtifactDigest",
+          ];
+  const [idKey, nameKey, digestKey] = fields;
+  const artifact = githubRestJson(`actions/artifacts/${candidate[idKey]}`, repository);
+  if (
+    String(artifact.id) !== String(candidate[idKey]) ||
+    artifact.name !== candidate[nameKey] ||
+    artifact.digest !== `sha256:${candidate[digestKey]}` ||
+    artifact.expired !== false ||
+    String(artifact.workflow_run?.id) !== String(candidate.packageArtifactRunId) ||
+    artifact.workflow_run?.head_branch === undefined ||
+    artifact.workflow_run?.head_sha === undefined ||
+    !Number.isSafeInteger(Number(artifact.size_in_bytes)) ||
+    Number(artifact.size_in_bytes) < 1
+  ) {
+    throw new Error(`historical continuation ${kind} artifact service identity changed`);
+  }
+  return artifact;
+}
+
+function candidateArtifactBase(candidate, artifact, archivePath) {
+  const archiveSha256 = sha256File(archivePath);
+  if (artifact.digest !== `sha256:${archiveSha256}`) {
+    throw new Error(`historical continuation artifact service digest changed: ${artifact.name}`);
+  }
+  const runAttempt = Number(candidate.packageArtifactRunAttempt);
+  if (!artifact.name.endsWith(`-${artifact.workflow_run.id}-${runAttempt}`)) {
+    throw new Error(`historical continuation artifact producer attempt changed: ${artifact.name}`);
+  }
+  return {
+    archiveSha256,
+    digest: artifact.digest,
+    expired: artifact.expired,
+    id: String(artifact.id),
+    name: artifact.name,
+    runAttempt,
+    runId: String(artifact.workflow_run.id),
+    workflowRef: artifact.workflow_run.head_branch,
+    workflowSha: artifact.workflow_run.head_sha,
+  };
+}
+
+export function loadHistoricalCandidateArtifactEvidence(candidate, repository = DEFAULT_REPO) {
+  const normalizedRepository = normalizeRepository(repository);
+  const directory = mkdtempSync(join(tmpdir(), "openclaw-historical-candidate-"));
+  try {
+    const evidence = {};
+    for (const kind of ["package", "pluginRegistry", "image"]) {
+      const artifact = exactCandidateArtifactMetadata(candidate, kind, normalizedRepository);
+      const archivePath = join(directory, `${kind}.zip`);
+      downloadArtifactZip(
+        String(artifact.id),
+        archivePath,
+        artifact.size_in_bytes,
+        normalizedRepository,
+      );
+      const base = candidateArtifactBase(candidate, artifact, archivePath);
+      const entries = listZipEntries(archivePath);
+      if (kind === "package") {
+        if (entries.length !== 1 || entries[0] !== candidate.packageFileName) {
+          throw new Error("historical continuation package artifact entries changed");
+        }
+        const tarballPath = join(directory, candidate.packageFileName);
+        extractZipEntry(archivePath, candidate.packageFileName, tarballPath);
+        const packageJson = JSON.parse(
+          execFileSync("tar", ["-xOf", tarballPath, "package/package.json"], {
+            encoding: "utf8",
+            maxBuffer: 1024 * 1024,
+            stdio: ["ignore", "pipe", "pipe"],
+          }),
+        );
+        const buildInfo = JSON.parse(
+          execFileSync("tar", ["-xOf", tarballPath, "package/dist/build-info.json"], {
+            encoding: "utf8",
+            maxBuffer: 1024 * 1024,
+            stdio: ["ignore", "pipe", "pipe"],
+          }),
+        );
+        evidence.package = {
+          ...base,
+          fileName: candidate.packageFileName,
+          fileSha256: sha256File(tarballPath),
+          packageName: packageJson.name,
+          packageSourceSha: buildInfo.commit,
+          packageVersion: packageJson.version,
+        };
+      } else if (kind === "pluginRegistry") {
+        const manifestEntry = entries.filter(
+          (entry) => entry === "prepublish-plugin-registry.json",
+        );
+        if (manifestEntry.length !== 1) {
+          throw new Error("historical continuation plugin registry manifest is missing");
+        }
+        const manifestPath = join(directory, "prepublish-plugin-registry.json");
+        extractZipEntry(archivePath, manifestEntry[0], manifestPath);
+        const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+        evidence.pluginRegistry = {
+          ...base,
+          candidateVersion: manifest.candidateVersion,
+          manifestSha256: sha256File(manifestPath),
+          schema: manifest.schema,
+          schemaVersion: manifest.schemaVersion,
+          sourceSha: manifest.sourceSha,
+        };
+      } else {
+        const manifestEntries = entries.filter((entry) => entry === "shared-image-artifact.json");
+        const imageEntries = entries.filter((entry) => entry === "shared-images.tar.zst");
+        if (manifestEntries.length !== 1 || imageEntries.length !== 1 || entries.length !== 2) {
+          throw new Error("historical continuation image artifact entries changed");
+        }
+        const manifestPath = join(directory, "shared-image-artifact.json");
+        const imagePath = join(directory, "shared-images.tar.zst");
+        extractZipEntry(archivePath, manifestEntries[0], manifestPath);
+        extractZipEntry(archivePath, imageEntries[0], imagePath);
+        const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+        evidence.image = {
+          ...base,
+          imageArchiveSha256: sha256File(imagePath),
+          imageArchiveFileName: manifest.archive?.filename,
+          imageArchiveFormat: manifest.archive?.format,
+          imageArchiveManifestSha256: manifest.archive?.sha256,
+          imageConclusion: manifest.conclusion,
+          imageKind: manifest.kind,
+          imageSchema: manifest.schema,
+          imageSchemaVersion: manifest.schemaVersion,
+          manifestRunAttempt: manifest.runAttempt,
+          manifestRunId: manifest.runId,
+          packageSha256: manifest.packageSha256,
+          packageSourceSha: manifest.packageSourceSha,
+          targetSha: manifest.targetSha,
+          imageWorkflowSha: manifest.workflowSha,
+        };
+      }
+    }
+    return evidence;
+  } finally {
+    rmSync(directory, { force: true, recursive: true });
   }
 }
 
@@ -181,11 +405,7 @@ function tryDownloadExecutionPlan(runId, repository = DEFAULT_REPO) {
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (
-        /no valid artifacts found|artifact .* not found|could not find any artifacts/iu.test(
-          message,
-        )
-      ) {
+      if (isReleaseGhArtifactMissingError(error)) {
         return undefined;
       }
       throw new Error(`release execution plan artifact read failed: ${message}`, {
@@ -357,6 +577,26 @@ function findParentJobsAll(parentRunId, repository = DEFAULT_REPO) {
   return jobs;
 }
 
+function findRunAttemptJobsAll(runId, runAttempt, repository = DEFAULT_REPO) {
+  const jobs = [];
+  for (let page = 1; page <= 10; page += 1) {
+    const query = new URLSearchParams({
+      page: String(page),
+      per_page: "100",
+    });
+    const pageJobs =
+      githubRestJson(
+        `actions/runs/${runId}/attempts/${runAttempt}/jobs?${query.toString()}`,
+        repository,
+      ).jobs ?? [];
+    jobs.push(...pageJobs);
+    if (pageJobs.length < 100) {
+      break;
+    }
+  }
+  return jobs;
+}
+
 function parentJobLogArgs(jobId, repository = DEFAULT_REPO, allowEscapeSequences = true) {
   const args = ["api", `repos/${repository}/actions/jobs/${jobId}/logs`];
   if (allowEscapeSequences) {
@@ -467,6 +707,106 @@ function canonicalJson(value) {
   return value;
 }
 
+function normalizeManifestChildEvidence(value) {
+  if (value === undefined) {
+    return undefined;
+  }
+  const evidence = normalizeJsonObject(value, "release validation manifest child evidence");
+  return Object.fromEntries(
+    Object.entries(evidence)
+      .toSorted(([left], [right]) => left.localeCompare(right))
+      .map(([key, raw]) => {
+        const child = normalizeJsonObject(raw, `release validation child evidence ${key}`);
+        const plannedRunAttempt = normalizePositiveInteger(
+          child.plannedRunAttempt,
+          `${key} planned run attempt`,
+        );
+        const effectiveRunAttempt = normalizePositiveInteger(
+          child.effectiveRunAttempt,
+          `${key} effective run attempt`,
+        );
+        if (effectiveRunAttempt < plannedRunAttempt) {
+          throw new Error(`release validation child attempt regressed: ${key}`);
+        }
+        const observedRunAttempts = Array.isArray(child.observedRunAttempts)
+          ? child.observedRunAttempts.map((attempt) =>
+              normalizePositiveInteger(attempt, `${key} observed run attempt`),
+            )
+          : [];
+        const expectedAttempts = Array.from(
+          { length: effectiveRunAttempt - plannedRunAttempt + 1 },
+          (_, index) => plannedRunAttempt + index,
+        );
+        if (JSON.stringify(observedRunAttempts) !== JSON.stringify(expectedAttempts)) {
+          throw new Error(`release validation child attempt evidence is gapped: ${key}`);
+        }
+        if (!Array.isArray(child.jobs) || child.jobs.length === 0) {
+          throw new Error(`release validation child jobs are missing: ${key}`);
+        }
+        const jobs = child.jobs.map((rawJob) => {
+          const job = normalizeJsonObject(rawJob, `release validation child job ${key}`);
+          const acceptedRunAttempt = normalizePositiveInteger(
+            job.acceptedRunAttempt,
+            `${key} accepted run attempt`,
+          );
+          if (acceptedRunAttempt < plannedRunAttempt || acceptedRunAttempt > effectiveRunAttempt) {
+            throw new Error(`release validation child job attempt is invalid: ${key}`);
+          }
+          const name = String(job.name ?? "");
+          if (!name) {
+            throw new Error(`release validation child job identity is invalid: ${key}`);
+          }
+          return {
+            acceptedRunAttempt,
+            completedAt: String(job.completedAt ?? ""),
+            conclusion: String(job.conclusion ?? ""),
+            name,
+            startedAt: String(job.startedAt ?? ""),
+            status: String(job.status ?? ""),
+            url: String(job.url ?? ""),
+          };
+        });
+        if (
+          new Set(jobs.map((job) => job.name)).size !== jobs.length ||
+          jobs.some((job, index) => index > 0 && jobs[index - 1].name.localeCompare(job.name) >= 0)
+        ) {
+          throw new Error(`release validation child job identity is duplicated: ${key}`);
+        }
+        const composite = { effectiveRunAttempt, jobs, plannedRunAttempt };
+        const compositeJobsSha256 = String(child.compositeJobsSha256 ?? "");
+        if (
+          !/^[a-f0-9]{64}$/u.test(compositeJobsSha256) ||
+          releaseCompositeJobsSha256(composite) !== compositeJobsSha256
+        ) {
+          throw new Error(`release validation child composite digest is invalid: ${key}`);
+        }
+        const dispatchActor = String(child.dispatchActor ?? "");
+        const triggeringActor = String(child.triggeringActor ?? "");
+        const repository = String(child.repository ?? "");
+        if (
+          dispatchActor !== "github-actions[bot]" ||
+          !triggeringActor ||
+          !/^[^/]+\/[^/]+$/u.test(repository) ||
+          (effectiveRunAttempt === plannedRunAttempt && triggeringActor !== "github-actions[bot]")
+        ) {
+          throw new Error(`release validation child rerun provenance is invalid: ${key}`);
+        }
+        return [
+          key,
+          {
+            ...composite,
+            compositeJobsSha256,
+            dispatchActor,
+            observedRunAttempts,
+            repository,
+            runId: normalizeRequiredRunId(child.runId, `${key} run ID`),
+            triggeringActor,
+          },
+        ];
+      }),
+  );
+}
+
 function manifestEvidenceIdentity(manifest) {
   return canonicalJson({
     childRunIds: manifest.childRunIds,
@@ -542,6 +882,16 @@ export function validateParentManifest(value, expected) {
           value.validationInputs,
           "release validation manifest validation inputs",
         );
+  const childEvidence = normalizeManifestChildEvidence(value.childEvidence);
+  const continuationSource =
+    value.continuationSource === undefined || value.continuationSource === null
+      ? undefined
+      : canonicalJson(
+          normalizeJsonObject(
+            value.continuationSource,
+            "release validation manifest continuation source",
+          ),
+        );
   const childRuns = value.childRuns;
   if (!childRuns || typeof childRuns !== "object" || Array.isArray(childRuns)) {
     throw new Error("release validation manifest childRuns is invalid");
@@ -589,8 +939,10 @@ export function validateParentManifest(value, expected) {
     };
   }
   return {
+    childEvidence,
     childRunIds,
     controls,
+    continuationSource,
     evidenceReuse,
     releaseProfile,
     rerunGroup,
@@ -903,23 +1255,19 @@ export function selectManifestParentJob(parentJobs, child, parentManifest, origi
   return currentJob;
 }
 
-function childRunEvidenceFromParentLog(log, repository = DEFAULT_REPO) {
-  const escapedRepo = repository.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  const exactPattern = new RegExp(
-    `https://github\\.com/${escapedRepo}/actions/runs/([1-9][0-9]*) \\(attempt ([1-9][0-9]*)\\)`,
-    "gu",
+function selectContinuationSourceParentJob(parentJobs, child, sourceParentAttempt) {
+  const matches = parentJobs.filter(
+    (job) =>
+      job.name === child.parentJobName && Number(job.run_attempt) === Number(sourceParentAttempt),
   );
-  const urlPattern = new RegExp(
-    `https://github\\.com/${escapedRepo}/actions/runs/([1-9][0-9]*)`,
-    "gu",
-  );
-  return {
-    exact: Array.from(log.matchAll(exactPattern), (match) => ({
-      runAttempt: Number(match[2]),
-      runId: match[1],
-    })),
-    runIds: [...new Set(Array.from(log.matchAll(urlPattern), (match) => match[1]))],
-  };
+  if (
+    matches.length !== 1 ||
+    matches[0].status !== "completed" ||
+    !["failure", "success"].includes(String(matches[0].conclusion))
+  ) {
+    throw new Error(`continuation source parent job is missing or ambiguous: ${child.name}`);
+  }
+  return matches[0];
 }
 
 export function validateManifestChildRun(
@@ -929,13 +1277,30 @@ export function validateManifestChildRun(
   parentManifest,
   parentJobs,
   selectedParentJobLog,
-  repository = DEFAULT_REPO,
+  repository,
+  plannedRunAttempt,
+  candidate,
+  sourceParentAttempt,
 ) {
+  const targetRepository = repository ?? DEFAULT_REPO;
   if (String(run.id) !== String(runId)) {
     throw new Error(`manifest child run ID mismatch: ${child.name}`);
   }
-  const originAttempt = resolveManifestChildOriginAttempt(run, child, parentManifest, parentJobs);
-  if (
+  const originAttempt =
+    sourceParentAttempt ??
+    resolveManifestChildOriginAttempt(run, child, parentManifest, parentJobs);
+  if (plannedRunAttempt !== undefined) {
+    validateReleaseChildRunProvenance(run, {
+      displayTitle: child.displayTitle,
+      key: child.manifestKey,
+      plannedRunAttempt,
+      repository: targetRepository,
+      runId,
+      workflow: child.workflow,
+      workflowRef: child.headBranch,
+      workflowSha: parentManifest.workflowSha,
+    });
+  } else if (
     run.event !== "workflow_dispatch" ||
     run.head_branch !== child.headBranch ||
     (child.trustedRef === "parent" && run.head_sha !== parentManifest.workflowSha) ||
@@ -943,42 +1308,33 @@ export function validateManifestChildRun(
     run.actor?.login !== "github-actions[bot]" ||
     run.triggering_actor?.login !== "github-actions[bot]" ||
     !Number.isSafeInteger(Number(run.run_attempt)) ||
-    Number(run.run_attempt) < 1 ||
-    originAttempt === undefined
+    Number(run.run_attempt) < 1
   ) {
+    throw new Error(`manifest child dispatch tuple mismatch: ${child.name}`);
+  }
+  if (originAttempt === undefined) {
     throw new Error(`manifest child dispatch tuple mismatch: ${child.name}`);
   }
   const childWorkflowPath = String(run.path ?? "").split("@", 1)[0];
   if (childWorkflowPath !== `.github/workflows/${child.workflow}`) {
     throw new Error(`manifest child workflow mismatch: ${child.name}`);
   }
-  selectManifestParentJob(parentJobs, child, parentManifest, originAttempt);
-  const emitted = childRunEvidenceFromParentLog(selectedParentJobLog, repository);
-  const exactBound =
-    emitted.exact.length === 1 &&
-    emitted.exact[0].runId === String(runId) &&
-    emitted.exact[0].runAttempt === Number(run.run_attempt);
-  const historicalUrlBound =
-    emitted.exact.length === 0 &&
-    emitted.runIds.length === 1 &&
-    emitted.runIds[0] === String(runId);
-  if (!exactBound && !historicalUrlBound) {
-    throw new Error(
-      `manifest child run and attempt are not uniquely emitted by its parent job: ${child.name}`,
-    );
+  if (sourceParentAttempt === undefined) {
+    selectManifestParentJob(parentJobs, child, parentManifest, originAttempt);
+  } else {
+    selectContinuationSourceParentJob(parentJobs, child, sourceParentAttempt);
   }
-  if (
-    child.manifestKey !== "npmTelegram" &&
-    !selectedParentJobLog.includes(`TARGET_SHA: ${parentManifest.targetSha}`)
-  ) {
-    throw new Error(`manifest parent job target SHA mismatch: ${child.name}`);
-  }
-  if (
-    child.manifestKey === "productPerformance" &&
-    !selectedParentJobLog.includes("-f publish_reports=false")
-  ) {
-    throw new Error("manifest performance child is not dispatched in artifact-only mode");
-  }
+  validateReleaseChildDispatchBinding({
+    candidate,
+    child: {
+      key: child.manifestKey,
+      runId,
+    },
+    log: selectedParentJobLog,
+    plannedRunAttempt: plannedRunAttempt ?? run.run_attempt,
+    repository: targetRepository,
+    targetSha: parentManifest.targetSha,
+  });
   return run;
 }
 
@@ -1182,7 +1538,7 @@ function downloadParentManifestEvidence(runId, runAttempt, repository, manifestP
   const downloadDir = mkdtempSync(join(tmpdir(), "openclaw-release-ci-summary-"));
   try {
     const archivePath = join(downloadDir, "manifest.zip");
-    downloadArtifactZip(String(artifact.id), archivePath, targetRepository);
+    downloadArtifactZip(String(artifact.id), archivePath, artifact.size_in_bytes, targetRepository);
     const manifest = readManifestArtifactArchive(archivePath, artifact.digest);
     validateManifestArtifactCompatibility(artifact, manifest, runId, runAttempt);
     if (manifestPath) {
@@ -1256,6 +1612,9 @@ export function createReleaseEvidenceClient(repository = DEFAULT_REPO) {
     getParentJobs(runId) {
       return findParentJobsAll(runId, normalizedRepository);
     },
+    getRunAttemptJobs(runId, runAttempt) {
+      return findRunAttemptJobsAll(runId, runAttempt, normalizedRepository);
+    },
     getRef(fullRef) {
       const refPath = String(fullRef)
         .replace(/^refs\//u, "")
@@ -1266,6 +1625,16 @@ export function createReleaseEvidenceClient(repository = DEFAULT_REPO) {
     },
     getRun(runId) {
       return githubRestJson(`actions/runs/${runId}`, normalizedRepository);
+    },
+    getWorkflowSource(workflowSha) {
+      const response = githubRestJson(
+        `contents/.github/workflows/full-release-validation.yml?ref=${workflowSha}`,
+        normalizedRepository,
+      );
+      if (response.encoding !== "base64" || typeof response.content !== "string") {
+        throw new Error("historical continuation source workflow is unreadable");
+      }
+      return Buffer.from(response.content.replaceAll(/\s/gu, ""), "base64").toString("utf8");
     },
     getRunView(runId) {
       return jsonGh([
@@ -1283,6 +1652,9 @@ export function createReleaseEvidenceClient(repository = DEFAULT_REPO) {
     },
     loadExecutionPlan(runId) {
       return tryDownloadExecutionPlan(runId, normalizedRepository);
+    },
+    loadHistoricalCandidateArtifacts(candidate) {
+      return loadHistoricalCandidateArtifactEvidence(candidate, normalizedRepository);
     },
   };
 }
@@ -1356,8 +1728,10 @@ export function validateTrustedProducerIdentity(
     trustedWorkflowFullRef,
     trustedWorkflowSha,
   );
-  // Keep this predicate local: verifier source identity covers this file only.
-  const shaPinned = SHA_PINNED_BRANCH_PATTERN.test(manifest.workflowRef ?? "");
+  // Continuation and publication share the same immutable SHA-pinned branch contract.
+  const shaPinned =
+    manifest.workflowRef !== "main" &&
+    isCanonicalReleaseContinuationWorkflowRef(manifest.workflowRef, manifest.workflowSha);
   const protectedTagRoute = trustedIdentity.type === "tag";
   let protectedTagWorkflowRefProof = "manifest-v3-protected-tag-exact-sha";
   if (protectedTagRoute) {
@@ -1467,6 +1841,23 @@ function normalizedParentTuple(evidence, identity) {
   };
 }
 
+function continuationSourceProducerEvidence(source, sourceRun, sourceManifest) {
+  return {
+    manifest: sourceManifest ?? {
+      runAttempt: source.sourceRunAttempt,
+      runId: source.sourceRunId,
+      targetRef: source.candidate.packageSourceSha,
+      targetSha: source.candidate.packageSourceSha,
+      version: 3,
+      workflowFullRef: `refs/heads/${source.sourceWorkflowRef}`,
+      workflowRef: source.sourceWorkflowRef,
+      workflowRefType: "branch",
+      workflowSha: source.sourceWorkflowSha,
+    },
+    parentRun: sourceRun,
+  };
+}
+
 export function resolveVerifierIdentity(
   sourceSha,
   verifierSourceContent,
@@ -1522,7 +1913,9 @@ export function resolveVerifierIdentity(
 }
 
 function validateStrictChildRun({
+  candidate,
   child,
+  childEvidence,
   client,
   parentEvidence,
   parentJobs,
@@ -1532,32 +1925,32 @@ function validateStrictChildRun({
   runId,
 }) {
   const run = client.getRun(runId);
-  if (
-    plannedChild &&
-    (String(run.id) !== plannedChild.runId ||
-      Number(run.run_attempt) !== plannedChild.runAttempt ||
-      run.display_title !== plannedChild.displayTitle ||
-      run.head_branch !== plannedChild.workflowRef ||
-      run.head_sha !== plannedChild.workflowSha ||
-      workflowPath(run) !== `.github/workflows/${plannedChild.workflow}`)
-  ) {
-    throw new Error(`execution plan child dispatch tuple mismatch: ${child.name}`);
-  }
-  const originAttempt = resolveManifestChildOriginAttempt(
-    run,
-    child,
-    parentEvidence.manifest,
-    parentJobs,
+  const effectiveRunAttempt = normalizePositiveInteger(
+    run.run_attempt,
+    `${child.name} run attempt`,
   );
+  if (plannedChild) {
+    try {
+      validateReleaseChildRunProvenance(run, {
+        ...plannedChild,
+        plannedRunAttempt: plannedChild.runAttempt,
+        repository,
+      });
+    } catch {
+      throw new Error(`execution plan child dispatch tuple mismatch: ${child.name}`);
+    }
+  }
+  const sourceParentAttempt = candidate ? plannedChild?.sourceParentAttempt : undefined;
+  const originAttempt =
+    sourceParentAttempt ??
+    resolveManifestChildOriginAttempt(run, child, parentEvidence.manifest, parentJobs);
   if (originAttempt === undefined) {
     throw new Error(`manifest child dispatch tuple mismatch: ${child.name}`);
   }
-  const parentJob = selectManifestParentJob(
-    parentJobs,
-    child,
-    parentEvidence.manifest,
-    originAttempt,
-  );
+  const parentJob =
+    sourceParentAttempt === undefined
+      ? selectManifestParentJob(parentJobs, child, parentEvidence.manifest, originAttempt)
+      : selectContinuationSourceParentJob(parentJobs, child, sourceParentAttempt);
   validateManifestChildRun(
     run,
     child,
@@ -1566,14 +1959,57 @@ function validateStrictChildRun({
     parentJobs,
     client.getJobLog(parentJob.id),
     repository,
+    plannedChild?.runAttempt,
+    candidate,
+    sourceParentAttempt,
   );
-  const jobs =
-    run.conclusion === "success" && child.manifestKey !== "productPerformance"
-      ? []
-      : client.getParentJobs(runId);
+  let jobs;
+  let composite;
+  if (plannedChild && childEvidence) {
+    const attempts = Array.from(
+      { length: effectiveRunAttempt - plannedChild.runAttempt + 1 },
+      (_, index) => {
+        const runAttempt = plannedChild.runAttempt + index;
+        return {
+          jobs: client.getRunAttemptJobs(runId, runAttempt),
+          runAttempt,
+        };
+      },
+    );
+    const evidence = composeReleaseChildAttemptEvidence({
+      attempts,
+      expected: {
+        ...plannedChild,
+        plannedRunAttempt: plannedChild.runAttempt,
+        repository,
+      },
+      run,
+    });
+    const expectedEvidence = {
+      ...evidence,
+    };
+    if (
+      JSON.stringify(canonicalJson(childEvidence)) !==
+      JSON.stringify(canonicalJson(expectedEvidence))
+    ) {
+      throw new Error(`manifest child composite evidence mismatch: ${child.name}`);
+    }
+    composite = {
+      effectiveRunAttempt: evidence.effectiveRunAttempt,
+      jobs: evidence.jobs,
+      plannedRunAttempt: evidence.plannedRunAttempt,
+      sha256: evidence.compositeJobsSha256,
+    };
+    jobs = evidence.jobs;
+  } else {
+    jobs =
+      run.conclusion === "success" && child.manifestKey !== "productPerformance"
+        ? []
+        : client.getParentJobs(runId);
+  }
   if (
     run.repository?.full_name !== repository ||
-    run.head_sha !== parentEvidence.manifest.workflowSha ||
+    run.head_sha !== (plannedChild?.workflowSha ?? parentEvidence.manifest.workflowSha) ||
     !terminalPolicyPass(
       {
         conclusion: run.conclusion,
@@ -1588,7 +2024,12 @@ function validateStrictChildRun({
     throw new Error(`manifest child run does not pass release policy: ${child.name}`);
   }
   if (child.manifestKey === "productPerformance") {
-    validatePerformanceArtifactOnlyJobs(jobs, run.run_attempt);
+    const currentAttemptJobs = composite
+      ? client
+          .getRunAttemptJobs(runId, effectiveRunAttempt)
+          .map((job) => Object.assign({}, job, { run_attempt: effectiveRunAttempt }))
+      : jobs;
+    validatePerformanceArtifactOnlyJobs(currentAttemptJobs, effectiveRunAttempt);
   }
 
   return {
@@ -1601,7 +2042,15 @@ function validateStrictChildRun({
     path: workflowPath(run),
     policyPassed: true,
     role: child.manifestKey,
-    runAttempt: normalizePositiveInteger(run.run_attempt, `${child.name} run attempt`),
+    ...(composite
+      ? {
+          compositeJobsSha256: composite.sha256,
+          dispatchActor: run.actor.login,
+          plannedRunAttempt: plannedChild.runAttempt,
+          triggeringActor: run.triggering_actor.login,
+        }
+      : {}),
+    runAttempt: effectiveRunAttempt,
     runId: String(run.id),
     sourceParentAttempt: originAttempt,
     sourceParentRunId: parentEvidence.manifest.runId,
@@ -1754,6 +2203,17 @@ export function validateReleaseRunEvidence(
   const plannedByKey = new Map(
     (executionPlan?.children ?? []).map((plannedChild) => [plannedChild.key, plannedChild]),
   );
+  if (executionPlan?.attemptEvidenceVersion === 1) {
+    if (
+      rootEvidence.manifestJson.executionPlanSha256 !== executionPlan.sha256 ||
+      Number(rootEvidence.manifestJson.sourceParentRunAttempt) !== executionPlan.parentRunAttempt
+    ) {
+      throw new Error("release validation manifest differs from its immutable execution plan");
+    }
+    if (!rootEvidence.manifest.childEvidence) {
+      throw new Error("release validation manifest omitted composite child evidence");
+    }
+  }
   const expectedChildren = executionPlan
     ? CHILD_DISPATCHES.filter((child) => selectedKeys.has(child.manifestKey)).map((child) => {
         const plannedChild = plannedByKey.get(child.manifestKey);
@@ -1777,7 +2237,120 @@ export function validateReleaseRunEvidence(
         rootEvidence.manifest.workflowRef,
         selectedKeys,
       );
-  const parentJobs = evidenceClient.getParentJobs(rootEvidence.manifest.runId);
+  if (
+    executionPlan?.attemptEvidenceVersion === 1 &&
+    JSON.stringify(Object.keys(rootEvidence.manifest.childEvidence).toSorted()) !==
+      JSON.stringify([...selectedKeys].toSorted())
+  ) {
+    throw new Error("release validation manifest composite child set is invalid");
+  }
+  let dispatchEvidence = rootEvidence;
+  let continuationCandidate;
+  let parentJobs;
+  if (executionPlan?.continuation) {
+    const source = executionPlan.continuation;
+    const sourceRun = evidenceClient.getRun(source.sourceRunId);
+    verifyReleaseContinuationSourceIdentity({
+      continuation: source,
+      recordedContinuation: rootEvidence.manifest.continuationSource,
+      repository: normalizedRepository,
+      sourceRun,
+      targetSha: executionPlan.targetSha,
+    });
+    validateTrustedProducerIdentity(
+      continuationSourceProducerEvidence(source, sourceRun),
+      evidenceClient,
+      verifier,
+      "main",
+      "refs/heads/main",
+    );
+    const sourceManifestEvidence = evidenceClient.loadManifest(
+      source.sourceRunId,
+      source.sourceRunAttempt,
+    );
+    if (
+      !sourceManifestEvidence &&
+      (source.sourceEvidenceMode !== HISTORICAL_CONTINUATION_SOURCE_MODE ||
+        typeof evidenceClient.loadExecutionPlan !== "function" ||
+        evidenceClient.loadExecutionPlan(source.sourceRunId))
+    ) {
+      throw new Error("continuation source manifest is missing");
+    }
+    const sourceManifest = sourceManifestEvidence
+      ? validateParentManifest(sourceManifestEvidence.manifest, {
+          runAttempt: source.sourceRunAttempt,
+          runId: source.sourceRunId,
+          workflowRef: source.sourceWorkflowRef,
+          workflowSha: source.sourceWorkflowSha,
+        })
+      : undefined;
+    if (sourceManifestEvidence) {
+      validateManifestArtifactBinding(
+        sourceManifestEvidence.artifact,
+        sourceManifest,
+        sourceRun,
+        source.sourceRunId,
+      );
+    }
+    parentJobs = evidenceClient.getParentJobs(source.sourceRunId);
+    const sourceChildLogs = Object.fromEntries(
+      expectedChildren.map((child) => {
+        const sourceParentAttempt = child.plannedChild.sourceParentAttempt;
+        const parentJob = selectContinuationSourceParentJob(parentJobs, child, sourceParentAttempt);
+        return [child.manifestKey, evidenceClient.getJobLog(parentJob.id)];
+      }),
+    );
+    let historicalEvidence;
+    if (!sourceManifest) {
+      const releaseChecksChild = executionPlan.children.find(
+        (child) => child.selected && child.key === "releaseChecks",
+      );
+      if (!releaseChecksChild) {
+        throw new Error("historical continuation release-checks child is missing");
+      }
+      const releaseChecksJobs = evidenceClient.getParentJobs(releaseChecksChild.runId);
+      historicalEvidence = {
+        candidateArtifacts: evidenceClient.loadHistoricalCandidateArtifacts(source.candidate),
+        releaseChecksResolveLog: evidenceClient.getJobLog(
+          selectHistoricalReleaseChecksResolveJob(releaseChecksJobs, releaseChecksChild.runAttempt)
+            .id,
+        ),
+        reusableInputsLog: evidenceClient.getJobLog(
+          selectHistoricalReusableInputJob(parentJobs, source.sourceRunAttempt).id,
+        ),
+        rootResolveLog: evidenceClient.getJobLog(
+          selectHistoricalRootResolveJob(parentJobs, source.sourceRunAttempt).id,
+        ),
+        sourceWorkflow: evidenceClient.getWorkflowSource(source.sourceWorkflowSha),
+      };
+    }
+    verifyReleaseContinuationSource({
+      children: executionPlan.children.filter((child) => child.selected),
+      continuation: source,
+      historicalEvidence,
+      recordedContinuation: rootEvidence.manifest.continuationSource,
+      repository: normalizedRepository,
+      sourceChildLogs,
+      sourceManifest,
+      sourceRun,
+      targetSha: executionPlan.targetSha,
+    });
+    const sourceProducerEvidence = continuationSourceProducerEvidence(
+      source,
+      sourceRun,
+      sourceManifest,
+    );
+    continuationCandidate = source.candidate;
+    dispatchEvidence = {
+      artifact: sourceManifestEvidence?.artifact,
+      manifest: sourceProducerEvidence.manifest,
+      manifestJson: sourceManifestEvidence ? canonicalJson(sourceManifestEvidence.manifest) : null,
+      parentRun: sourceRun,
+      parentView: sourceRun,
+    };
+  } else {
+    parentJobs = evidenceClient.getParentJobs(dispatchEvidence.manifest.runId);
+  }
   const childEntries = executionPlan
     ? expectedChildren.map((child) => {
         const manifestRunId = rootEvidence.manifest.childRunIds[child.manifestKey];
@@ -1790,8 +2363,10 @@ export function validateReleaseRunEvidence(
   const children = childEntries.map(({ child, runId: childRunId }) =>
     validateStrictChildRun({
       child,
+      childEvidence: rootEvidence.manifest.childEvidence?.[child.manifestKey],
       client: evidenceClient,
-      parentEvidence: rootEvidence,
+      candidate: continuationCandidate,
+      parentEvidence: dispatchEvidence,
       parentJobs,
       plannedChild: child.plannedChild,
       releaseProfile: rootEvidence.manifest.releaseProfile,
@@ -2008,11 +2583,7 @@ export function tryReadReleaseDecisionArtifact(
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (
-        /no valid artifacts found|artifact .* not found|could not find any artifacts/iu.test(
-          message,
-        )
-      ) {
+      if (isReleaseGhArtifactMissingError(error)) {
         return undefined;
       }
       if (classifyReleaseGhTransportError(error) === "transient") {

@@ -43,6 +43,8 @@ independent failures together. In that mode, the parent makes no child
 cancellation calls. Pass `-f fail_fast=true` only when the shorter
 first-failure path is preferable; Release Decision then cancels only the exact
 still-active child that owns the blocking failure.
+Continuation recovery requires `fail_fast=false`, and Release Decision masks it
+off whenever a continuation payload is present.
 
 After dispatch, the parent writes one immutable
 `full-release-execution-plan-<run-id>` artifact and preserves the same bytes in
@@ -51,10 +53,11 @@ required coverage, gate results, reuse identity, the original parent attempt,
 and every exact child run ID, attempt, title, workflow ref, and Tooling SHA.
 Decision, Drain, manifest generation, evidence verification, and the final
 verifier consume the artifact for their current attempt. Collector retries
-restore the immutable cached copy, validate it, and upload the artifact again
-for the retry; they never rebuild the plan or redispatch tests. A missing or
-evicted cache fails closed, so start a new validation instead of retrying that
-stale parent.
+use the exact run-ID cache as an acceleration. If that cache is unavailable,
+they restore the same immutable plan from the parent-run artifact, validate it,
+and upload the artifact again for the retry; they never rebuild the plan or
+redispatch tests. A missing or invalid artifact fails closed, so start a new
+validation instead of retrying that stale parent.
 Release Decision also repeats canonical reuse-chain validation before a reused
 run can pass. The sealed target SHA, evidence SHA, policy, changed-path set,
 selected run, root run, source manifest, trusted tooling identity, and child
@@ -64,6 +67,89 @@ On a parent retry, final verification selects the newest available Release
 Decision and Diagnostic Drain artifacts independently. Both must bind the same
 immutable plan and exact child tuple; their source attempts remain recorded in
 the artifacts and may differ when only one collector needed a retry.
+
+## Continue failed child jobs
+
+Full Release Validation can adopt monotonically newer attempts of the exact
+child runs recorded in its immutable plan. A newer attempt is accepted only
+when the run ID, workflow path, workflow ref, Tooling SHA, dispatch title, and
+event are unchanged. For each logical job, the newest observed attempt wins,
+including a newer failure; a job absent from a newer attempt carries forward
+from the last attempt that included it. Duplicate job names within one attempt,
+missing attempts, or provenance drift fail closed.
+
+Inspect or continue an existing parent:
+
+```bash
+pnpm frv status --run <parent-run-id>
+pnpm frv continue --failed --run <parent-run-id>
+pnpm frv verify --run <successful-parent-run-id>
+```
+
+`continue --failed` waits for active child attempts instead of starting a
+duplicate. Once every active attempt is terminal, it reruns failed child jobs
+in parallel, leaves green child workflows untouched, and reruns the parent
+once. The parent restores its immutable execution plan, observes the effective
+child attempts, and writes the final all-group manifest. The manifest records
+the planned and effective attempt, accepted attempt for every logical job, and
+a digest of the composite job evidence.
+
+The command stores no continuation ledger or local journal. GitHub run
+attempts, the immutable execution plan, Decision/Drain artifacts, and the final
+manifest are the complete state model. It never tags, publishes, changes a
+registry, or prepares a new candidate.
+
+A parent with an authenticated historical execution-plan artifact that predates
+attempt-aware evidence requires an explicit, reviewed legacy source plan:
+
+```bash
+pnpm frv continue --failed \
+  --run <legacy-parent-run-id> \
+  --legacy-plan <reviewed-source-plan.json>
+```
+
+The JSON must freeze:
+
+- `source`: exact run ID and attempt, display title, event, workflow path, ref,
+  Tooling SHA, and repository
+- `targetSha`, complete `candidate`, `releaseProfile`, `runReleaseSoak`,
+  complete `validationInputs`, and the reviewed continuation `toolingSha`
+- `children`: exact child run ID and planned attempt, display title, workflow
+  path, ref, Tooling SHA, and URL
+
+After the exact failed child jobs pass, the controller dispatches one
+continuation parent from the frozen reviewed Tooling SHA. That parent dispatches
+no children, prepares no candidate, disables release-evidence dispatch, and
+emits a normal all-group manifest bound to the legacy source. The reviewed JSON
+must match the authenticated historical artifact's parent attempt, target,
+workflow, profile, rerun group, and exact selected child tuples. Attempt-aware
+artifacts reject legacy mode.
+Missing identity is an error; the command does not guess from current `main` or
+the newest similarly named run.
+
+Historical legacy plans use `sourceEvidenceMode: historical-exact-tuple`.
+Their failed source root may omit the validation manifest that newer roots
+always emit, but only when its authenticated plan predates attempt-aware
+evidence.
+Manifestless recovery binds the exact successful root resolver, the successful
+release-checks child resolver, one complete reusable-workflow runner Inputs
+group, the exact source `workflow_dispatch` schema, and the package,
+plugin-registry, and Docker candidate artifacts. The candidate artifacts must
+match their producer run and attempt, service digests, and embedded hashes.
+Inputs omitted from the complete runner group are accepted only when the source
+schema declares an explicitly blank default and no conflicting value exists.
+Missing, duplicate, incomplete, or changed evidence fails closed. The exact
+reviewed source, candidate, children, attempts, and child dispatch logs remain
+mandatory. Historical decision, drain, plan, and final-manifest artifacts are
+not expected and later evidence is never attributed to the old root. A
+historical manifest that does exist is verified in full. Canonical continuation
+sources still require it.
+
+Historical source workflows must use protected `main` or the canonical
+`release-ci/<source-sha12>-<digits>` route. Older ad hoc branch names are rejected
+up front; run a new all-group FRV rather than granting a compatibility
+exception. The source FRV SHA and the continuation Tooling SHA are each checked
+independently against protected `main`.
 
 The helper creates a temporary `release-ci/*` ref pinned to the Tooling SHA,
 passes the Validation SHA as both the candidate ref and `expected_sha`, and
@@ -83,6 +169,39 @@ from current `origin/main`. The helper rejects a pinned Tooling SHA that does
 not declare the current release-isolation contract or the `expected_sha`
 dispatch input; it never silently substitutes newer tooling. The workflow never
 creates or updates repository refs itself.
+
+### Post-merge continuation proof
+
+Run live continuation proof only from the reviewed SHA after it lands on
+protected `main`, with no other release validation active. First run `pnpm frv
+status`, then `pnpm frv continue --failed --dry-run`, and finally the approved
+nonpublishing continuation. Accept the proof only when failed child attempts
+advance, accepted green attempts do not, exactly one continuation parent is
+observed, final verification passes, and the deterministic `release-ci/*` ref
+is absent afterward. A retained ref or cleanup warning is a failed operation.
+
+Exercise wrong-OID rejection without a race by using the landed exports in an
+owner-controlled Node driver. Load the authenticated reviewed plan with
+`loadPlan`, derive its exact branch with `continuationBranchName`, and create a
+client with `createClient`. Select a different SHA that is also on protected
+`main`, verify both SHAs with `verifyTrustedToolingSha`, then call
+`ensureWorkflowRef(branch, alternateSha)`. Calling `dispatchContinuation(plan)`
+must reject `continuation tooling ref exists at a different OID` before workflow
+dispatch. Lease-delete only that task-owned ref with
+`deleteWorkflowRef(branch, alternateSha)`, require `{ deleted: true }`, and
+confirm the exact ref is absent. Record that no continuation parent was created.
+
+Exercise transient reads through the explicit `OPENCLAW_GH_BIN` seam. Before
+setting it, resolve the absolute real `gh` path. Use an owner-only task-local
+wrapper that delegates every non-target invocation unchanged, records counts,
+and returns a nonzero `HTTP 502` only for one exact read endpoint. Run only
+`status` or `continue --failed --dry-run`: one injected failure must retry and
+succeed, while four injected failures must exhaust the read budget and return
+nonzero without reporting success. The wrapper must not rewrite arguments,
+print its inherited environment or tokens, or target a write invocation. Remove
+the wrapper and counter afterward. Neither proof weakens protected-main
+ancestry, executes PR-head code with write credentials, or dispatches a release
+workflow.
 
 The main-lineage requirement above applies to the initial validation tooling
 selection. Once release publication binds that Tooling SHA to an exact protected
@@ -208,8 +327,9 @@ immutable execution plan owns child identity across collector attempts. The
 decision state is one of `qualifying`, `blocked_diagnostics_running`, `passed`,
 `blocked_complete`, `orchestration_error`, or `cancelled_with_children`.
 Persistent GitHub API failures are orchestration errors. A child whose workflow
-path, display title, ref, Tooling SHA, run ID, or attempt changes is a distinct
-provenance mismatch.
+path, display title, ref, Tooling SHA, or run ID changes is a distinct
+provenance mismatch. A monotonically newer attempt is accepted only through the
+composite-attempt rules above.
 
 `blocked_diagnostics_running` is safe for immediate diagnosis but not for a
 retry until Diagnostic Drain is terminal. `orchestration_error` authorizes
