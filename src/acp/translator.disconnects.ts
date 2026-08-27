@@ -1,5 +1,4 @@
 /** Gateway disconnect grace period and pending-prompt reconciliation. */
-import type { StopReason } from "@agentclientprotocol/sdk";
 import type { GatewayClient } from "../gateway/client.js";
 import type {
   AcpAgentWaitResult,
@@ -21,10 +20,10 @@ export class AcpTranslatorDisconnects {
       sessionId: string,
       runId: string,
     ) => AcpPendingPrompt | undefined,
-    private readonly finishPrompt: (
+    private readonly settleRecoveredPrompt: (
       sessionId: string,
       pending: AcpPendingPrompt,
-      stopReason: StopReason,
+      result: AcpAgentWaitResult,
     ) => Promise<void>,
     private readonly rejectPendingPrompt: (
       pending: AcpPendingPrompt,
@@ -195,12 +194,22 @@ export class AcpTranslatorDisconnects {
     if (!currentPending) {
       return false;
     }
-    if (result?.status === "ok") {
-      await this.finishPrompt(sessionId, currentPending, "end_turn");
-      return false;
-    }
-    if (result?.status === "error") {
-      void this.finishPrompt(sessionId, currentPending, "end_turn");
+    // Gateway reply evidence merges independently of sticky timeout
+    // precedence: a timeout result can still carry the run's visible terminal
+    // reply, and dropping it here would leave the recovered reply invisible
+    // and the prompt unsettled.
+    const hasTerminalReplyEvidence = Boolean(
+      result?.terminalReply?.disposition === "visible" && result.terminalReply.text,
+    );
+    if (
+      result?.status === "ok" ||
+      result?.status === "error" ||
+      (result?.status === "timeout" && hasTerminalReplyEvidence)
+    ) {
+      // The prompt owner claims the prompt before awaiting the recovered
+      // delivery, so a late gateway chat event can no longer re-emit the
+      // recovered text or settle the run ahead of this reconciliation.
+      await this.settleRecoveredPrompt(sessionId, currentPending, result);
       return false;
     }
     if (deadlineExpired) {

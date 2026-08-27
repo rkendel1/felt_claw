@@ -1,4 +1,5 @@
 import type { PromptResponse, ToolCallLocation, ToolKind } from "@agentclientprotocol/sdk";
+import type { AgentRunTerminalReplySnapshot } from "../agents/agent-run-terminal-reply.js";
 
 export type AcpDisconnectContext = {
   generation: number;
@@ -39,4 +40,5 @@ type AcpPendingToolCall = {
 export type AcpAgentWaitResult = {
   status?: "ok" | "error" | "timeout";
   error?: string;
+  terminalReply?: AgentRunTerminalReplySnapshot;
 };
