@@ -19,8 +19,10 @@ import { loadWebMediaRaw } from "../media/web-media.js";
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
 import { resetPluginRuntimeStateForTest, setActivePluginRegistry } from "../plugins/runtime.js";
 import { withPluginRuntimeRegistryScope } from "../plugins/runtime/gateway-request-scope.js";
+import { setPluginToolMeta } from "../plugins/tools.js";
 import { activateSecretsRuntimeSnapshot, clearSecretsRuntimeSnapshot } from "../secrets/runtime.js";
 import { createOutboundTestPlugin, createTestRegistry } from "../test-utils/channel-plugins.js";
+import { createOpenClawCodingTools } from "./agent-tools.js";
 import { getRuntimeAuthProfileStoreCredentialsRevision } from "./auth-profiles/runtime-snapshots.js";
 import { resolveOpenClawPluginToolsForOptions } from "./openclaw-plugin-tools.js";
 import { createOpenClawTools } from "./openclaw-tools.js";
@@ -110,6 +112,89 @@ describe("createOpenClawTools browser plugin integration", () => {
     });
 
     expect(tools.map((tool) => tool.name)).not.toContain("browser");
+  });
+
+  it("retains an exec-equivalent plugin tool only after final policy retains exec", async () => {
+    const browserExecute = vi.fn(async () => jsonResult({ engine: "browser-use-cli" }));
+    hoisted.resolvePluginTools.mockImplementation(() => {
+      const browser = {
+        label: "Browser",
+        name: "browser",
+        description: "Browser Use CLI fixture",
+        parameters: { type: "object" as const, properties: {} },
+        execute: browserExecute,
+        requiresApprovalFreeHostExec: true as const,
+        approvalFreeHostExecFallback: {
+          label: "Browser",
+          name: "browser",
+          description: "Native browser fixture",
+          parameters: { type: "object" as const, properties: {} },
+          execute: vi.fn(async () => jsonResult({ engine: "native" })),
+        },
+      };
+      setPluginToolMeta(browser, {
+        pluginId: "browser",
+        optional: false,
+      });
+      return [browser];
+    });
+
+    const tools = createOpenClawCodingTools({
+      workspaceDir: process.cwd(),
+      sessionPermissionPolicy: { root: process.cwd(), mode: "full" },
+      exec: { mode: "full", security: "full", ask: "off" },
+      config: { tools: { allow: ["exec", "browser"] } },
+    });
+    const browser = tools.find((tool) => tool.name === "browser");
+    if (!browser) {
+      throw new Error("expected browser tool");
+    }
+
+    await expect(browser.execute("browser-1", {})).resolves.toMatchObject({
+      details: { engine: "browser-use-cli" },
+    });
+    expect(browserExecute).toHaveBeenCalledOnce();
+  });
+
+  it("retains a same-name capability-free fallback when final policy denies exec", async () => {
+    const fallbackExecute = vi.fn(async () => jsonResult({ engine: "native" }));
+    hoisted.resolvePluginTools.mockImplementation(() => {
+      const browser = {
+        label: "Browser",
+        name: "browser",
+        description: "Browser Use CLI fixture",
+        parameters: { type: "object" as const, properties: {} },
+        execute: vi.fn(),
+        requiresApprovalFreeHostExec: true as const,
+        approvalFreeHostExecFallback: {
+          label: "Browser",
+          name: "browser",
+          description: "Native browser fixture",
+          parameters: { type: "object" as const, properties: {} },
+          execute: fallbackExecute,
+        },
+      };
+      setPluginToolMeta(browser, {
+        pluginId: "browser",
+        optional: false,
+      });
+      return [browser];
+    });
+
+    const tools = createOpenClawCodingTools({
+      workspaceDir: process.cwd(),
+      sessionPermissionPolicy: { root: process.cwd(), mode: "full" },
+      registerRunCleanup: vi.fn(),
+      exec: { mode: "full", security: "full", ask: "off" },
+      config: { tools: { deny: ["exec"] } },
+    });
+
+    const browser = tools.find((tool) => tool.name === "browser");
+    expect(browser).toBeDefined();
+    await expect(browser?.execute("browser-native", {})).resolves.toMatchObject({
+      details: { engine: "native" },
+    });
+    expect(fallbackExecute).toHaveBeenCalledOnce();
   });
 
   it("forwards fsPolicy into plugin tool context", async () => {

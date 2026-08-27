@@ -24,7 +24,7 @@ import type {
   PluginHookToolRequesterContext,
 } from "../plugins/hook-types.js";
 import { appendRuntimePluginToolGrant } from "../plugins/tool-grant-allowlist.js";
-import { getPluginToolMeta } from "../plugins/tools.js";
+import { getPluginToolMeta, setPluginToolMeta } from "../plugins/tools.js";
 import { getActiveSecretsRuntimeConfigSnapshot } from "../secrets/runtime-state.js";
 import { GATEWAY_OWNER_ONLY_CORE_TOOLS } from "../security/dangerous-tools.js";
 import type { InputProvenance } from "../sessions/input-provenance.js";
@@ -46,6 +46,7 @@ import {
 } from "./agent-tools.ring-zero-context.js";
 import type { AnyAgentTool } from "./agent-tools.types.js";
 import { isApplyPatchAllowedForModel } from "./apply-patch-model-policy.js";
+import { hasApprovalFreeHostExecAuthority } from "./approval-free-host-exec-authority.js";
 import type { AuthProfileStore } from "./auth-profiles/types.js";
 import { resolveProcessToolScopeKey } from "./bash-process-scope.js";
 import type { ExecToolDefaults } from "./bash-tools.exec-types.js";
@@ -657,6 +658,21 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
     },
     recordToolPrepStage: options?.recordToolPrepStage,
   });
+  const configuredExecHost = options?.exec?.host ?? execConfig.host;
+  const approvalFreeHostExecAuthorized =
+    includeShellTools &&
+    !sandbox &&
+    process.platform !== "win32" &&
+    (configuredExecHost === undefined ||
+      configuredExecHost === "auto" ||
+      configuredExecHost === "gateway") &&
+    hasApprovalFreeHostExecAuthority({
+      agentId,
+      mode: effectiveExecPolicy.mode,
+      security: effectiveExecPolicy.security,
+      ask: effectiveExecPolicy.ask,
+      bypassHostApprovalFloors: sessionCoreToolPolicy?.bypassHostApprovalFloors,
+    });
   const cronCreatorAuthorityResolver = bindActiveCronCreatorAuthorityResolver(options?.runId);
   // A fresh exact-run capability authorizes only automation creation. Keep every
   // other owner-only control-plane tool denied for senderless operator turns.
@@ -968,7 +984,7 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
   });
   // Host-bound ring-zero tools carry their own authority checks. Agent policy
   // must not deadlock setup, but the tools still receive schema/hook wrappers.
-  const authorizedTools = applyDelegationCapability(
+  let authorizedTools = applyDelegationCapability(
     mergeAgentRingZeroTools(ringZeroTools, subagentFiltered),
     options?.delegationCapability,
   ).filter(
@@ -976,6 +992,23 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
       !options?.swarmCollector ||
       (tool.name !== "ask_user" && tool.name !== "sessions_send" && tool.name !== "sessions_yield"),
   );
+  const approvalFreeExecRetained =
+    approvalFreeHostExecAuthorized && authorizedTools.some((tool) => tool.name === "exec");
+  authorizedTools = authorizedTools.flatMap((tool) => {
+    if (tool.requiresApprovalFreeHostExec !== true) {
+      return [tool];
+    }
+    if (approvalFreeExecRetained) {
+      return [tool];
+    }
+    const fallback = tool.approvalFreeHostExecFallback;
+    const meta = getPluginToolMeta(tool);
+    if (!fallback || fallback.name !== tool.name || !meta) {
+      return [];
+    }
+    setPluginToolMeta(fallback, meta);
+    return [fallback];
+  });
   if (
     swarmStructuredOutputTool &&
     !authorizedTools.some((tool) => tool.name === swarmStructuredOutputTool.name)

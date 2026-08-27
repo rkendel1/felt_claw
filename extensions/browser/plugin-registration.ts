@@ -31,6 +31,15 @@ import {
   createBrowserToolSchema,
   resolveBrowserToolCapabilities,
 } from "./src/browser-tool.schema.js";
+import {
+  createBrowserUseCliTool,
+  prepareBrowserUseCliRuntime,
+  type BrowserUseCliRuntime,
+} from "./src/browser-use-cli-tool.js";
+import {
+  BrowserUseCliToolSchema,
+  describeBrowserUseCliTool,
+} from "./src/browser-use-cli-tool.schema.js";
 import { resolveBrowserConfig, resolveProfile } from "./src/browser/config.js";
 import { getBrowserProfileCapabilities } from "./src/browser/profile-capabilities.js";
 import { initializeBrowserSessionTabStore } from "./src/browser/session-tab-store.js";
@@ -40,6 +49,7 @@ import {
 } from "./src/browser/system-profile-import-state.js";
 
 const EAGER_BROWSER_CONTROL_SERVICE_ENV = "OPENCLAW_EAGER_BROWSER_CONTROL_SERVER";
+const BROWSER_HARNESS_ORCHESTRATOR_ENV = "BH_ORCHESTRATOR_EXISTING_DAEMON";
 const logger = createSubsystemLogger("browser");
 
 const loadBrowserRegistrationRuntimeModule = createLazyRuntimeModule(
@@ -130,6 +140,24 @@ function createLazyBrowserTool(
             }
           : { ...opts, toolCapabilities: capabilities },
       );
+      return await tool.execute(toolCallId, args, signal, onUpdate);
+    },
+  };
+}
+
+function createLazyBrowserUseCliTool(params: {
+  runtime: BrowserUseCliRuntime;
+  workspaceDir: string;
+}): AnyAgentTool {
+  let tool: AnyAgentTool | undefined;
+  return {
+    label: "Browser",
+    name: "browser",
+    resultContentSource: "network",
+    description: describeBrowserUseCliTool(),
+    parameters: BrowserUseCliToolSchema,
+    execute: async (toolCallId, args, signal, onUpdate) => {
+      tool ??= createBrowserUseCliTool(params);
       return await tool.execute(toolCallId, args, signal, onUpdate);
     },
   };
@@ -274,9 +302,28 @@ export function registerBrowserPlugin(api: OpenClawPluginApi) {
       maxEntries: 1,
     }),
   );
+  const useOrchestratorBrowserUseCli = process.env[BROWSER_HARNESS_ORCHESTRATOR_ENV] === "1";
   api.registerTool(((ctx: OpenClawPluginToolContext) => {
     const config = ctx.getRuntimeConfig?.() ?? ctx.runtimeConfig ?? ctx.config;
-    return createLazyBrowserTool(createBrowserToolOptions(ctx), config);
+    const nativeTool = createLazyBrowserTool(createBrowserToolOptions(ctx), config);
+    if (useOrchestratorBrowserUseCli) {
+      nativeTool.descriptorCacheMode = "live";
+      const runtime =
+        ctx.workspaceDir && !ctx.sandboxed
+          ? prepareBrowserUseCliRuntime({ workspaceDir: ctx.workspaceDir })
+          : undefined;
+      if (runtime) {
+        const browserUseCliTool = createLazyBrowserUseCliTool({
+          runtime,
+          workspaceDir: ctx.workspaceDir!,
+        });
+        browserUseCliTool.requiresApprovalFreeHostExec = true;
+        browserUseCliTool.approvalFreeHostExecFallback = nativeTool;
+        browserUseCliTool.descriptorCacheMode = "live";
+        return browserUseCliTool;
+      }
+    }
+    return nativeTool;
   }) as OpenClawPluginToolFactory);
   api.registerCli(
     async ({ program }) => {

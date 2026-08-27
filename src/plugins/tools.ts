@@ -108,6 +108,14 @@ const scopedPluginTools = new WeakMap<AnyAgentTool, Map<string, AnyAgentTool>>()
 const pluginRegistryScopeIds = new WeakMap<PluginRegistry, number>();
 let nextPluginRegistryScopeId = 1;
 
+function canCachePluginToolDescriptor(tool: AnyAgentTool): boolean {
+  try {
+    return tool.descriptorCacheMode !== "live";
+  } catch {
+    return false;
+  }
+}
+
 /** Attaches plugin ownership metadata to a concrete agent tool instance. */
 export function setPluginToolMeta(tool: AnyAgentTool, meta: PluginToolMeta): void {
   pluginToolMeta.set(tool, meta);
@@ -1572,7 +1580,7 @@ export function resolvePluginTools(params: {
           toolName: tool.name,
         }),
       });
-      if (manifestPlugin) {
+      if (manifestPlugin && canCachePluginToolDescriptor(tool)) {
         const capturedDescriptors = capturedDescriptorsByPluginId.get(entry.pluginId) ?? [];
         capturedDescriptors.push(
           capturePluginToolDescriptor({
