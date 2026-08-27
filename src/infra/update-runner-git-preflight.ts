@@ -121,6 +121,7 @@ async function hashPreflightPatchFiles(hash: ReturnType<typeof createHash>, work
     try {
       entries = await fs.readdir(absoluteDir, { withFileTypes: true });
     } catch (error) {
+      // SAFETY: Node fs errors expose an optional errno code property.
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return;
       }
@@ -171,6 +172,7 @@ async function resolvePreflightDependencyFingerprint(
         const contents = await fs.readFile(path.join(worktreeDir, relativePath));
         hash.update(relativePath).update("\0").update(contents).update("\0");
       } catch (error) {
+        // SAFETY: Node fs errors expose an optional errno code property.
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
           return null;
         }
