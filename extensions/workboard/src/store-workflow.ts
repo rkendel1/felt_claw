@@ -267,10 +267,21 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
     if (input.proofId !== undefined && !proofId) {
       throw new Error("proofId must be a non-empty string.");
     }
-    if (proofId && !proofInput) {
-      throw new Error("proof is required when proofId is provided.");
+    const pendingProof = proofId
+      ? existing.metadata?.proof?.find((entry) => entry.id === proofId)
+      : undefined;
+    if (proofId) {
+      if (!pendingProof) {
+        throw new Error(`proof not found: ${proofId}`);
+      }
+      // proofId alone can resolve an already-terminal pending proof (workboard_proof
+      // recorded its final status); an unresolved ("unknown") pending proof still needs
+      // an explicit terminal status to avoid completing without evidence.
+      if (!proofInput && pendingProof.status === "unknown") {
+        throw new Error("proof is required to resolve a pending proof.");
+      }
     }
-    const proof = proofInput ? normalizeProofInput(proofInput, now) : undefined;
+    const proof = proofInput ? normalizeProofInput(proofInput, now) : pendingProof;
     const artifacts = Array.isArray(input.artifacts)
       ? input.artifacts
           .map((artifact) => normalizeArtifact({ ...artifact, createdAt: now }))

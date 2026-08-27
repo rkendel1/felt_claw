@@ -1880,6 +1880,43 @@ describe("WorkboardStore", () => {
     expect(completed.metadata?.proof).toEqual([proof]);
   });
 
+  it("completes with proofId alone when the correlated proof is already terminal", async () => {
+    const store = new WorkboardStore(createMemoryStore());
+    const proof = {
+      id: "proof-passed",
+      status: "passed" as const,
+      createdAt: 1_000,
+      command: "pnpm test extensions/workboard",
+    };
+    const card = await store.create({
+      title: "Resolve via proofId alone",
+      metadata: { proof: [proof] },
+    });
+
+    const completed = await store.complete(card.id, {
+      summary: "Already passed.",
+      proofId: proof.id,
+    });
+
+    expect(completed.metadata?.proof).toEqual([proof]);
+  });
+
+  it("rejects proofId alone when the correlated proof is still unresolved", async () => {
+    const store = new WorkboardStore(createMemoryStore());
+    const card = await store.create({
+      title: "Require a terminal status for proofId alone",
+      metadata: {
+        proof: [{ id: "proof-pending", status: "unknown", createdAt: 1_000 }],
+      },
+    });
+
+    await expect(
+      store.complete(card.id, {
+        proofId: "proof-pending",
+      }),
+    ).rejects.toThrow("proof is required to resolve a pending proof.");
+  });
+
   it("rejects an explicitly correlated terminal proof with a different status", async () => {
     const store = new WorkboardStore(createMemoryStore());
     const card = await store.create({
