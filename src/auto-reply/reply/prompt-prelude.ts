@@ -148,6 +148,52 @@ function resolveRoomEventTranscriptBody(params: ReplyPromptEnvelopeBaseParams): 
   );
 }
 
+function normalizeRuntimeContextString(value: unknown): string | undefined {
+  const normalized =
+    typeof value === "number" && Number.isFinite(value)
+      ? String(value)
+      : normalizeOptionalString(value);
+  return normalized?.replaceAll("\u0000", "") || undefined;
+}
+
+function buildCurrentReplyMetadata(
+  ctx: TemplateContext,
+): CurrentInboundPromptContext["reply"] | undefined {
+  const replyChain = Array.isArray(ctx.ReplyChain) ? ctx.ReplyChain : [];
+  const replyChainMessageIds = replyChain
+    .map((entry) => normalizeRuntimeContextString(entry.messageId))
+    .filter((entry): entry is string => Boolean(entry));
+  const replyChainPresent = replyChain.length > 0;
+  const replyToId = normalizeRuntimeContextString(ctx.ReplyToId);
+  const replyToIdFull = normalizeRuntimeContextString(ctx.ReplyToIdFull);
+  const replyTargetBodyPresent = Boolean(normalizeRuntimeContextString(ctx.ReplyToBody));
+  const quotePresent =
+    ctx.ReplyToIsQuote === true || Boolean(normalizeRuntimeContextString(ctx.ReplyToQuoteText));
+  const replyTargetPresent = Boolean(
+    replyToId ||
+    replyToIdFull ||
+    replyTargetBodyPresent ||
+    quotePresent ||
+    normalizeRuntimeContextString(ctx.ReplyToSender) ||
+    replyChainPresent,
+  );
+  if (!replyTargetPresent) {
+    return undefined;
+  }
+  return {
+    currentMessageId:
+      normalizeRuntimeContextString(ctx.MessageSid) ??
+      normalizeRuntimeContextString(ctx.MessageSidFull),
+    threadId: normalizeRuntimeContextString(ctx.MessageThreadId),
+    replyToId,
+    replyToIdFull,
+    replyTargetPresent: true,
+    quotePresent,
+    replyChainPresent,
+    replyChainMessageIds: replyChainMessageIds.length > 0 ? replyChainMessageIds : undefined,
+  };
+}
+
 function resolvePerTurnDeliveryDirective(params: {
   inboundEventKind?: InboundEventKind;
   sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
@@ -166,13 +212,11 @@ function resolvePerTurnDeliveryDirective(params: {
   return undefined;
 }
 
-// The current event itself is the user turn body; the context block carries
-// only the marker, the room backlog, and the reply-policy directive so no
-// fact is stated twice in one request.
-function buildRoomEventContext(params: ReplyPromptEnvelopeBaseParams, roomContext: string): string {
+// The current event itself is the user turn body; the untrusted context block
+// carries only the marker and room backlog so no fact is stated twice.
+function buildRoomEventContext(roomContext: string): string {
   const roomContextBlock = roomContext.trim() ? `Room context:\n${roomContext.trim()}` : "";
-  const deliveryDirective = resolvePerTurnDeliveryDirective(params);
-  return [ROOM_EVENT_PROMPT, roomContextBlock, deliveryDirective].filter(Boolean).join("\n\n");
+  return [ROOM_EVENT_PROMPT, roomContextBlock].filter(Boolean).join("\n\n");
 }
 
 function buildResumableRoomContext(roomContext: string): string {
@@ -192,12 +236,13 @@ export function buildReplyPromptEnvelopeBase(
   const softResetTail = params.softResetTail?.trim() ?? "";
   const isRoomEvent = params.inboundEventKind === "room_event";
   const inboundUserContext = params.inboundUserContext.trim();
+  const trustedDeliveryDirective = resolvePerTurnDeliveryDirective(params);
   const resumableRoomEventContext = isRoomEvent
-    ? buildRoomEventContext(params, buildResumableRoomContext(inboundUserContext))
+    ? buildRoomEventContext(buildResumableRoomContext(inboundUserContext))
     : undefined;
   const currentInboundContextText = isRoomEvent
-    ? buildRoomEventContext(params, inboundUserContext)
-    : [inboundUserContext, resolvePerTurnDeliveryDirective(params)].filter(Boolean).join("\n\n");
+    ? buildRoomEventContext(inboundUserContext)
+    : inboundUserContext;
   const resetModelBody = params.isBareSessionReset
     ? [
         params.inboundUserContext,
@@ -221,13 +266,17 @@ export function buildReplyPromptEnvelopeBase(
     : params.isBareSessionReset
       ? softResetTail || `[OpenClaw session ${params.startupAction}]`
       : (roomEventBody ?? (params.hasUserBody ? params.baseBody : MEDIA_ONLY_USER_TEXT));
+  const currentReplyMetadata = buildCurrentReplyMetadata(params.sessionCtx);
   const currentInboundContext: CurrentInboundPromptContext | undefined =
-    !params.isBareSessionReset && currentInboundContextText
+    !params.isBareSessionReset &&
+    (currentInboundContextText || trustedDeliveryDirective || currentReplyMetadata)
       ? {
           text: currentInboundContextText,
           ...(resumableRoomEventContext ? { resumableText: resumableRoomEventContext } : {}),
           promptJoiner: params.inboundUserContextPromptJoiner,
+          ...(trustedDeliveryDirective ? { trustedDeliveryDirective } : {}),
           ...(params.activeGoalContext ? { injectedGoalContexts: [params.activeGoalContext] } : {}),
+          ...(currentReplyMetadata ? { reply: currentReplyMetadata } : {}),
         }
       : undefined;
 

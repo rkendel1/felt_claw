@@ -1,5 +1,6 @@
 // Tests prompt prelude construction for sender, routing, and context metadata.
 import { describe, expect, it } from "vitest";
+import { buildCurrentInboundPrompt } from "../../agents/embedded-agent-runner/run/runtime-context-prompt.js";
 import { MESSAGE_TOOL_ONLY_DELIVERY_HINT } from "../../plugin-sdk/message-tool-delivery-hints.js";
 import { finalizeInboundContext } from "./inbound-context.js";
 import { buildReplyPromptEnvelope } from "./prompt-prelude.js";
@@ -86,8 +87,12 @@ describe("buildReplyPromptEnvelope", () => {
     });
 
     expect(
-      countOccurrences(envelope.currentInboundContext?.text, MESSAGE_TOOL_ONLY_DELIVERY_HINT),
+      countOccurrences(
+        envelope.currentInboundContext?.trustedDeliveryDirective,
+        MESSAGE_TOOL_ONLY_DELIVERY_HINT,
+      ),
     ).toBe(1);
+    expect(envelope.currentInboundContext?.text).not.toContain(MESSAGE_TOOL_ONLY_DELIVERY_HINT);
     expect(envelope.prefixedCommandBody).toBe("what changed?");
     expect(envelope.transcriptCommandBody).toBe("what changed?");
     expect(envelope.transcriptCommandBody).not.toContain(MESSAGE_TOOL_ONLY_DELIVERY_HINT);
@@ -117,9 +122,100 @@ describe("buildReplyPromptEnvelope", () => {
         sourceReplyDeliveryMode,
       });
 
-      expect(envelope.currentInboundContext?.text).not.toContain(MESSAGE_TOOL_ONLY_DELIVERY_HINT);
+      expect(envelope.currentInboundContext?.trustedDeliveryDirective).toBeUndefined();
     },
   );
+
+  it("carries Telegram forum reply metadata in current-turn runtime context", () => {
+    const sessionCtx = finalizeInboundContext({
+      Body: "Sean, answer this old reply",
+      BodyStripped: "Sean, answer this old reply",
+      Provider: "telegram",
+      Surface: "telegram",
+      OriginatingChannel: "telegram",
+      ChatType: "group",
+      MessageSid: "34974",
+      MessageThreadId: 777,
+      ReplyToId: "34971",
+      ReplyToBody: "old target body",
+      ReplyToSender: "Alice",
+      ReplyChain: [
+        {
+          messageId: "34971",
+          threadId: "777",
+          sender: "Alice",
+          body: "old target body",
+        },
+      ],
+    });
+
+    const envelope = buildReplyPromptEnvelope({
+      ctx: sessionCtx,
+      sessionCtx,
+      baseBody: "Sean, answer this old reply",
+      prefixedBody: "Sean, answer this old reply",
+      hasUserBody: true,
+      inboundUserContext: "Conversation info:\nreply_to_id=34971",
+      isBareSessionReset: false,
+      startupAction: "new",
+    });
+
+    expect(envelope.currentInboundContext?.reply).toEqual({
+      currentMessageId: "34974",
+      threadId: "777",
+      replyToId: "34971",
+      replyTargetPresent: true,
+      quotePresent: false,
+      replyChainPresent: true,
+      replyChainMessageIds: ["34971"],
+    });
+
+    const runtimePrefix = buildCurrentInboundPrompt({
+      context: envelope.currentInboundContext,
+      prompt: "",
+    });
+    expect(runtimePrefix).toContain("Current reply metadata (trusted OpenClaw runtime metadata):");
+    expect(runtimePrefix.indexOf("Current reply metadata")).toBeLessThan(
+      runtimePrefix.indexOf("Conversation info"),
+    );
+  });
+
+  it("marks selected quote presence separately from reply target presence", () => {
+    const sessionCtx = finalizeInboundContext({
+      Body: "Sean, answer this quote",
+      BodyStripped: "Sean, answer this quote",
+      Provider: "telegram",
+      Surface: "telegram",
+      OriginatingChannel: "telegram",
+      ChatType: "group",
+      MessageSid: "34974",
+      MessageThreadId: 777,
+      ReplyToId: "34971",
+      ReplyToBody: "whole replied-to message",
+      ReplyToQuoteText: "selected quoted slice",
+      ReplyToIsQuote: true,
+    });
+
+    const envelope = buildReplyPromptEnvelope({
+      ctx: sessionCtx,
+      sessionCtx,
+      baseBody: "Sean, answer this quote",
+      hasUserBody: true,
+      inboundUserContext: "",
+      isBareSessionReset: false,
+      startupAction: "new",
+    });
+
+    expect(envelope.currentInboundContext?.text).toBe("");
+    expect(envelope.currentInboundContext?.reply).toMatchObject({
+      currentMessageId: "34974",
+      threadId: "777",
+      replyToId: "34971",
+      replyTargetPresent: true,
+      quotePresent: true,
+      replyChainPresent: false,
+    });
+  });
 
   it("projects room events as context instead of user requests", () => {
     const sessionCtx = finalizeInboundContext({
@@ -174,8 +270,10 @@ describe("buildReplyPromptEnvelope", () => {
           "#35674 Other: I wish I could enjoy 5.5",
           "#35675 User ->#35674: Are you fr fr",
         ].join("\n"),
-        "Treat the current message as observed room activity. Default: no reply; most room events need no response from you. Send a visible reply via message(action=send) only when you are directly addressed or have concrete value to add; your final text here stays private either way.",
       ].join("\n\n"),
+    );
+    expect(envelope.currentInboundContext?.trustedDeliveryDirective).toBe(
+      "Treat the current message as observed room activity. Default: no reply; most room events need no response from you. Send a visible reply via message(action=send) only when you are directly addressed or have concrete value to add; your final text here stays private either way.",
     );
     // Each room-event fact appears exactly once per request: kind lives in the
     // Conversation info JSON, the event line lives in the user turn body.
@@ -191,7 +289,6 @@ describe("buildReplyPromptEnvelope", () => {
           JSON.stringify({ message_id: "35676", inbound_event_kind: "room_event" }, null, 2),
           "```",
         ].join("\n"),
-        "Treat the current message as observed room activity. Default: no reply; most room events need no response from you. Send a visible reply via message(action=send) only when you are directly addressed or have concrete value to add; your final text here stays private either way.",
       ].join("\n\n"),
     );
     expect(envelope.currentInboundContext?.resumableText).not.toContain(
@@ -255,7 +352,7 @@ describe("buildReplyPromptEnvelope", () => {
     expect(envelope.currentInboundContext?.text).toContain("Room context:");
     expect(envelope.currentInboundContext?.text).toContain("Alice: old context");
     expect(envelope.queuedBody).toBe("#2002 Bob: current note");
-    expect(envelope.currentInboundContext?.text).toContain(
+    expect(envelope.currentInboundContext?.trustedDeliveryDirective).toBe(
       "Treat the current message as observed room activity. Default: no reply; most room events need no response from you. Reply only when you are directly addressed or have concrete value to add.",
     );
     expect(envelope.currentInboundContext?.text).not.toContain("message(action=send)");
