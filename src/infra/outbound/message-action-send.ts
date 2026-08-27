@@ -1,5 +1,6 @@
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { resolveSendableOutboundReplyParts } from "openclaw/plugin-sdk/reply-payload";
+import { GATEWAY_CLIENT_NAMES } from "../../../packages/gateway-protocol/src/client-info.js";
 import { stripPlainTextToolCallBlocks } from "../../../packages/tool-call-repair/src/index.js";
 import { resolveAgentIdentity, resolveResponsePrefix } from "../../agents/identity.js";
 import { readStringArrayParam, readToolStringParam } from "../../agents/tools/common.js";
@@ -590,6 +591,9 @@ export async function executeMessageSend(ctx: ResolvedActionContext): Promise<Me
       executionIdentityToken: input.executionIdentityToken,
       inboundEventKind: input.inboundEventKind,
       gateway,
+      // The CLI formatter owns failed-send presentation, so retain the durable
+      // result without changing best-effort, queue, or recovery policy.
+      returnFailureResult: input.gateway?.clientName === GATEWAY_CLIENT_NAMES.CLI,
       toolContext: input.toolContext,
       deps: input.deps,
       dryRun,

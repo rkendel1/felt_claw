@@ -95,6 +95,8 @@ type MessageSendParams = {
   threadId?: string | number;
   dryRun?: boolean;
   bestEffort?: boolean;
+  /** @internal Preserve a terminal failure as a structured result for caller-owned presentation. */
+  returnFailureResult?: boolean;
   queuePolicy?: OutboundDeliveryQueuePolicy;
   payloads?: ReplyPayload[];
   mediaAccess?: OutboundMediaAccess;
@@ -476,7 +478,11 @@ export async function sendMessage(params: MessageSendParams): Promise<MessageSen
           }
         : undefined,
     });
-    if (!params.bestEffort && (send.status === "failed" || send.status === "partial_failed")) {
+    if (
+      !params.bestEffort &&
+      !params.returnFailureResult &&
+      (send.status === "failed" || send.status === "partial_failed")
+    ) {
       throw send.error;
     }
     const results = send.status === "sent" || send.status === "partial_failed" ? send.results : [];
