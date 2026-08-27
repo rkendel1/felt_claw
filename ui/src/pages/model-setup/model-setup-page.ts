@@ -19,9 +19,9 @@ import { resolveScrollBehavior } from "../../lib/scroll-behavior.ts";
 import { readSessionDefaults } from "../../lib/sessions/session-key.ts";
 import { OpenClawLightDomElement } from "../../lit/openclaw-element.ts";
 import { SubscriptionsController } from "../../lit/subscriptions-controller.ts";
+import { CatalogIconLoader } from "../plugins/catalog-icon-loader.ts";
 import type { ModelSetupDetectionConnection } from "./detect-cache.ts";
 import { FirstRunAutoSetup, type ModelSetupRouteData } from "./first-run-auto-setup.ts";
-import { ModelSetupIconLoader } from "./model-setup-icon-loader.ts";
 import {
   captureModelSetupResult,
   formatModelSetupError,
@@ -100,7 +100,7 @@ export class ModelSetupPage extends OpenClawLightDomElement {
     setActivationState: (next) => (this.activationState = next),
     setRefreshWarning: (warning) => (this.setupRefreshWarning = warning),
   });
-  private readonly iconLoader = new ModelSetupIconLoader(
+  private readonly iconLoader = new CatalogIconLoader(
     () => this.context,
     (iconUrl) => this.currentIconUrls().has(iconUrl),
     (urls) => (this.iconUrls = urls),
