@@ -319,11 +319,7 @@ export function readPluginSdkSurfaceBudgets(env: NodeJS.ProcessEnv = process.env
       // +3: typed ask_user option-index contract and two bounded owner-order resolvers.
       // +2: exact-session deletion parameters and synchronous companion mutation contract.
       // +2: canonical session-model selection and auxiliary runtime-auth preparation.
-      // +2: webhook body reader that leaves the response able to carry its own
-      //     limit rejection, plus its webhook-ingress re-export.
-      // +1: canonical post-response request closer, so bundled webhook endpoints stop
-      //     shadowing it with their own teardown.
-      4348,
+      4345,
       env,
     ),
     publicFunctionExports: readPluginSdkSurfaceBudgetEnv(
@@ -420,11 +416,7 @@ export function readPluginSdkSurfaceBudgets(env: NodeJS.ProcessEnv = process.env
       //     (exec-approval-text-sanitize) to break the exec-approvals cycle.
       // +2: bounded ask_user owner-order map builder and option resolver.
       // +2: canonical session-model selection and auxiliary runtime-auth preparation.
-      // +2: webhook body reader that leaves the response able to carry its own
-      //     limit rejection, plus its webhook-ingress re-export.
-      // +1: canonical post-response request closer, so bundled webhook endpoints stop
-      //     shadowing it with their own teardown.
-      2585,
+      2582,
       env,
     ),
     publicDeprecatedExports: readPluginSdkSurfaceBudgetEnv(

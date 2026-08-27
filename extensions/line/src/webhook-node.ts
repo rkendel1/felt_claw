@@ -6,9 +6,9 @@ import { danger, logVerbose, type RuntimeEnv } from "openclaw/plugin-sdk/runtime
 import {
   isRequestBodyLimitError,
   readRequestBodyWithLimit,
-  readWebhookBodyForResponse,
   requestBodyErrorToText,
 } from "openclaw/plugin-sdk/webhook-request-guards";
+import { readWebhookBodyForResponse } from "openclaw/plugin-sdk/webhook-request-release";
 import { parseLineWebhookBody, validateLineSignature } from "./webhook-utils.js";
 
 const LINE_WEBHOOK_MAX_BODY_BYTES = 1024 * 1024;

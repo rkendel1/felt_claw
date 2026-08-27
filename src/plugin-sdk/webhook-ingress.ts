@@ -20,7 +20,6 @@ export {
   isRequestBodyLimitError,
   readRequestBodyWithLimit,
   readJsonWebhookBodyOrReject,
-  readWebhookBodyForResponse,
   readWebhookBodyOrReject,
   requestBodyErrorToText,
   WEBHOOK_BODY_READ_DEFAULTS,

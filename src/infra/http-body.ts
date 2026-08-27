@@ -158,6 +158,11 @@ function stopRequestBodyAfterLimit(req: IncomingMessage, destroyOnLimit: boolean
 /**
  * Release a limited request once its rejection response has been sent.
  *
+ * Call this *before* writing the rejection - after deciding to reject, but ahead of the
+ * first setHeader/writeHead and of res.end(). The order is load-bearing both ways: the
+ * Connection: close header can only be set while headersSent is still false, and the close
+ * listener has to be attached before res.end() can emit that event.
+ *
  * Ending the socket lets queued response bytes drain first. Destroying the request instead
  * discards them: when a sender uploads an over-limit body in a single write, the teardown
  * beats the flush and the caller receives nothing at all, while the same body delivered in
