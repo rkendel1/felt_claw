@@ -18,7 +18,13 @@ import {
 } from "openclaw/plugin-sdk/ssrf-runtime";
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
-import { BEAM_MAX_BODY_BYTES, BEAM_MAX_ITEM_CHARS, BEAM_MAX_ITEMS } from "./types.js";
+import {
+  BEAM_MAX_BODY_BYTES,
+  BEAM_MAX_ITEM_CHARS,
+  BEAM_MAX_ITEMS,
+  BEAM_MAX_SESSIONS,
+  BEAM_RETENTION_MS,
+} from "./types.js";
 
 const MIRROR_CONFIG_PATH = "plugins.entries.beam.config.mirror";
 const MIRROR_TOKEN_PATH = `${MIRROR_CONFIG_PATH}.token`;
@@ -259,6 +265,7 @@ function hostCandidates(
 type TrackedMirrorSession = {
   candidate: BeamMirrorCandidate;
   fingerprint: string;
+  expiresAt: number;
 };
 
 type BeamMirrorRunner = {
@@ -304,6 +311,37 @@ export function createBeamMirrorRunner(params: {
     } finally {
       signal.removeEventListener("abort", abort);
     }
+  };
+
+  // Retry state mirrors the receiver's row cap and TTL. Once an entry exceeds
+  // either bound, no remote row remains for a terminal upload to update.
+  const trackSuccessfulUpload = (
+    key: string,
+    candidate: BeamMirrorCandidate,
+    fingerprint: string,
+  ) => {
+    tracked.set(key, { candidate, fingerprint, expiresAt: now() + BEAM_RETENTION_MS });
+    if (tracked.size <= BEAM_MAX_SESSIONS) {
+      return;
+    }
+    let earliestExpiryKey: string | undefined;
+    let earliestExpiry = Number.POSITIVE_INFINITY;
+    for (const [trackedKey, entry] of tracked) {
+      if (entry.expiresAt < earliestExpiry) {
+        earliestExpiryKey = trackedKey;
+        earliestExpiry = entry.expiresAt;
+      }
+    }
+    if (earliestExpiryKey !== undefined) {
+      tracked.delete(earliestExpiryKey);
+    }
+  };
+
+  const deferTerminalRetry = (key: string, entry: TrackedMirrorSession) => {
+    // Move failed terminal work behind the other entries so a persistent
+    // transcript or receiver failure cannot starve later completions.
+    tracked.delete(key);
+    tracked.set(key, entry);
   };
 
   const warnThrottled = (message: string) => {
@@ -504,7 +542,7 @@ export function createBeamMirrorRunner(params: {
           const uploaded = await upload(mirror.endpoint, token, payload);
           signal.throwIfAborted();
           if (uploaded) {
-            tracked.set(key, { candidate, fingerprint });
+            trackSuccessfulUpload(key, candidate, fingerprint);
           }
         } catch (error) {
           signal.throwIfAborted();
@@ -513,22 +551,40 @@ export function createBeamMirrorRunner(params: {
       }
       // Sessions that left the active window get one final completed upload so
       // remote rows flip from live to completed instead of lingering until TTL.
-      for (const [key, entry] of tracked) {
+      const terminalEntries = [...tracked].filter(([key]) => !selectedKeys.has(key));
+      const tickNow = now();
+      for (const [key, entry] of terminalEntries) {
         signal.throwIfAborted();
-        if (selectedKeys.has(key)) {
-          continue;
+        // Retry state cannot outlive a receiver row; expiry and the receiver's
+        // session cap bound state when a terminal upload keeps failing.
+        if (entry.expiresAt <= tickNow) {
+          tracked.delete(key);
         }
-        tracked.delete(key);
+      }
+      for (const [key, entry] of terminalEntries
+        .filter(([, trackedEntry]) => trackedEntry.expiresAt > tickNow)
+        .slice(0, MIRROR_MAX_SESSIONS)) {
+        signal.throwIfAborted();
         const catalog = catalogById.get(entry.candidate.catalogId);
         if (!catalog) {
+          deferTerminalRetry(key, entry);
           continue;
         }
         try {
           const payload = await buildUpload(agentId, catalog, entry.candidate, true);
           signal.throwIfAborted();
-          await upload(mirror.endpoint, token, payload);
+          const uploaded = await upload(mirror.endpoint, token, payload);
+          signal.throwIfAborted();
+          if (uploaded) {
+            tracked.delete(key);
+          } else {
+            deferTerminalRetry(key, entry);
+          }
         } catch {
-          // The session store may already be gone; the receiver TTL cleans up.
+          signal.throwIfAborted();
+          // Retain bounded retry state; receiver expiry ends retries if the
+          // session store or endpoint stays unavailable.
+          deferTerminalRetry(key, entry);
         }
       }
     } catch (error) {
