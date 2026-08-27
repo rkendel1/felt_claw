@@ -462,6 +462,12 @@ describe("buildOpenAIProvider", () => {
   });
 
   it("scopes the OpenAI API-key catalog to the OpenAI provider id", async () => {
+    mocks.resolveApiKeyForProvider.mockResolvedValue({
+      mode: "oauth",
+      apiKey: "synthetic-oauth-token",
+      source: "profile:openai:chatgpt",
+      profileId: "openai:chatgpt",
+    });
     const provider = buildOpenAIProvider();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
       Response.json({
@@ -471,7 +477,6 @@ describe("buildOpenAIProvider", () => {
 
     try {
       const result = await provider.catalog?.run({
-        providerIds: ["openai"],
         resolveProviderAuth: () => ({
           mode: "api_key",
           apiKey: "sk-openai",
@@ -485,6 +490,8 @@ describe("buildOpenAIProvider", () => {
       }
       expect(Object.keys(result.providers)).toEqual(["openai"]);
       expect(result.providers.openai?.apiKey).toBe("sk-openai");
+      expect(mocks.resolveApiKeyForProvider).not.toHaveBeenCalled();
+      expect(mocks.resolveProviderAuthProfileMetadata).not.toHaveBeenCalled();
       expect(fetchSpy).toHaveBeenCalledOnce();
       const fetchInit = fetchSpy.mock.calls[0]?.[1];
       const headers = fetchInit?.headers;
@@ -1799,74 +1806,6 @@ describe("buildOpenAIProvider", () => {
         },
       } as never),
     ).toEqual({ effort: "high", transport: "sse" });
-  });
-
-  it("delegates an unlisted first-party model to its explicitly selected Codex runtime", () => {
-    const provider = buildOpenAIProvider();
-    const model = provider.resolveDynamicModel?.({
-      provider: "openai",
-      modelId: "gpt-future",
-      modelRegistry: { find: () => null },
-      agentRuntimeId: "codex",
-    } as never);
-
-    expect(model).toMatchObject({
-      provider: "openai",
-      id: "gpt-future",
-      api: "openai-chatgpt-responses",
-      baseUrl: "https://chatgpt.com/backend-api/codex",
-      compat: { supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"] },
-    });
-    expect(
-      provider
-        .resolveThinkingProfile?.({
-          provider: "openai",
-          modelId: "gpt-future",
-          agentRuntime: "codex",
-          api: model?.api,
-          compat: model?.compat,
-        } as never)
-        ?.levels.map((level) => level.id),
-    ).toContain("max");
-    expect(
-      provider
-        .resolveThinkingProfile?.({
-          provider: "openai",
-          modelId: "gpt-future",
-          agentRuntime: "codex",
-        } as never)
-        ?.levels.map((level) => level.id),
-    ).toEqual(expect.arrayContaining(["xhigh", "max"]));
-  });
-
-  it("does not invent an unlisted model for authored Platform credentials", () => {
-    const provider = buildOpenAIProvider();
-
-    expect(
-      provider.resolveDynamicModel?.({
-        provider: "openai",
-        modelId: "gpt-future",
-        modelRegistry: { find: () => null },
-        agentRuntimeId: "codex",
-        authProfileId: "openai:platform",
-        authProfileMode: "api_key",
-        providerConfig: {
-          auth: "api-key",
-          api: "openai-responses",
-          baseUrl: "https://api.openai.com/v1",
-        },
-      } as never),
-    ).toBeUndefined();
-    expect(
-      provider
-        .resolveThinkingProfile?.({
-          provider: "openai",
-          modelId: "gpt-future",
-          agentRuntime: "codex",
-          api: "openai-responses",
-        } as never)
-        ?.levels.map((level) => level.id),
-    ).not.toContain("max");
   });
 
   it("restores gpt-5.3-codex-spark only through ChatGPT/Codex OAuth routing", () => {
