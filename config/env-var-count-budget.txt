@@ -2,4 +2,7 @@
 # Ratchet: lower this number when cleanup removes names; never raise it without owner approval.
 # Worker bundle installation no longer injects OPENCLAW_STATE_DIR into a remote npm process.
 # The internal Node-version check no longer contributes a false OPENCLAW_* name.
-501
+# Delegated operator-approval handoff (#116519): OPENCLAW_TOOLS_MCP_SYSTEM_AGENT_OPERATOR_APPROVAL_ONLY
+# threads the operatorApprovalOnly flag across the native CLI MCP stdio boundary, mirroring the
+# existing _SURFACE / _APPROVAL_ARMED / _PROPOSAL env contract in openclaw-tools-serve-config.ts.
+503
