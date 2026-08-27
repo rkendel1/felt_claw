@@ -10,6 +10,7 @@ import {
   replaceSessionEntry,
   replaceTranscriptEvents,
 } from "../config/sessions/session-accessor.js";
+import { loadTranscriptEventsSync } from "../config/sessions/session-accessor.sqlite-read.js";
 import { closeOpenClawAgentDatabasesForTest } from "../state/openclaw-agent-db.js";
 import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
 import { exportTrajectoryBundle, resolveDefaultTrajectoryExportDir } from "./export.js";
@@ -19,7 +20,10 @@ import {
   resolveTrajectoryFilePath,
   resolveTrajectoryPointerFilePath,
 } from "./paths.js";
-import { appendSqliteTrajectoryRuntimeEvents } from "./runtime-store.sqlite.js";
+import {
+  appendSqliteTrajectoryRuntimeEvents,
+  loadSqliteTrajectoryRuntimeEventRowsSync,
+} from "./runtime-store.sqlite.js";
 import type { TrajectoryEvent } from "./types.js";
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-trajectory-"));
@@ -1147,6 +1151,306 @@ describe("exportTrajectoryBundle", () => {
         workspaceDir: tmpDir,
       }),
     ).rejects.toThrow(/session file is too large/u);
+  });
+
+  it("rejects oversized SQLite transcript store before parsing or creating output", async () => {
+    const tmpDir = makeTempDir();
+    const storePath = path.join(tmpDir, "sessions.json");
+    const outputDir = path.join(tmpDir, "bundle");
+    const sessionId = "session-byte-budget";
+    const sessionKey = "agent:main:session-byte-budget";
+    const oversizedContent = "x".repeat(TRAJECTORY_RUNTIME_FILE_MAX_BYTES + 1);
+
+    await replaceTranscriptEvents({ agentId: "main", sessionId, sessionKey, storePath }, [
+      {
+        type: "session",
+        version: 3,
+        id: sessionId,
+        timestamp: "2026-04-01T05:46:39.000Z",
+        cwd: tmpDir,
+      },
+      {
+        type: "message",
+        id: "entry-user",
+        parentId: null,
+        timestamp: "2026-04-01T05:46:40.000Z",
+        message: userMessage(oversizedContent),
+      },
+    ]);
+
+    await expect(
+      exportTrajectoryBundle({
+        outputDir,
+        sessionFile: formatSqliteSessionFileMarker({
+          agentId: "main",
+          sessionId,
+          storePath,
+        }),
+        sessionId,
+        sessionKey,
+        workspaceDir: tmpDir,
+      }),
+    ).rejects.toThrow(/transcript store is too large to export/u);
+    expect(fs.existsSync(outputDir)).toBe(false);
+  });
+
+  it("rejects oversized SQLite runtime store rows before parsing them", async () => {
+    const tmpDir = makeTempDir();
+    const storePath = path.join(tmpDir, "sessions.json");
+    const sessionId = "session-runtime-budget";
+    const sessionKey = "agent:main:session-runtime-budget";
+    // The writer trims each session to a 10 MiB rolling window, so the byte
+    // budget is verified at the reader layer with a low threshold and several
+    // small rows rather than one oversized row that the writer would trim.
+    await replaceTranscriptEvents({ agentId: "main", sessionId, sessionKey, storePath }, [
+      {
+        type: "session",
+        version: 3,
+        id: sessionId,
+        timestamp: "2026-04-01T05:46:39.000Z",
+        cwd: tmpDir,
+      },
+    ]);
+    appendSqliteTrajectoryRuntimeEvents({ agentId: "main", sessionId, storePath }, [
+      {
+        traceSchema: "openclaw-trajectory",
+        schemaVersion: 1,
+        traceId: sessionId,
+        source: "runtime",
+        type: "sqlite-runtime",
+        ts: "2026-04-01T05:46:41.000Z",
+        seq: 1,
+        sourceSeq: 1,
+        sessionId,
+        data: { payload: "x".repeat(256) },
+      },
+      {
+        traceSchema: "openclaw-trajectory",
+        schemaVersion: 1,
+        traceId: sessionId,
+        source: "runtime",
+        type: "sqlite-runtime",
+        ts: "2026-04-01T05:46:42.000Z",
+        seq: 2,
+        sourceSeq: 2,
+        sessionId,
+        data: { payload: "x".repeat(256) },
+      },
+    ]);
+
+    expect(() =>
+      loadSqliteTrajectoryRuntimeEventRowsSync({
+        agentId: "main",
+        sessionId,
+        storePath,
+        maxEventBytes: 64,
+      }),
+    ).toThrow(/runtime store is too large to export/u);
+  });
+
+  it("rejects SQLite runtime store event count before parsing rows", async () => {
+    const tmpDir = makeTempDir();
+    const storePath = path.join(tmpDir, "sessions.json");
+    const sessionId = "session-runtime-count";
+    const sessionKey = "agent:main:session-runtime-count";
+    await replaceTranscriptEvents({ agentId: "main", sessionId, sessionKey, storePath }, [
+      {
+        type: "session",
+        version: 3,
+        id: sessionId,
+        timestamp: "2026-04-01T05:46:39.000Z",
+        cwd: tmpDir,
+      },
+    ]);
+    appendSqliteTrajectoryRuntimeEvents({ agentId: "main", sessionId, storePath }, [
+      {
+        traceSchema: "openclaw-trajectory",
+        schemaVersion: 1,
+        traceId: sessionId,
+        source: "runtime",
+        type: "sqlite-runtime",
+        ts: "2026-04-01T05:46:41.000Z",
+        seq: 1,
+        sourceSeq: 1,
+        sessionId,
+      },
+      {
+        traceSchema: "openclaw-trajectory",
+        schemaVersion: 1,
+        traceId: sessionId,
+        source: "runtime",
+        type: "sqlite-runtime",
+        ts: "2026-04-01T05:46:42.000Z",
+        seq: 2,
+        sourceSeq: 2,
+        sessionId,
+      },
+    ]);
+
+    expect(() =>
+      loadSqliteTrajectoryRuntimeEventRowsSync({
+        agentId: "main",
+        sessionId,
+        storePath,
+        maxEventCount: 1,
+      }),
+    ).toThrow(/runtime store has too many events to export/u);
+  });
+
+  it("accepts a SQLite runtime event-count budget equal to the row count and rejects one over", async () => {
+    const tmpDir = makeTempDir();
+    const storePath = path.join(tmpDir, "sessions.json");
+    const sessionId = "session-runtime-count-boundary";
+    const sessionKey = "agent:main:session-runtime-count-boundary";
+    await replaceTranscriptEvents({ agentId: "main", sessionId, sessionKey, storePath }, [
+      {
+        type: "session",
+        version: 3,
+        id: sessionId,
+        timestamp: "2026-04-01T05:46:39.000Z",
+        cwd: tmpDir,
+      },
+    ]);
+    appendSqliteTrajectoryRuntimeEvents({ agentId: "main", sessionId, storePath }, [
+      {
+        traceSchema: "openclaw-trajectory",
+        schemaVersion: 1,
+        traceId: sessionId,
+        source: "runtime",
+        type: "sqlite-runtime",
+        ts: "2026-04-01T05:46:41.000Z",
+        seq: 1,
+        sourceSeq: 1,
+        sessionId,
+      },
+      {
+        traceSchema: "openclaw-trajectory",
+        schemaVersion: 1,
+        traceId: sessionId,
+        source: "runtime",
+        type: "sqlite-runtime",
+        ts: "2026-04-01T05:46:42.000Z",
+        seq: 2,
+        sourceSeq: 2,
+        sessionId,
+      },
+    ]);
+
+    // Equal count must NOT reject (the guard uses strict greater-than, not >=),
+    // and returns both rows unchanged.
+    expect(
+      loadSqliteTrajectoryRuntimeEventRowsSync({
+        agentId: "main",
+        sessionId,
+        storePath,
+        maxEventCount: 2,
+      }).length,
+    ).toBe(2);
+    // One over the count rejects, confirming the boundary is `>`.
+    expect(() =>
+      loadSqliteTrajectoryRuntimeEventRowsSync({
+        agentId: "main",
+        sessionId,
+        storePath,
+        maxEventCount: 1,
+      }),
+    ).toThrow(/runtime store has too many events to export/u);
+  });
+
+  it("rejects SQLite transcript store event count before parsing rows, below the byte budget", async () => {
+    const tmpDir = makeTempDir();
+    const storePath = path.join(tmpDir, "sessions.json");
+    const sessionId = "session-transcript-count";
+    const sessionKey = "agent:main:session-transcript-count";
+    // Many small rows stay far below the 50 MiB byte budget but exceed a low
+    // count limit, exercising the pre-parse row guard the byte guard alone misses.
+    const transcriptEvents: Parameters<typeof replaceTranscriptEvents>[1] = [
+      {
+        type: "session",
+        version: 3,
+        id: sessionId,
+        timestamp: "2026-04-01T05:46:39.000Z",
+        cwd: tmpDir,
+      },
+    ];
+    for (let i = 0; i < 3; i += 1) {
+      transcriptEvents.push({
+        type: "message",
+        id: `entry-transcript-count-${i}`,
+        parentId: null,
+        timestamp: `2026-04-01T05:46:4${i}.000Z`,
+        message: userMessage(`count-row-${i}`),
+      });
+    }
+    await replaceTranscriptEvents({ agentId: "main", sessionId, sessionKey, storePath }, [
+      ...transcriptEvents,
+    ]);
+
+    // The byte budget is left high enough that only the count guard can reject.
+    expect(() =>
+      loadTranscriptEventsSync({
+        agentId: "main",
+        sessionId,
+        sessionKey,
+        storePath,
+        maxEventBytes: TRAJECTORY_RUNTIME_FILE_MAX_BYTES,
+        maxEventCount: 2,
+      }),
+    ).toThrow(/transcript store has too many events to export/u);
+  });
+
+  it("accepts a SQLite transcript event-count budget equal to the row count and rejects one over", async () => {
+    const tmpDir = makeTempDir();
+    const storePath = path.join(tmpDir, "sessions.json");
+    const sessionId = "session-transcript-count-boundary";
+    const sessionKey = "agent:main:session-transcript-count-boundary";
+    await replaceTranscriptEvents({ agentId: "main", sessionId, sessionKey, storePath }, [
+      {
+        type: "session",
+        version: 3,
+        id: sessionId,
+        timestamp: "2026-04-01T05:46:39.000Z",
+        cwd: tmpDir,
+      },
+      {
+        type: "message",
+        id: "entry-transcript-boundary-0",
+        parentId: null,
+        timestamp: "2026-04-01T05:46:40.000Z",
+        message: userMessage("boundary-row-0"),
+      },
+      {
+        type: "message",
+        id: "entry-transcript-boundary-1",
+        parentId: null,
+        timestamp: "2026-04-01T05:46:41.000Z",
+        message: userMessage("boundary-row-1"),
+      },
+    ]);
+
+    // Equal count must NOT reject (the guard uses strict greater-than, not >=),
+    // and returns all rows unchanged.
+    expect(
+      loadTranscriptEventsSync({
+        agentId: "main",
+        sessionId,
+        sessionKey,
+        storePath,
+        maxEventBytes: TRAJECTORY_RUNTIME_FILE_MAX_BYTES,
+        maxEventCount: 3,
+      }).length,
+    ).toBe(3);
+    // One over the count rejects, confirming the boundary is `>`.
+    expect(() =>
+      loadTranscriptEventsSync({
+        agentId: "main",
+        sessionId,
+        sessionKey,
+        storePath,
+        maxEventBytes: TRAJECTORY_RUNTIME_FILE_MAX_BYTES,
+        maxEventCount: 2,
+      }),
+    ).toThrow(/transcript store has too many events to export/u);
   });
 
   it("skips malformed-but-valid runtime json rows before sorting", async () => {
