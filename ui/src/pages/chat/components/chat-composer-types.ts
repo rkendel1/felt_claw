@@ -124,7 +124,6 @@ export type ChatComposerProps = ChatAttachmentControlsProps & {
   onSlashIntent?: () => void | Promise<void>;
   onSlashCommand?: (command: string) => void;
   onSend: (followUpModeOverride?: "steer", submissionAction?: Event) => void;
-  onCompact?: () => void | Promise<void>;
   onToggleRealtimeTalk?: () => void;
   onToggleRealtimeCamera?: () => void;
   onSwitchRealtimeCamera?: () => void;
@@ -175,5 +174,5 @@ export type ChatComposerState = SkillMenuState &
     dictation: ComposerDictationController | null;
     dictationDraftKey: string | null;
     dictationError: string | null;
-    dictationSelection: { start: number; end: number } | null;
+    dictationSelection: { start: number; end: number; value: string } | null;
   };
