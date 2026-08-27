@@ -53,6 +53,7 @@ type PluginDoctorContractEntry = {
 
 type PluginDoctorStateMigrationEntry = {
   pluginId: string;
+  channelIds: string[];
   migration: PluginDoctorStateMigration;
 };
 
@@ -450,7 +451,11 @@ export function listPluginDoctorStateMigrationEntries(params?: {
       records: [record],
       surface: "stateMigrations",
     }).flatMap((entry) =>
-      entry.stateMigrations.map((migration) => ({ pluginId: entry.pluginId, migration })),
+      entry.stateMigrations.map((migration) => ({
+        pluginId: entry.pluginId,
+        channelIds: record.channels,
+        migration,
+      })),
     );
     if (modernEntries.length > 0) {
       entries.push(...modernEntries);
@@ -471,6 +476,7 @@ export function listPluginDoctorStateMigrationEntries(params?: {
     }
     entries.push({
       pluginId: record.id,
+      channelIds: record.channels,
       migration: definePluginDoctorMigrationFromPlans({
         id: `${record.id}-legacy-channel-state`,
         label: `${record.id} legacy channel state`,
