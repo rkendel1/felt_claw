@@ -20,6 +20,11 @@ export type ReplySessionBinding = {
 };
 
 type InternalReplySessionOptions = {
+  /**
+   * Let low-level channel dispatch reach the configured queue policy while another reply owns
+   * the session. Durable Gateway ingress gets this behavior from turnAdoptionLifecycle instead.
+   */
+  allowActiveQueueResolution?: boolean;
   /** Host-stamped exact-run capability for late Codex creator-authority capture. */
   cronCreatorAuthorityCapability?: CronCreatorAuthorityCapability;
   expectedExistingSessionId?: string;

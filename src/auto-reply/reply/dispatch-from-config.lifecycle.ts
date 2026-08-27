@@ -250,7 +250,8 @@ export function createDispatchReplyOperationCoordinator(params: {
     );
     const allowGatewayEmbeddedQueueResolution =
       replyTurnKind === "visible" &&
-      params.replyOptions?.turnAdoptionLifecycle !== undefined &&
+      (params.replyOptions?.turnAdoptionLifecycle !== undefined ||
+        params.replyOptions?.allowActiveQueueResolution === true) &&
       activeReplyOperation === undefined &&
       activeEmbeddedSessionId === operationSessionId;
     if (allowGatewayEmbeddedQueueResolution) {
@@ -263,7 +264,8 @@ export function createDispatchReplyOperationCoordinator(params: {
     const allowGatewayQueueResolution =
       phase === "dispatch" &&
       replyTurnKind === "visible" &&
-      params.replyOptions?.turnAdoptionLifecycle !== undefined &&
+      (params.replyOptions?.turnAdoptionLifecycle !== undefined ||
+        params.replyOptions?.allowActiveQueueResolution === true) &&
       activeReplyOperation !== undefined &&
       activeReplyOperation.turnKind !== "heartbeat";
     if (allowGatewayQueueResolution) {
