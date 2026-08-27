@@ -2,6 +2,8 @@
 import path from "node:path";
 import {
   defineLegacyJsonStateMigration,
+  LEGACY_JSON_MIGRATION_MAX_BYTES,
+  LEGACY_JSON_MIGRATION_RECOVERY_MAX_BYTES,
   type PluginDoctorStateMigration,
 } from "openclaw/plugin-sdk/runtime-doctor-migrations";
 import {
@@ -25,6 +27,10 @@ export const stateMigrations: PluginDoctorStateMigration[] = [
     parse: normalizeLegacyNotifyState,
     namespace: DEVICE_PAIR_NOTIFY_SUBSCRIBER_NAMESPACE,
     maxEntries: DEVICE_PAIR_NOTIFY_SUBSCRIBER_MAX_ENTRIES,
+    maxBytes: LEGACY_JSON_MIGRATION_MAX_BYTES,
+    // Recover existing subscribers from larger legacy files within a bounded
+    // budget before leaving an unprocessable source in place.
+    recoveryMaxBytes: LEGACY_JSON_MIGRATION_RECOVERY_MAX_BYTES,
     archiveLabel: "Device Pair notify-state",
     describeEntries: (state, { filePath }) => ({
       preview: [
