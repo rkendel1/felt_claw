@@ -77,21 +77,32 @@ function resolveConfiguredProviderModel(
     providerEntries.find(
       ([providerId]) => normalizeProviderId(providerId) === normalizedProvider,
     )?.[1];
-  return providerConfig?.models?.find((entry) => {
-    const entryId = entry.id?.trim();
-    if (!entryId) {
-      return false;
-    }
-    if (entryId === model) {
+  // Gateway-routed refs arrive provider-self-prefixed (`kilocode/kilo-auto/balanced`
+  // under provider `kilocode`) while config keys the bare id (#116010). Both spell the
+  // same model, so match either, qualified first.
+  const bareModel = resolveProviderQualifiedModel(provider, model);
+  const spellings = bareModel ? [model, bareModel] : [model];
+  const matchesEntry = (entryId: string, spelling: string): boolean => {
+    if (entryId === spelling) {
       return true;
     }
     const slash = entryId.indexOf("/");
     return (
       slash > 0 &&
       normalizeProviderId(entryId.slice(0, slash)) === normalizedProvider &&
-      entryId.slice(slash + 1).trim() === model
+      entryId.slice(slash + 1).trim() === spelling
     );
-  });
+  };
+  for (const spelling of spellings) {
+    const match = providerConfig?.models?.find((entry) => {
+      const entryId = entry.id?.trim();
+      return entryId ? matchesEntry(entryId, spelling) : false;
+    });
+    if (match) {
+      return match;
+    }
+  }
+  return undefined;
 }
 
 function resolveProviderQualifiedModel(provider: string, model: string): string | undefined {
@@ -121,14 +132,7 @@ function resolveConfiguredRuntimeModel(
   ) {
     return undefined;
   }
-  const canonicalResult = resolveConfiguredProviderModel(cfg, canonicalProvider, model);
-  if (canonicalResult) {
-    return canonicalResult;
-  }
-  const canonicalModel = resolveProviderQualifiedModel(canonicalProvider, model);
-  return canonicalModel
-    ? resolveConfiguredProviderModel(cfg, canonicalProvider, canonicalModel)
-    : undefined;
+  return resolveConfiguredProviderModel(cfg, canonicalProvider, model);
 }
 
 function readAuthoredModelContextTokens(model: ConfigModelEntry | undefined): number | undefined {
