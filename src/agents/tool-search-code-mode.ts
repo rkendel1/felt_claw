@@ -3,7 +3,11 @@ import os from "node:os";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { AgentToolUpdateCallback } from "./runtime/index.js";
-import { appendBoundedTextTail, SESSION_TOOL_STDERR_TAIL_BYTES } from "./sessions/tools/limits.js";
+import {
+  appendBoundedTextTailTracked,
+  type BoundedTextTailAppendResult,
+  SESSION_TOOL_STDERR_TAIL_BYTES,
+} from "./sessions/tools/limits.js";
 import { TOOL_SEARCH_CODE_MODE_CHILD_SOURCE } from "./tool-search-code-mode-child.js";
 import { toToolSearchJsonSafe } from "./tool-search-json.js";
 import { ToolSearchRuntime } from "./tool-search-runtime.js";
@@ -99,8 +103,17 @@ async function runCodeModeBridgeRequest(
   throw new ToolInputError("Unsupported tool_search_code bridge method.");
 }
 
-export function appendToolSearchCodeStderrTail(current: string, chunk: string): string {
-  return appendBoundedTextTail(current, chunk, SESSION_TOOL_STDERR_TAIL_BYTES);
+export function appendToolSearchCodeStderrTail(
+  current: string,
+  chunk: string,
+): BoundedTextTailAppendResult {
+  return appendBoundedTextTailTracked(current, chunk, SESSION_TOOL_STDERR_TAIL_BYTES);
+}
+
+function isCleanExit(
+  status: { code: number | null; signal: NodeJS.Signals | null } | undefined,
+): boolean {
+  return status !== undefined && status.code === 0 && status.signal === null;
 }
 
 export function runCodeModeChild(params: {
@@ -121,9 +134,15 @@ export function runCodeModeChild(params: {
       stdio: ["ignore", "ignore", "pipe", "ipc"],
     });
     let stderrTail = "";
+    let stderrDroppedBytes = 0;
     let settled = false;
     let timedOut = false;
     let exitRejectionTimer: ReturnType<typeof setTimeout> | undefined;
+    // Exit status is retained when 'exit' fires, but failure rendering waits
+    // for the stderr stream to reach 'close' so a trailing chunk flushed after
+    // exit is still counted in both the tail and the dropped-bytes notice.
+    let exitStatus: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+    let stderrClosed = false;
     const bridgeAbortController = new AbortController();
     const settle = (callback: () => void) => {
       if (settled) {
@@ -159,10 +178,51 @@ export function runCodeModeChild(params: {
 
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
-      stderrTail = appendToolSearchCodeStderrTail(stderrTail, chunk);
+      const append = appendToolSearchCodeStderrTail(stderrTail, chunk);
+      stderrTail = append.tail;
+      stderrDroppedBytes += append.droppedBytes;
     });
     child.stderr?.on("error", (error) => {
       settle(() => reject(error));
+    });
+    // Builds the failure detail only once both conditions hold: the process
+    // has exited AND (unless explicitly bypassed) stderr has drained to
+    // 'close'. This is the single point where the disclosure is rendered.
+    const finalizeExitFailure = (requireStderrClosed: boolean) => {
+      const status = exitStatus;
+      if (!status || settled) {
+        return;
+      }
+      if (requireStderrClosed && !stderrClosed) {
+        return;
+      }
+      const suffix = stderrTail.trim();
+      const truncationNote =
+        stderrDroppedBytes > 0
+          ? ` [${stderrDroppedBytes} bytes of earlier stderr output were discarded at the 64 KiB retention cap and cannot be recovered]`
+          : "";
+      const detail =
+        suffix || truncationNote ? `: ${sliceUtf16Safe(suffix, -500)}${truncationNote}` : "";
+      settle(() =>
+        reject(
+          new Error(
+            timedOut
+              ? "tool_search_code timed out"
+              : `tool_search_code child exited with ${status.signal ?? status.code}${detail}`,
+          ),
+        ),
+      );
+    };
+    child.stderr?.on("close", () => {
+      stderrClosed = true;
+      if (isCleanExit(exitStatus)) {
+        // A clean exit keeps its own outcome path: closing stderr must not
+        // cut short the 250 ms post-exit grace window while its final IPC
+        // result may still be queued for parent-side delivery. The grace
+        // timer armed on exit stays the last-resort race breaker there.
+        return;
+      }
+      finalizeExitFailure(true);
     });
     child.on("error", (error) => {
       settle(() => reject(error));
@@ -171,25 +231,15 @@ export function runCodeModeChild(params: {
       if (settled) {
         return;
       }
-      const rejectOnExit = () => {
-        const suffix = stderrTail.trim();
-        const detail = suffix ? `: ${sliceUtf16Safe(suffix, -500)}` : "";
-        settle(() =>
-          reject(
-            new Error(
-              timedOut
-                ? "tool_search_code timed out"
-                : `tool_search_code child exited with ${signal ?? code}${detail}`,
-            ),
-          ),
-        );
-      };
-      if (code === 0 && signal === null) {
-        // A clean exit can race the final IPC result.
-        exitRejectionTimer = setTimeout(rejectOnExit, 250);
+      exitStatus = { code, signal };
+      if (isCleanExit(exitStatus)) {
+        // A clean exit can race the final IPC result. This timer is a
+        // last-resort race breaker: it does not wait for stderr close so a
+        // stalled stream cannot hang resolution past this deadline.
+        exitRejectionTimer = setTimeout(() => finalizeExitFailure(false), 250);
         return;
       }
-      rejectOnExit();
+      finalizeExitFailure(true);
     });
     child.on("message", (message: CodeModeChildMessage) => {
       if (settled || !isRecord(message) || typeof message.type !== "string") {
