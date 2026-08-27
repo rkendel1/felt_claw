@@ -18,6 +18,10 @@ export type MatrixRawEvent = {
     redacted_because?: unknown;
   };
   state_key?: string;
+  /** Matrix v1-10 redaction target. Room v11+ uses content.redacts. */
+  redacts?: string;
+  /** Runtime-only fact set after authenticated enhanced-preview promotion. */
+  __openclawTrustedEnhancedFinal?: true;
 };
 
 export type MatrixRelationsPage = {

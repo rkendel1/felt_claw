@@ -18,18 +18,11 @@ export type MessagingToolSend = {
   sourceReplyFinal?: boolean;
 };
 
-export type MessagingToolSourceReplyPayload = Pick<
-  ReplyPayload,
-  | "audioAsVoice"
-  | "channelData"
-  | "interactive"
-  | "mediaUrl"
-  | "mediaUrls"
-  | "presentation"
-  | "text"
-> & {
+export type MessagingToolSourceReplyPayload = ReplyPayload & {
   idempotencyKey?: string;
   transcriptOwner?: true;
+  /** Prepared by the message tool but not sent; the channel host owns delivery. */
+  hostFinalDeferred?: true;
   /** Current-source progress (`false`) or completed reply (`true`). */
   sourceReplyFinal?: boolean;
 };

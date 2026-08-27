@@ -58,6 +58,7 @@ import type {
   NativeHookRelayPermissionApprovalRequester,
   NativeHookRelayProcessResponse,
   NativeHookRelayRegistration,
+  NativeHookRelayTurnLocalFinalizer,
   RegisterNativeHookRelayParams,
 } from "./native-hook-relay-types.js";
 import { NATIVE_HOOK_RELAY_EVENTS } from "./native-hook-relay-types.js";
@@ -104,6 +105,7 @@ export type NativeHookRelayRetention = Readonly<{
 
 type RetainedNativeHookRelayParams = RegisterNativeHookRelayParams & {
   retention: NativeHookRelayRetention;
+  turnLocalBeforeAgentFinalize?: NativeHookRelayTurnLocalFinalizer;
 };
 
 function readRelayLifetime(
@@ -158,20 +160,25 @@ function resolveNativeHookRelayExpiresAtMs(ttlMs: number | undefined): number | 
 export function registerNativeHookRelay(
   params: RegisterNativeHookRelayParams,
 ): ActiveNativeHookRelayRegistrationHandle {
-  return registerNativeHookRelayInternal(params, undefined);
+  return registerNativeHookRelayInternal(params, undefined, undefined);
 }
 
 /** Private-local bundled runtime entrypoint; not exported through the public SDK. */
 export function registerRetainedNativeHookRelay(
   params: RetainedNativeHookRelayParams,
 ): ActiveNativeHookRelayRegistrationHandle {
-  const { retention, ...registrationParams } = params;
-  return registerNativeHookRelayInternal(registrationParams, retention);
+  const { retention, turnLocalBeforeAgentFinalize, ...registrationParams } = params;
+  return registerNativeHookRelayInternal(
+    registrationParams,
+    retention,
+    turnLocalBeforeAgentFinalize,
+  );
 }
 
 function registerNativeHookRelayInternal(
   params: RegisterNativeHookRelayParams,
   retention: NativeHookRelayRetention | undefined,
+  turnLocalBeforeAgentFinalize: NativeHookRelayTurnLocalFinalizer | undefined,
 ): ActiveNativeHookRelayRegistrationHandle {
   pruneExpiredNativeHookRelays();
   pruneNativeHookRelayPermissionAllowAlways();
@@ -217,6 +224,7 @@ function registerNativeHookRelayInternal(
       ...(params.signal ? { signal: params.signal } : {}),
       ...(params.runBeforeToolCall ? { runBeforeToolCall: params.runBeforeToolCall } : {}),
       ...(params.assertActive ? { assertActive: params.assertActive } : {}),
+      ...(turnLocalBeforeAgentFinalize ? { turnLocalBeforeAgentFinalize } : {}),
       ...(params.onPreToolUseFailure ? { onPreToolUseFailure: params.onPreToolUseFailure } : {}),
       // SAFETY: the literal supplies the complete mutable internal registration contract.
     } as ActiveNativeHookRelayRegistration;
@@ -252,9 +260,10 @@ function registerNativeHookRelayInternal(
           generation: registration.generation,
           event,
           nice: params.command?.nice,
-          timeoutMs: resolveNativeHookRelayCommandTimeoutMs(
-            params.command?.timeoutMs,
-            options?.timeoutMs,
+          timeoutMs: Math.max(
+            options?.minimumTimeoutMs ?? 0,
+            resolveNativeHookRelayCommandTimeoutMs(params.command?.timeoutMs, options?.timeoutMs) ??
+              0,
           ),
           executable: params.command?.executable,
           nodeExecutable: params.command?.nodeExecutable,
@@ -517,7 +526,9 @@ export async function invokeNativeHookRelay(
     event,
     params.rawPayload,
   );
-  if (event === "pre_tool_use" || event === "permission_request") {
+  const authorityBearingEvent =
+    event === "pre_tool_use" || event === "permission_request" || event === "before_agent_finalize";
+  if (authorityBearingEvent) {
     effectiveRegistration.assertActive?.();
   }
   recordNativeHookRelayInvocation(normalized);
@@ -529,7 +540,7 @@ export async function invokeNativeHookRelay(
   });
   // Policy and approval callbacks may yield while their admitted run closes.
   // Never let a late allow cross back into the native runtime.
-  if (event === "pre_tool_use" || event === "permission_request") {
+  if (authorityBearingEvent) {
     effectiveRegistration.assertActive?.();
   }
   if (

@@ -243,6 +243,15 @@ export async function resolveEmbeddedRunTerminal(input: {
     timedOut: terminalTimedOut,
     attempt,
   });
+  if (attempt.beforeAgentFinalizeDiscarded === true) {
+    return completeEmbeddedRun({
+      ...input,
+      payloadCount: 0,
+      payloadsForTerminalPath: undefined,
+      emptyAssistantReplyIsSilent: false,
+      intentionalTerminalCompletion: false,
+    });
+  }
   const payloadsForTerminalPath = input.recoveredFinalAssistantPayloadsAfterPromptTimeout
     ? input.recoveredFinalAssistantPayloadsAfterPromptTimeout
     : input.payloadsWithToolMedia?.length
@@ -451,11 +460,14 @@ export async function resolveEmbeddedRunTerminal(input: {
     !settledTurnFinalizationAttempted &&
     !terminalInterrupted &&
     !promptError &&
-    !attempt.clientToolCalls &&
+    (!attempt.clientToolCalls || attempt.beforeAgentFinalizeRevisionDisableTools === true) &&
     !attempt.yieldDetected &&
     !emptyAssistantReplyIsSilent
   ) {
     retryState.beforeFinalizeRevisionAttempts += 1;
+    if (attempt.beforeAgentFinalizeRevisionDisableTools === true) {
+      retryState.disableToolsForBeforeFinalizeRevision = true;
+    }
     input.activateInternalPrompt(
       `${BEFORE_AGENT_FINALIZE_RETRY_PROMPT_PREFIX}\n\n${beforeFinalizeRevisionReason}`,
     );
@@ -524,8 +536,14 @@ async function surfaceIncompleteTurn(
         aborted: terminalAborted,
         systemPromptReport: input.attempt.systemPromptReport,
         finalPromptText: input.attempt.finalPromptText,
-        finalAssistantVisibleText: input.finalAssistantVisibleText,
-        finalAssistantRawText: input.finalAssistantRawText,
+        finalAssistantVisibleText:
+          input.attempt.beforeAgentFinalizeDiscarded === true
+            ? undefined
+            : input.finalAssistantVisibleText,
+        finalAssistantRawText:
+          input.attempt.beforeAgentFinalizeDiscarded === true
+            ? undefined
+            : input.finalAssistantRawText,
         replayInvalid,
         livenessState,
         error: {
@@ -552,6 +570,7 @@ function completeEmbeddedRun(
     intentionalTerminalCompletion: boolean;
   },
 ): TerminalResolution {
+  const beforeAgentFinalizeDiscarded = input.attempt.beforeAgentFinalizeDiscarded === true;
   const terminalAborted = isEmbeddedRunTerminalAbort(input.terminalState.outcome);
   const terminalTimedOut = isEmbeddedRunTerminalTimeout(input.terminalState.outcome);
   log.debug(
@@ -595,11 +614,13 @@ function completeEmbeddedRun(
         attempt: input.attempt,
         incompleteTurnText: null,
       });
-  const stopReason = input.attempt.clientToolCalls
-    ? "tool_calls"
-    : input.attempt.yieldDetected
-      ? "end_turn"
-      : (input.attemptAssistant?.stopReason as string | undefined);
+  const stopReason = beforeAgentFinalizeDiscarded
+    ? undefined
+    : input.attempt.clientToolCalls
+      ? "tool_calls"
+      : input.attempt.yieldDetected
+        ? "end_turn"
+        : (input.attemptAssistant?.stopReason as string | undefined);
   // The truncation notice belongs to exactly the turns this fix newly delivers:
   // a length stop whose only output is partial assistant text. A length stop that
   // also produced terminal output (tool media, a committed source reply) was
@@ -644,8 +665,12 @@ function completeEmbeddedRun(
         aborted: terminalAborted,
         systemPromptReport: input.attempt.systemPromptReport,
         finalPromptText: input.attempt.finalPromptText,
-        finalAssistantVisibleText: input.finalAssistantVisibleText,
-        finalAssistantRawText: input.finalAssistantRawText,
+        finalAssistantVisibleText: beforeAgentFinalizeDiscarded
+          ? undefined
+          : input.finalAssistantVisibleText,
+        finalAssistantRawText: beforeAgentFinalizeDiscarded
+          ? undefined
+          : input.finalAssistantRawText,
         replayInvalid,
         livenessState,
         agentHarnessResultClassification: input.attempt.agentHarnessResultClassification,
@@ -660,11 +685,13 @@ function completeEmbeddedRun(
           ? { intentionalTerminalCompletion: "tool-batch" as const }
           : {}),
         stopReason,
-        pendingToolCalls: input.attempt.clientToolCalls?.map((call) => ({
-          id: randomBytes(5).toString("hex").slice(0, 9),
-          name: call.name,
-          arguments: JSON.stringify(call.params),
-        })),
+        pendingToolCalls: beforeAgentFinalizeDiscarded
+          ? undefined
+          : input.attempt.clientToolCalls?.map((call) => ({
+              id: randomBytes(5).toString("hex").slice(0, 9),
+              name: call.name,
+              arguments: JSON.stringify(call.params),
+            })),
         executionTrace: {
           winnerProvider: input.reportedModelRef.provider,
           winnerModel: input.reportedModelRef.model,

@@ -11,10 +11,12 @@ import type {
   MatrixConfig,
   MatrixRoomConfig,
   MatrixStreamingMode,
+  MatrixTurnTakingConfig,
   ReplyToMode,
 } from "../../types.js";
 import type { MatrixClient } from "../sdk.js";
 import { createMatrixRoomMessageHandler } from "./handler.js";
+import type { MatrixTurnTakingCoordinator } from "./turn-taking-coordinator.js";
 import { EventType, type MatrixRawEvent, type RoomMessageEventContent } from "./types.js";
 
 type MatrixMonitorHandlerParams = Parameters<typeof createMatrixRoomMessageHandler>[0];
@@ -84,6 +86,10 @@ type MatrixHandlerTestHarnessOptions = {
   startupGraceMs?: number;
   dropPreStartupMessages?: boolean;
   needsRoomAliasesForConfig?: boolean;
+  turnTaking?: MatrixTurnTakingConfig;
+  turnTakingRoomsConfig?: Record<string, MatrixRoomConfig>;
+  needsRoomAliasesForTurnTakingConfig?: boolean;
+  turnTakingCoordinator?: MatrixTurnTakingCoordinator;
   isDirectMessage?: boolean;
   historyLimit?: number;
   readAllowFromStore?: MatrixMonitorHandlerParams["core"]["channel"]["pairing"]["readAllowFromStore"];
@@ -287,6 +293,7 @@ export function createMatrixHandlerTestHarness(
     client: {
       getUserId: async () => "@bot:example.org",
       getEvent: async () => ({ sender: "@bot:example.org" }),
+      getMessageWireEventType: async () => "m.room.message",
       ...options.client,
     } as never,
     core: {
@@ -384,6 +391,10 @@ export function createMatrixHandlerTestHarness(
     getRoomInfo: options.getRoomInfo ?? (async () => ({ altAliases: [] })),
     getMemberDisplayName: options.getMemberDisplayName ?? (async () => "sender"),
     needsRoomAliasesForConfig: options.needsRoomAliasesForConfig ?? false,
+    turnTaking: options.turnTaking,
+    turnTakingRoomsConfig: options.turnTakingRoomsConfig,
+    needsRoomAliasesForTurnTakingConfig: options.needsRoomAliasesForTurnTakingConfig,
+    turnTakingCoordinator: options.turnTakingCoordinator,
     resolveLiveUserAllowlist: options.resolveLiveUserAllowlist,
     resolveStorePath: options.resolveStorePath ?? (() => "/tmp/session-store"),
     createChannelInboundEnvelopeBuilder,
