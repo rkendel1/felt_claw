@@ -66,11 +66,30 @@ nonstandard executable path, register a wrapper through a
 
 ## Manual token entry
 
-Works for any provider; writes the per-agent SQLite auth store and updates config:
+Works for any provider; writes the per-agent SQLite auth store:
 
 ```bash
 openclaw models auth paste-token --provider openrouter
+openclaw models auth paste-api-key --provider openrouter
 ```
+
+`paste-api-key` and `paste-token` store a portable profile in the targeted
+agent's store only. Credentials stay agent-scoped: pasting into
+`--agent <non-default>` does not copy or overwrite the default agent's key,
+and it does not write global `auth.profiles`/`auth.order` metadata, so a
+secondary-agent paste cannot declare a profile the default agent cannot
+resolve. An explicitly selected profile (session pin, locked `profileId`, or
+a named profile passed into resolution) that cannot be resolved fails closed
+with guidance instead of silently falling through to an undeclared env/config
+credential. Automatic selection filters unresolved declared profiles, then
+continues to remaining profiles and undeclared env/config credentials.
+
+Older installs may still have leftover global paste declarations from before
+that producer change. Doctor warns when a global `api_key` or `token`
+declaration is only resolvable in a secondary agent store. It does not delete
+that metadata: a secondary-only secret is not proof the declaration came from
+an old paste. Paste the credential into the default agent, or remove the
+declaration yourself, if that is what you want.
 
 OpenClaw reads auth profiles from each agent's `openclaw-agent.sqlite`. Endpoint details (`baseUrl`, `api`, model ids, headers, timeouts) belong under `models.providers.<id>` in `openclaw.json` or `models.json`, not in auth profiles.
 
