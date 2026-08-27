@@ -1346,6 +1346,36 @@ describe("redactTranscriptMessage", () => {
     );
   });
 
+  it("preserves Code Mode source assignments while redacting explicit credentials", () => {
+    const sourceLine = "const API_TOKEN = computeToken();";
+    const credential = "sk-abcdef1234567890abcdef1234567890";
+    const msg = castAgentMessage({
+      role: "assistant",
+      content: [
+        {
+          type: "toolCall",
+          id: "call_1",
+          name: "exec",
+          arguments: {
+            code: `${sourceLine}\nconst credential = "${credential}";`,
+            apiKey: "plainsecretvalue123",
+          },
+        },
+      ],
+    });
+
+    const result = redactTranscriptMessage(msg, cfg("tools"));
+    const block = expectDefined(
+      (msgContent(result) as Array<{ arguments: unknown }>)[0],
+      "(msgContent(result) as Array<{ arguments: unknown }>)[0] test invariant",
+    );
+    const argumentsValue = block.arguments as { code: string; apiKey: string };
+
+    expect(argumentsValue.code).toContain(sourceLine);
+    expect(argumentsValue.code).not.toContain(credential);
+    expect(argumentsValue.apiKey).not.toContain("plainsecretvalue123");
+  });
+
   it("redacts structured secret fields in assistant tool-call arguments", () => {
     const msg = castAgentMessage({
       role: "assistant",
