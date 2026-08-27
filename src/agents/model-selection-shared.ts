@@ -1550,7 +1550,8 @@ export function parseConfiguredModelVisibilityEntries(params: {
     exactModelRefs,
     providerWildcards,
     wildcardModelKeys,
-    hasEntries: configured.refs.length > 0,
+    hasEntries:
+      configured.configPath === LEGACY_MODEL_POLICY_ALLOW_CONFIG_PATH || configured.refs.length > 0,
     configPath: configured.configPath,
     repairConfigPath: configured.repairConfigPath,
   };
