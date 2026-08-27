@@ -53,7 +53,13 @@ export function loadTranscriptEventsSync(scope: SessionTranscriptReadScope): Tra
     database.db,
     () => {
       const fence = resolveSqliteSessionTranscriptReadFence({ database, ...resolved });
-      return loadTranscriptEventsFromDatabase(database, resolved.sessionId, fence?.beforeRawSeq);
+      return loadTranscriptEventsFromDatabase(
+        database,
+        resolved.sessionId,
+        fence?.beforeRawSeq,
+        scope.maxEventBytes,
+        scope.maxEventCount,
+      );
     },
     {
       databaseLabel: database.path,
@@ -175,8 +181,47 @@ export function loadTranscriptEventsFromDatabase(
   database: OpenClawAgentDatabase,
   sessionId: string,
   beforeEventSeq?: number,
+  maxEventBytes?: number,
+  maxEventCount?: number,
 ): TranscriptEvent[] {
   const db = getSessionKysely(database.db);
+  if (maxEventCount !== undefined && Number.isFinite(maxEventCount) && maxEventCount >= 0) {
+    const eventLimit = Math.floor(maxEventCount);
+    const countRow: { event_count: number | null } | undefined = executeSqliteQueryTakeFirstSync(
+      database.db,
+      db
+        .selectFrom("transcript_events")
+        .select((eb) => [eb.fn.countAll<number>().as("event_count")])
+        .where("session_id", "=", sessionId)
+        .$if(beforeEventSeq !== undefined, (query) => query.where("seq", "<", beforeEventSeq!)),
+    );
+    const eventCount = countRow?.event_count ?? 0;
+    if (eventCount > eventLimit) {
+      throw new Error(
+        `Trajectory transcript store has too many events to export (${eventCount}; limit ${eventLimit})`,
+      );
+    }
+  }
+  if (maxEventBytes !== undefined && Number.isFinite(maxEventBytes) && maxEventBytes >= 0) {
+    const budget = Math.floor(maxEventBytes);
+    const aggregate: { total_bytes: number | null } | undefined = executeSqliteQueryTakeFirstSync(
+      database.db,
+      db
+        .selectFrom("transcript_events")
+        .select(
+          /* kysely-allow-raw: byte budget uses BLOB length to match file-path stat.size. */
+          sql<number>`COALESCE(SUM(LENGTH(CAST(event_json AS BLOB))), 0)`.as("total_bytes"),
+        )
+        .where("session_id", "=", sessionId)
+        .$if(beforeEventSeq !== undefined, (query) => query.where("seq", "<", beforeEventSeq!)),
+    );
+    const totalBytes = aggregate?.total_bytes ?? 0;
+    if (totalBytes > budget) {
+      throw new Error(
+        `Trajectory transcript store is too large to export (${totalBytes} bytes; limit ${budget})`,
+      );
+    }
+  }
   const rows = executeSqliteQuerySync(
     database.db,
     db
