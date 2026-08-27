@@ -11,6 +11,7 @@ import type { SubagentAnnounceDeliveryResult } from "../announce/subagent-announ
 import { ensureDeliveryState } from "./subagent-delivery-state.js";
 import { SUBAGENT_ENDED_REASON_KILLED } from "./subagent-lifecycle-events.js";
 import { shouldSuppressSubagentRecoverySessionEffects } from "./subagent-recovery-state.js";
+import { retireOrRetainSubagentRun } from "./subagent-registry-helpers.js";
 import type {
   CleanupBookkeepingParams,
   SubagentLifecycleWakeContext,
@@ -82,6 +83,8 @@ const completeRequesterSettleWakeBatch = (
     delivery: structuredClone(entry.delivery),
     requesterSettleWake: structuredClone(entry.requesterSettleWake),
     retireAfterRequesterTurn: entry.retireAfterRequesterTurn,
+    archiveAtMs: entry.archiveAtMs,
+    cleanupCompletedAt: entry.cleanupCompletedAt,
   }));
   const settledDeliveries: SubagentRunRecord[] = [];
   for (const [runId, entry] of entries) {
@@ -116,7 +119,9 @@ const completeRequesterSettleWakeBatch = (
           : undefined;
       entry.requesterSettleWake = undefined;
     } else if (entry.requesterSettleWake?.retireAfterSettle === true) {
-      params.runs.delete(runId);
+      // Delete-cleanup keeps a bounded registry receipt for list/status
+      // consumers; keep-mode kill retirement still drops the row.
+      retireOrRetainSubagentRun({ runs: params.runs, runId, entry });
     } else {
       entry.requesterSettleWake = undefined;
     }
@@ -130,6 +135,16 @@ const completeRequesterSettleWakeBatch = (
       entry.delivery = previous?.delivery;
       entry.requesterSettleWake = previous?.requesterSettleWake;
       entry.retireAfterRequesterTurn = previous?.retireAfterRequesterTurn;
+      if (previous?.archiveAtMs === undefined) {
+        delete entry.archiveAtMs;
+      } else {
+        entry.archiveAtMs = previous.archiveAtMs;
+      }
+      if (previous?.cleanupCompletedAt === undefined) {
+        delete entry.cleanupCompletedAt;
+      } else {
+        entry.cleanupCompletedAt = previous.cleanupCompletedAt;
+      }
     });
     throw error;
   }
@@ -502,15 +517,44 @@ export function completeCleanupBookkeeping(
       params.clearPendingLifecycleError(cleanupParams.runId);
     }
     if (cleanupParams.skipRequesterSettleWake) {
-      params.runs.delete(cleanupParams.runId);
+      const previousReceipt = {
+        requesterSettleWake: structuredClone(cleanupParams.entry.requesterSettleWake),
+        retireAfterRequesterTurn: cleanupParams.entry.retireAfterRequesterTurn,
+        archiveAtMs: cleanupParams.entry.archiveAtMs,
+        cleanupCompletedAt: cleanupParams.entry.cleanupCompletedAt,
+      };
+      const disposition = retireOrRetainSubagentRun({
+        runs: params.runs,
+        runId: cleanupParams.runId,
+        entry: cleanupParams.entry,
+        now: cleanupParams.completedAt,
+      });
       try {
         params.persistOrThrow(cleanupParams.runId);
       } catch (error) {
-        params.runs.set(cleanupParams.runId, cleanupParams.entry);
+        if (disposition === "deleted") {
+          params.runs.set(cleanupParams.runId, cleanupParams.entry);
+        } else {
+          cleanupParams.entry.requesterSettleWake = previousReceipt.requesterSettleWake;
+          cleanupParams.entry.retireAfterRequesterTurn = previousReceipt.retireAfterRequesterTurn;
+          if (previousReceipt.archiveAtMs === undefined) {
+            delete cleanupParams.entry.archiveAtMs;
+          } else {
+            cleanupParams.entry.archiveAtMs = previousReceipt.archiveAtMs;
+          }
+          if (previousReceipt.cleanupCompletedAt === undefined) {
+            delete cleanupParams.entry.cleanupCompletedAt;
+          } else {
+            cleanupParams.entry.cleanupCompletedAt = previousReceipt.cleanupCompletedAt;
+          }
+        }
         throw error;
       }
       clearGatewayContextResolver(cleanupParams.entry);
-      scheduleCleanupTails({ allowRetiredRow: true, isDeleteCleanup });
+      scheduleCleanupTails({
+        allowRetiredRow: disposition === "deleted",
+        isDeleteCleanup,
+      });
       retryDeferredCompletedAnnounces(cleanupParams.runId);
       return;
     }

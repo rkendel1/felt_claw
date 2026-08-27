@@ -49,6 +49,14 @@ describe("normalizeSubagentRunState", () => {
     expect(malformed.deleteCleanupDispatchedAt).toBeUndefined();
   });
 
+  it("normalizes the durable successful-delete fact", () => {
+    const valid = normalizeSubagentRunState(baseRun({ deleteCleanupCompletedAt: 200 }));
+    const malformed = normalizeSubagentRunState(baseRun({ deleteCleanupCompletedAt: Number.NaN }));
+
+    expect(valid.deleteCleanupCompletedAt).toBe(200);
+    expect(malformed.deleteCleanupCompletedAt).toBeUndefined();
+  });
+
   it("preserves valid killed reconciliation ownership metadata", () => {
     const entry = normalizeSubagentRunState(
       baseRun({

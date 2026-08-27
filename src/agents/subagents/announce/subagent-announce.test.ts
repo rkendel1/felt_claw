@@ -361,6 +361,32 @@ describe("subagent announce seam flow", () => {
     });
   });
 
+  it("reports a successful child-session delete to the lifecycle owner", async () => {
+    loadSessionStoreMock.mockReturnValue({
+      "agent:main:subagent:test": {
+        sessionId: "child-session-id",
+        lifecycleRevision: "child-lifecycle-revision",
+      },
+    });
+    const onChildSessionCleanup = vi.fn();
+    const didAnnounce = await runSubagentAnnounceFlow({
+      childSessionKey: "agent:main:subagent:test",
+      childRunId: "run-delete-success-fact",
+      requesterSessionKey: "agent:main:main",
+      requesterDisplayKey: "main",
+      task: "do thing",
+      timeoutMs: 10,
+      cleanup: "delete",
+      waitForCompletion: false,
+      outcome: { status: "ok" },
+      roundOneReply: "ANNOUNCE_SKIP",
+      onChildSessionCleanup,
+    });
+
+    expect(didAnnounce).toBe("delivered");
+    expect(onChildSessionCleanup).toHaveBeenCalledWith("deleted");
+  });
+
   it("skips delete cleanup when the lifecycle owner invalidates the attempt", async () => {
     const didAnnounce = await runSubagentAnnounceFlow({
       childSessionKey: "agent:main:subagent:test",

@@ -193,6 +193,7 @@ export async function runSubagentAnnounceFlow(params: {
   bestEffortDeliver?: boolean;
   onDeliveryResult?: (delivery: SubagentAnnounceDeliveryResult) => void;
   onBeforeDeleteChildSession?: () => boolean;
+  onChildSessionCleanup?: (outcome: "deleted" | "changed" | "failed") => void;
   resolveGatewayContext?: import("../../../gateway/server-methods/types.js").GatewayContextResolver;
 }): Promise<SubagentAnnounceFlowOutcome> {
   let announceOutcome: SubagentAnnounceFlowOutcome = "retryable";
@@ -613,13 +614,14 @@ export async function runSubagentAnnounceFlow(params: {
       childSessionEffectsAllowed() &&
       (params.onBeforeDeleteChildSession?.() ?? true)
     ) {
-      await deleteSubagentSessionForCleanup({
+      const sessionCleanup = await deleteSubagentSessionForCleanup({
         callGateway: subagentAnnounceDeps.callGateway,
         childSessionKey: params.childSessionKey,
         spawnMode: params.spawnMode,
         expectedSessionId: childSessionId,
         expectedLifecycleRevision: childSessionLifecycleRevision,
       });
+      params.onChildSessionCleanup?.(sessionCleanup);
     }
   }
   return announceOutcome;

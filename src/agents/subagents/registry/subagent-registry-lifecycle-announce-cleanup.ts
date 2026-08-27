@@ -488,6 +488,7 @@ export const startSubagentAnnounceCleanupFlow = (
             if (sessionCleanup === "failed") {
               throw new Error("subagent session cleanup did not complete");
             }
+            entry.deleteCleanupCompletedAt ??= Date.now();
             if (sessionCleanup === "changed") {
               suppressChildSessionEffects();
             }
@@ -573,6 +574,19 @@ export const startSubagentAnnounceCleanupFlow = (
             entry.deleteCleanupDispatchedAt ??= Date.now();
             params.persist(runId);
             return true;
+          }
+        : undefined,
+    onChildSessionCleanup:
+      cleanup === "delete"
+        ? (outcome) => {
+            if (
+              outcome === "failed" ||
+              !context.isCleanupAttemptCurrent(runId, entry, cleanupGeneration)
+            ) {
+              return;
+            }
+            entry.deleteCleanupCompletedAt ??= Date.now();
+            params.persist(runId);
           }
         : undefined,
     onDeliveryResult: (delivery) => {

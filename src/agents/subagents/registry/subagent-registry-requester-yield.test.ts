@@ -371,7 +371,7 @@ describe("settleRequesterTurnAfterSessionSpawns", () => {
     expect(entry.retireAfterRequesterTurn).toBeUndefined();
   });
 
-  it("retires a delete-mode row after its requester-owned final is already delivered", () => {
+  it("retains a delete-mode receipt after its requester-owned final is already delivered", () => {
     const entry = makeRun("run-delete");
     entry.cleanup = "delete";
     entry.cleanupCompletedAt = 2_100;
@@ -393,11 +393,12 @@ describe("settleRequesterTurnAfterSessionSpawns", () => {
         schedule: vi.fn(),
       }),
     ).toBe(true);
-    expect(runs.has(entry.runId)).toBe(false);
+    expect(runs.has(entry.runId)).toBe(true);
+    expect(entry.cleanupCompletedAt).toBeTypeOf("number");
   });
 
-  it("retires a completed delete-mode row after a normal requester answer", () => {
-    const entry = makeRun("run-delete", false);
+  it("retires a completed keep-mode row after a normal requester answer", () => {
+    const entry = makeRun("run-keep", false);
     entry.retireAfterRequesterTurn = true;
     const runs = new Map([[entry.runId, entry]]);
 
@@ -415,8 +416,63 @@ describe("settleRequesterTurnAfterSessionSpawns", () => {
     expect(runs.has(entry.runId)).toBe(false);
   });
 
-  it("rolls back every row when durable persistence fails", () => {
+  it("retains a completed delete-mode row as a bounded receipt after a normal requester answer", () => {
     const entry = makeRun("run-delete", false);
+    entry.cleanup = "delete";
+    entry.execution = { status: "terminal", startedAt: 1_000, endedAt: 4_000 };
+    entry.retireAfterRequesterTurn = true;
+    // A confirmed delete arms the bounded receipt; without this successful-delete
+    // fact the row stays retry-owning instead (covered by the next test).
+    entry.deleteCleanupCompletedAt = 4_500;
+    const runs = new Map([[entry.runId, entry]]);
+
+    expect(
+      settleRequesterTurnAfterSessionSpawns({
+        requesterSessionKey: REQUESTER,
+        requesterTurnRunId: REQUESTER_TURN,
+        requesterYielded: false,
+        acceptedSessionSpawns: [accepted(entry)],
+        runs,
+        persistOrThrow: vi.fn(),
+        schedule: vi.fn(),
+      }),
+    ).toBe(true);
+    expect(runs.has(entry.runId)).toBe(true);
+    expect(entry.requesterSettleWake).toBeUndefined();
+    expect(entry.retireAfterRequesterTurn).toBeUndefined();
+    expect(entry.cleanupCompletedAt).toBeTypeOf("number");
+    expect(entry.archiveAtMs).toBe(4_000 + 30 * 60_000);
+  });
+
+  it("keeps a delete-mode row retry-owning without a receipt when delete is unconfirmed", () => {
+    const entry = makeRun("run-delete-unconfirmed", false);
+    entry.cleanup = "delete";
+    entry.execution = { status: "terminal", startedAt: 1_000, endedAt: 4_000 };
+    entry.retireAfterRequesterTurn = true;
+    const runs = new Map([[entry.runId, entry]]);
+
+    expect(
+      settleRequesterTurnAfterSessionSpawns({
+        requesterSessionKey: REQUESTER,
+        requesterTurnRunId: REQUESTER_TURN,
+        requesterYielded: false,
+        acceptedSessionSpawns: [accepted(entry)],
+        runs,
+        persistOrThrow: vi.fn(),
+        schedule: vi.fn(),
+      }),
+    ).toBe(true);
+    expect(runs.has(entry.runId)).toBe(true);
+    expect(entry.requesterSettleWake).toBeUndefined();
+    expect(entry.retireAfterRequesterTurn).toBeUndefined();
+    // No successful-delete fact: no receipt deadline, so the sweeper retries
+    // sessions.delete instead of waiting out a 30-minute receipt.
+    expect(entry.cleanupCompletedAt).toBeUndefined();
+    expect(entry.archiveAtMs).toBeUndefined();
+  });
+
+  it("rolls back every row when durable persistence fails", () => {
+    const entry = makeRun("run-keep", false);
     entry.retireAfterRequesterTurn = true;
     const runs = new Map([[entry.runId, entry]]);
     const failure = new Error("sqlite unavailable");
@@ -437,5 +493,33 @@ describe("settleRequesterTurnAfterSessionSpawns", () => {
     expect(runs.get(entry.runId)).toBe(entry);
     expect(entry.requesterTurnRunId).toBe(REQUESTER_TURN);
     expect(entry.retireAfterRequesterTurn).toBe(true);
+  });
+
+  it("rolls back retained delete-cleanup receipt fields when requester-turn persistence fails", () => {
+    const entry = makeRun("run-delete", false);
+    entry.cleanup = "delete";
+    entry.execution = { status: "terminal", startedAt: 1_000, endedAt: 4_000 };
+    entry.retireAfterRequesterTurn = true;
+    const runs = new Map([[entry.runId, entry]]);
+    const failure = new Error("sqlite unavailable");
+
+    expect(() =>
+      settleRequesterTurnAfterSessionSpawns({
+        requesterSessionKey: REQUESTER,
+        requesterTurnRunId: REQUESTER_TURN,
+        requesterYielded: false,
+        acceptedSessionSpawns: [accepted(entry)],
+        runs,
+        persistOrThrow: () => {
+          throw failure;
+        },
+        schedule: vi.fn(),
+      }),
+    ).toThrow(failure);
+    expect(runs.get(entry.runId)).toBe(entry);
+    expect(entry.requesterTurnRunId).toBe(REQUESTER_TURN);
+    expect(entry.retireAfterRequesterTurn).toBe(true);
+    expect(entry.archiveAtMs).toBeUndefined();
+    expect(entry.cleanupCompletedAt).toBeUndefined();
   });
 });
