@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => {
     normalizeMediaProviderId: vi.fn((provider: string) => provider.trim().toLowerCase()),
     buildMediaUnderstandingRegistry: vi.fn(() => new Map()),
     getMediaUnderstandingProvider: vi.fn(),
+    openLocalFileSafely: vi.fn(),
     readLocalFileSafely: vi.fn(async () => ({ buffer: Buffer.from("image") })),
     describeImageWithModel: vi.fn(async () => ({ text: "generic image ok", model: "vision" })),
     convertHeicToJpeg: vi.fn(async () => Buffer.from("jpeg-normalized")),
@@ -58,6 +59,7 @@ vi.mock("./provider-registry.js", () => ({
 }));
 
 vi.mock("../infra/fs-safe.js", () => ({
+  openLocalFileSafely: mocks.openLocalFileSafely,
   readLocalFileSafely: mocks.readLocalFileSafely,
 }));
 
