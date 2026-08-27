@@ -38,6 +38,24 @@ describe("agent roster ownership", () => {
     ).toBe(false);
   });
 
+  it("rejects entry keys that collide after agent id normalization", () => {
+    const result = AgentsSchema.safeParse({
+      ownership: "explicit",
+      entries: { Ops: {}, ops: {} },
+    });
+
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues[0]?.message).toContain("Ops, ops");
+      expect(result.error.issues[0]?.message).toContain('("ops")');
+      expect(result.error.issues[0]?.path).toEqual(["entries", "ops"]);
+    }
+  });
+
+  it("accepts a sole uppercase entry key", () => {
+    expect(AgentsSchema.safeParse({ entries: { Ops: {} } }).success).toBe(true);
+  });
+
   it("rejects a legacy marker with explicit ownership", () => {
     expect(
       AgentsSchema.safeParse({

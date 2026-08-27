@@ -1,4 +1,5 @@
 // Defines agent-related Zod schema fragments for config parsing.
+import { normalizeAgentId } from "@openclaw/normalization-core/agent-id";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { z } from "zod";
 import { isBlockedObjectKey } from "../infra/prototype-keys.js";
@@ -45,6 +46,20 @@ export const AgentsSchema = z
         path: ["entries"],
         message: "agents.entries must contain at least one configured agent",
       });
+    }
+    const keysByNormalizedId = new Map<string, string[]>();
+    for (const [key] of entries) {
+      const normalized = normalizeAgentId(key);
+      keysByNormalizedId.set(normalized, [...(keysByNormalizedId.get(normalized) ?? []), key]);
+    }
+    for (const [normalized, keys] of keysByNormalizedId) {
+      if (keys.length > 1) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["entries", keys[1] ?? normalized],
+          message: `agents.entries keys ${keys.join(", ")} collide after agent id normalization ("${normalized}"); the runtime resolves ids case-insensitively, so these entries would share one agent directory and session store`,
+        });
+      }
     }
     const marked = entries.filter(([, entry]) => entry.default === true);
     if (marked.length > 1) {
