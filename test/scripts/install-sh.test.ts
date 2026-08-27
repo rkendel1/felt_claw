@@ -3614,7 +3614,7 @@ EOF
     expect(result.stdout).toContain("branch=--no-frozen-lockfile");
     expect(result.stdout).toContain("tag=--frozen-lockfile");
     expect(script).toContain(
-      'CI="${CI:-true}" run_quiet_step "Installing dependencies" run_pnpm -C "$repo_dir" install "$install_lockfile_flag"',
+      'CI="${CI:-true}" run_quiet_step "Installing dependencies" run_pnpm -C "$repo_dir" install "${pnpm_prefer_offline_args[@]}" "$install_lockfile_flag"',
     );
   });
 
@@ -3622,6 +3622,65 @@ EOF
     expect(script).toContain("activate_repo_pnpm_version()");
     expect(script).toContain('corepack prepare "pnpm@${version}" --activate');
     expect(script).toContain('activate_repo_pnpm_version "$repo_dir"');
+  });
+
+  it("preserves explicit pnpm prefer-offline settings", () => {
+    const result = runInstallShell(`
+      set -euo pipefail
+      source "${SCRIPT_PATH}"
+      unset PNPM_CONFIG_PREFER_OFFLINE pnpm_config_prefer_offline
+      if should_prefer_offline_pnpm_install; then printf 'default=true\\n'; fi
+      PNPM_CONFIG_PREFER_OFFLINE=false
+      if should_prefer_offline_pnpm_install; then printf 'upper=true\\n'; else printf 'upper=false\\n'; fi
+      unset PNPM_CONFIG_PREFER_OFFLINE
+      pnpm_config_prefer_offline=false
+      if should_prefer_offline_pnpm_install; then printf 'lower=true\\n'; else printf 'lower=false\\n'; fi
+    `);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("default=true");
+    expect(result.stdout).toContain("upper=false");
+    expect(result.stdout).toContain("lower=false");
+    expect(script).toContain(
+      'run_pnpm -C "$repo_dir" install "${pnpm_prefer_offline_args[@]}" "$install_lockfile_flag"',
+    );
+  });
+
+  it("preserves explicit pnpm prefer-offline settings from npmrc files", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "openclaw-install-prefer-offline-npmrc-"));
+    const project = join(tmp, "project");
+    const userNpmrc = join(tmp, "user.npmrc");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, ".npmrc"), "prefer-offline=false\n");
+    writeFileSync(userNpmrc, "prefer-offline=false\n");
+
+    try {
+      const projectResult = runInstallShell(
+        [
+          "set -euo pipefail",
+          `source "${SCRIPT_PATH}"`,
+          "unset PNPM_CONFIG_PREFER_OFFLINE pnpm_config_prefer_offline",
+          'if should_prefer_offline_pnpm_install "$PROJECT"; then printf "project=true\\n"; else printf "project=false\\n"; fi',
+        ].join("\n"),
+        { PROJECT: project },
+      );
+      const userResult = runInstallShell(
+        [
+          "set -euo pipefail",
+          `source "${SCRIPT_PATH}"`,
+          "unset PNPM_CONFIG_PREFER_OFFLINE pnpm_config_prefer_offline",
+          'if should_prefer_offline_pnpm_install "$PROJECT"; then printf "user=true\\n"; else printf "user=false\\n"; fi',
+        ].join("\n"),
+        { PROJECT: tmp, NPM_CONFIG_USERCONFIG: userNpmrc },
+      );
+
+      expect(projectResult.status).toBe(0);
+      expect(projectResult.stdout).toContain("project=false");
+      expect(userResult.status).toBe(0);
+      expect(userResult.stdout).toContain("user=false");
+    } finally {
+      rmSync(tmp, { force: true, recursive: true });
+    }
   });
 
   it("uses the repo Corepack pnpm when a global pnpm version is already present", () => {
