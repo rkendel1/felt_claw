@@ -129,13 +129,7 @@ export class CodexAppServerEventProjector {
       turnId,
       this.toolProgressProjection,
       () => this.nextTranscriptTimestamp(),
-      {
-        nativePostToolUseRelayEnabled: options.nativePostToolUseRelayEnabled,
-        resolveNativeFileChangeAfterToolCallCoverage:
-          options.resolveNativeFileChangeAfterToolCallCoverage,
-        prepareNativeMcpAppResultDetails: options.prepareNativeMcpAppResultDetails,
-        trajectoryRecorder: options.trajectoryRecorder,
-      },
+      options,
     );
     this.eventProjection = new CodexEventProjection(
       threadId,

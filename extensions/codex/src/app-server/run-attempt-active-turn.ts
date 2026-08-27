@@ -3,9 +3,9 @@ import {
   claimPendingAgentQuestionAnswer,
   embeddedAgentLog,
   formatErrorMessage,
+  hasNativeHookRelayInvocation,
   setActiveEmbeddedRun,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { hasNativeHookRelayInvocationForBundledRuntime } from "openclaw/plugin-sdk/native-hook-relay-runtime";
 import { retireCodexAppServerClientAfterTimedOutTurn } from "./attempt-client-cleanup.js";
 import { isTerminalTurnStatus } from "./attempt-notifications.js";
 import {
@@ -114,7 +114,7 @@ export async function activateCodexAttemptTurn(
         ? {
             resolveNativeFileChangeAfterToolCallCoverage: (toolUseId: string) => {
               if (
-                hasNativeHookRelayInvocationForBundledRuntime({
+                hasNativeHookRelayInvocation({
                   relayId: nativeHookRelay.relayId,
                   event: "post_tool_use",
                   toolUseId,
@@ -129,7 +129,7 @@ export async function activateCodexAttemptTurn(
               }
 
               if (
-                hasNativeHookRelayInvocationForBundledRuntime({
+                hasNativeHookRelayInvocation({
                   relayId: nativeHookRelay.relayId,
                   event: "pre_tool_use",
                   toolUseId,
@@ -140,7 +140,7 @@ export async function activateCodexAttemptTurn(
               }
 
               if (
-                hasNativeHookRelayInvocationForBundledRuntime({
+                hasNativeHookRelayInvocation({
                   relayId: nativeHookRelay.relayId,
                   event: "pre_tool_use",
                   toolUseId,
