@@ -1,4 +1,5 @@
 // Copilot BYOK proxy tests verify SDK-local transport is guarded outbound fetch.
+import http from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCopilotByokProxy } from "./byok-proxy.js";
 import { resolveCopilotProvider } from "./provider-bridge.js";
@@ -160,6 +161,109 @@ describe("createCopilotByokProxy", () => {
 
     expect(upstreamSignal?.aborted).toBe(true);
     await responsePromise;
+  });
+
+  it("rejects a slow declared oversized body before waiting for the body stream", async () => {
+    const resolvedProvider = resolveCopilotProvider({
+      model: {
+        provider: "custom-proxy",
+        api: "openai-responses",
+        id: "proxy-model",
+        baseUrl: "https://proxy.example/v1",
+      },
+    });
+    const proxy = await createCopilotByokProxy(resolvedProvider);
+
+    try {
+      const endpoint = new URL(`${proxy?.provider.provider?.baseUrl}/responses`);
+      const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        let settled = false;
+        const request = http.request(
+          {
+            hostname: endpoint.hostname,
+            port: Number(endpoint.port),
+            path: endpoint.pathname,
+            method: "POST",
+            headers: {
+              "content-length": String(16 * 1024 * 1024 + 1),
+            },
+          },
+          (incoming) => {
+            let body = "";
+            incoming.setEncoding("utf8");
+            incoming.on("data", (chunk: string) => {
+              body += chunk;
+            });
+            incoming.on("end", () => {
+              settled = true;
+              clearTimeout(timer);
+              resolve({ status: incoming.statusCode ?? 0, body });
+            });
+          },
+        );
+        const timer = setTimeout(() => {
+          request.destroy();
+          reject(new Error("timed out waiting for declared-length rejection"));
+        }, 2_000);
+        timer.unref();
+        request.once("error", (error) => {
+          clearTimeout(timer);
+          if (!settled) {
+            reject(error);
+          }
+        });
+        request.write("x");
+        // Keep the request open: the guard must reject from Content-Length alone.
+      });
+
+      expect(response).toEqual({ status: 413, body: "Payload too large" });
+      expect(ssrfRuntimeMock.fetchWithSsrFGuard).not.toHaveBeenCalled();
+    } finally {
+      await proxy?.close();
+    }
+  });
+
+  it("returns 413 for chunked request bodies that overflow the streaming limit", async () => {
+    const resolvedProvider = resolveCopilotProvider({
+      model: {
+        provider: "custom-proxy",
+        api: "openai-responses",
+        id: "proxy-model",
+        baseUrl: "https://proxy.example/v1",
+      },
+    });
+    const proxy = await createCopilotByokProxy(resolvedProvider);
+
+    try {
+      // ReadableStream forces chunked transfer-encoding (no content-length),
+      // so the declared-length gate passes and the streaming reader catches
+      // the overflow mid-stream. The proxy must deliver a proper 413 response
+      // instead of tearing down the shared socket.
+      const response = await fetch(`${proxy?.provider.provider?.baseUrl}/responses`, {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: new ReadableStream({
+          start(controller) {
+            const chunkSize = 1024 * 1024;
+            const totalBytes = 16 * 1024 * 1024 + 1;
+            let sent = 0;
+            while (sent < totalBytes) {
+              const size = Math.min(chunkSize, totalBytes - sent);
+              controller.enqueue(new Uint8Array(size));
+              sent += size;
+            }
+            controller.close();
+          },
+        }),
+        duplex: "half",
+      } as RequestInit);
+
+      expect(response.status).toBe(413);
+      expect(await response.text()).toBe("Payload too large");
+      expect(ssrfRuntimeMock.fetchWithSsrFGuard).not.toHaveBeenCalled();
+    } finally {
+      await proxy?.close();
+    }
   });
 
   it("accepts Azure SDK paths that are rebuilt from the proxy origin", async () => {
