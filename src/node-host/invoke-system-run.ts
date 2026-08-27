@@ -309,6 +309,9 @@ async function sendSystemRunDenied(
   params: {
     reason: SystemRunDeniedReason;
     message: string;
+    /** Suppress for host-authored freeform messages (mac app exec host), where
+     * the generic policy hint may mislabel a transient outcome. */
+    suppressEscalationHint?: boolean;
   },
 ) {
   await opts.sendNodeEvent(
@@ -325,8 +328,55 @@ async function sendSystemRunDenied(
   );
   await opts.sendInvokeResult({
     ok: false,
-    error: { code: "UNAVAILABLE", message: params.message },
+    error: {
+      code: "UNAVAILABLE",
+      message: params.suppressEscalationHint
+        ? params.message
+        : deniedMessageWithEscalationHint(params),
+    },
   });
+}
+
+/**
+ * Appended to model-facing denials so the sanctioned path is taught at the decision
+ * point; without it the agent's next move is unguided and retries burn turns.
+ */
+const SYSTEM_RUN_DENIED_ESCALATION_HINT =
+  "to change this outcome, ask the operator to adjust the agent's exec policy; an identical retry will be denied again";
+
+/** Denial reasons that an exec-policy change actually corrects. */
+const POLICY_OWNED_DENIED_REASONS = new Set<SystemRunDeniedReason>([
+  "security=deny",
+  "approval-required",
+  "allowlist-miss",
+  "execution-plan-miss",
+]);
+
+/**
+ * Structured policy reasons the mac app exec host's final policy evaluator
+ * emits verbatim; recognized host responses keep the escalation hint while
+ * freeform ones (cancelled prompt, unavailable approval store, permission
+ * prompts) are suppressed.
+ */
+const MAC_HOST_POLICY_OWNED_REASONS = new Set(["security=deny", "allowlist-miss"]);
+
+function deniedMessageWithEscalationHint(params: {
+  reason: SystemRunDeniedReason;
+  message: string;
+}): string {
+  // Only policy-owned denials carry the hint: transient outcomes
+  // (approval-state-write-failed), infrastructure availability
+  // (companion-unavailable), OS permission grants (permission:screenRecording)
+  // are all fixed by something other than an exec-policy change, and the
+  // hint's "identical retry will be denied" claim would be wrong for them.
+  if (!POLICY_OWNED_DENIED_REASONS.has(params.reason)) {
+    return params.message;
+  }
+  // Already carries its own next-step guidance; a generic hint would contradict it.
+  if (params.message.endsWith("request approval again")) {
+    return params.message;
+  }
+  return `${params.message} — ${SYSTEM_RUN_DENIED_ESCALATION_HINT}`;
 }
 
 async function sendSystemRunCompleted(
@@ -1007,6 +1057,10 @@ async function executeSystemRunPhase(
       await sendSystemRunDenied(opts, phase.execution, {
         reason: normalizeDeniedReason(response.error.reason),
         message: response.error.message,
+        // Freeform host-authored messages (cancelled prompt, temporarily
+        // unavailable approval store, permission prompts) carry no policy
+        // guarantee; the host's structured policy verdicts do.
+        suppressEscalationHint: !MAC_HOST_POLICY_OWNED_REASONS.has(response.error.reason ?? ""),
       });
       return;
     } else {
