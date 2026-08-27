@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -32,6 +33,15 @@ const PREFLIGHT_TEMP_PREFIX =
 const PREFLIGHT_WORKTREE_DIRNAME = process.platform === "win32" ? "wt" : "worktree";
 const PREFLIGHT_CLEANUP_TIMEOUT_MS = 60_000;
 const WINDOWS_PREFLIGHT_BASE_DIR = "ocu";
+const PREFLIGHT_DEPENDENCY_INPUTS = [
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "bun.lock",
+  "bun.lockb",
+] as const;
 
 type StepFactory = (
   name: string,
@@ -97,6 +107,35 @@ function buildDevTargetRefResolutionCandidates(devTargetRef: string): string[] {
 
 function resolvePreflightWorktreeDir(preflightRoot: string) {
   return path.join(preflightRoot, PREFLIGHT_WORKTREE_DIRNAME);
+}
+
+async function resolvePreflightDependencyFingerprint(
+  worktreeDir: string,
+  manager: string,
+  installArgv: readonly string[],
+): Promise<string | null> {
+  try {
+    const hash = createHash("sha256");
+    hash.update(
+      "manager=" + manager + "\0node=" + process.execPath + "\0" + process.version + "\0",
+    );
+    hash.update("install=" + installArgv.join("\0") + "\0");
+    for (const relativePath of PREFLIGHT_DEPENDENCY_INPUTS) {
+      try {
+        const contents = await fs.readFile(path.join(worktreeDir, relativePath));
+        hash.update(relativePath).update("\0").update(contents).update("\0");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          return null;
+        }
+      }
+    }
+    return hash.digest("hex");
+  } catch {
+    // The fingerprint is an optimization only. If it cannot be computed,
+    // retain the existing dependency-install safety path.
+    return null;
+  }
 }
 
 async function createPreflightRoot() {
@@ -302,6 +341,7 @@ async function testPreflightCandidates(params: {
   let selectedSha: string | null = null;
   let managerReason: string | null = null;
   let sawOtherFailure = false;
+  const installedDependencyFingerprints = new Set<string>();
   for (const sha of params.candidates) {
     const shortSha = sha.slice(0, 8);
     const checkoutStep = await runStep(
@@ -348,12 +388,34 @@ async function testPreflightCandidates(params: {
         ? `preflight deps install (ignore scripts) (${shortSha})`
         : `preflight deps install (${shortSha})`;
       const installEnv = resolveInstallEnv(manager.manager, manager.env);
-      const installStep = await runStep(
-        params.step(installName, installArgv, params.worktreeDir, installEnv),
+      const dependencyFingerprint = await resolvePreflightDependencyFingerprint(
+        params.worktreeDir,
+        manager.manager,
+        installArgv,
       );
+      const dependenciesAlreadyInstalled =
+        dependencyFingerprint !== null &&
+        installedDependencyFingerprints.has(dependencyFingerprint);
+      const installStep = dependenciesAlreadyInstalled
+        ? (() => {
+            const skippedStep: UpdateStepResult = {
+              name: installName,
+              command: installArgv.join(" "),
+              cwd: params.worktreeDir,
+              durationMs: 0,
+              exitCode: 0,
+              stdoutTail: "skipped; dependency fingerprint already installed in this preflight",
+            };
+            params.steps.push(skippedStep);
+            return skippedStep;
+          })()
+        : await runStep(params.step(installName, installArgv, params.worktreeDir, installEnv));
       if (installStep.exitCode !== 0) {
         sawOtherFailure = true;
         continue;
+      }
+      if (dependencyFingerprint !== null) {
+        installedDependencyFingerprints.add(dependencyFingerprint);
       }
       const runCandidateCheck = async (name: string, argv: string[], env?: NodeJS.ProcessEnv) => {
         const check = params.step(`preflight ${name} (${shortSha})`, argv, params.worktreeDir, env);
