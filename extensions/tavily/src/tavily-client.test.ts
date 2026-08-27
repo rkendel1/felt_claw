@@ -18,7 +18,8 @@ vi.mock("openclaw/plugin-sdk/provider-web-search", async (importOriginal) => ({
 
 vi.mock("./config.js", () => ({
   DEFAULT_TAVILY_BASE_URL: "https://api.tavily.com",
-  resolveTavilyApiKey: () => "test-key",
+  describeMissingTavilyApiKey: (label: string) => `${label} needs a Tavily API key.`,
+  resolveTavilyApiKey: () => Promise.resolve({ apiKey: "test-key" }),
   resolveTavilyBaseUrl: () => "https://api.tavily.com",
   resolveTavilySearchTimeoutSeconds: () => 30,
   resolveTavilyExtractTimeoutSeconds: () => 60,

@@ -2,13 +2,14 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { resolvePositiveTimeoutSeconds } from "openclaw/plugin-sdk/provider-web-search";
 import { normalizeSecretInput } from "openclaw/plugin-sdk/secret-input";
-import { resolveReadOnlyEnvSecretRef } from "openclaw/plugin-sdk/secret-ref-readonly";
+import { resolveConfiguredSecretInputWithFallback } from "openclaw/plugin-sdk/secret-input-runtime";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 
 export const DEFAULT_TAVILY_BASE_URL = "https://api.tavily.com";
 const DEFAULT_TAVILY_SEARCH_TIMEOUT_SECONDS = 30;
 const DEFAULT_TAVILY_EXTRACT_TIMEOUT_SECONDS = 60;
 const TAVILY_API_KEY_ENV_VAR = "TAVILY_API_KEY";
+const TAVILY_API_KEY_CONFIG_PATH = "plugins.entries.tavily.config.webSearch.apiKey";
 
 type TavilySearchConfig =
   | {
@@ -24,6 +25,12 @@ type PluginEntryConfig = {
   };
 };
 
+/** Outcome of resolving the configured Tavily credential for a tool call. */
+export type TavilyApiKeyResolution = {
+  apiKey?: string;
+  unresolvedRefReason?: string;
+};
+
 function resolveTavilySearchConfig(cfg?: OpenClawConfig): TavilySearchConfig {
   const pluginConfig = cfg?.plugins?.entries?.tavily?.config as PluginEntryConfig;
   const pluginWebSearch = pluginConfig?.webSearch;
@@ -33,30 +40,37 @@ function resolveTavilySearchConfig(cfg?: OpenClawConfig): TavilySearchConfig {
   return undefined;
 }
 
-function resolveConfiguredSecret(value: unknown, path: string, cfg?: OpenClawConfig) {
-  return resolveReadOnlyEnvSecretRef({
-    value,
-    path,
-    cfg,
-    expectedEnvId: TAVILY_API_KEY_ENV_VAR,
-    normalizeValue: normalizeSecretInput,
+/**
+ * Resolve the Tavily credential the same way the web search provider path does, so
+ * SecretRefs backed by any configured provider (env, file, exec, store) work for the
+ * dedicated tools too. A configured SecretRef still never falls back to the ambient
+ * environment variable: an unresolved ref reports why instead of borrowing a credential.
+ */
+export async function resolveTavilyApiKey(cfg?: OpenClawConfig): Promise<TavilyApiKeyResolution> {
+  const search = resolveTavilySearchConfig(cfg);
+  const resolved = await resolveConfiguredSecretInputWithFallback({
+    config: cfg ?? ({} as OpenClawConfig),
+    env: process.env,
+    value: search?.apiKey,
+    path: TAVILY_API_KEY_CONFIG_PATH,
+    unresolvedReasonStyle: "detailed",
+    readFallback: () => normalizeSecretInput(process.env[TAVILY_API_KEY_ENV_VAR]) || undefined,
   });
+  return {
+    ...(resolved.value ? { apiKey: resolved.value } : {}),
+    ...(resolved.unresolvedRefReason ? { unresolvedRefReason: resolved.unresolvedRefReason } : {}),
+  };
 }
 
-export function resolveTavilyApiKey(cfg?: OpenClawConfig): string | undefined {
-  const search = resolveTavilySearchConfig(cfg);
-  const resolved = resolveConfiguredSecret(
-    search?.apiKey,
-    "plugins.entries.tavily.config.webSearch.apiKey",
-    cfg,
-  );
-  if (resolved.status === "available") {
-    return resolved.value;
+/** Build the operator-facing error for a tool call that has no usable credential. */
+export function describeMissingTavilyApiKey(
+  toolLabel: string,
+  resolution: TavilyApiKeyResolution,
+): string {
+  if (resolution.unresolvedRefReason) {
+    return `${toolLabel} could not resolve its Tavily API key. ${resolution.unresolvedRefReason}`;
   }
-  if (resolved.status === "blocked") {
-    return undefined;
-  }
-  return normalizeSecretInput(process.env.TAVILY_API_KEY) || undefined;
+  return `${toolLabel} needs a Tavily API key. Set ${TAVILY_API_KEY_ENV_VAR} in the Gateway environment, or configure ${TAVILY_API_KEY_CONFIG_PATH}.`;
 }
 
 export function resolveTavilyBaseUrl(cfg?: OpenClawConfig): string {

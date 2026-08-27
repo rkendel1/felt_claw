@@ -465,7 +465,7 @@ describe("tavily tools", () => {
     expect(runTavilyExtract).not.toHaveBeenCalled();
   });
 
-  it("reads plugin web search config and prefers it over env defaults", () => {
+  it("reads plugin web search config and prefers it over env defaults", async () => {
     vi.stubEnv("TAVILY_API_KEY", "env-key");
     vi.stubEnv("TAVILY_BASE_URL", "https://env.tavily.test");
 
@@ -484,15 +484,15 @@ describe("tavily tools", () => {
       },
     } as OpenClawConfig;
 
-    expect(resolveTavilyApiKey(cfg)).toBe("plugin-key");
+    await expect(resolveTavilyApiKey(cfg)).resolves.toEqual({ apiKey: "plugin-key" });
     expect(resolveTavilyBaseUrl(cfg)).toBe("https://plugin.tavily.test");
   });
 
-  it("falls back to environment values and defaults", () => {
+  it("falls back to environment values and defaults", async () => {
     vi.stubEnv("TAVILY_API_KEY", "env-key");
     vi.stubEnv("TAVILY_BASE_URL", "https://env.tavily.test");
 
-    expect(resolveTavilyApiKey()).toBe("env-key");
+    await expect(resolveTavilyApiKey()).resolves.toEqual({ apiKey: "env-key" });
     expect(resolveTavilyBaseUrl()).toBe("https://env.tavily.test");
     expect(resolveTavilyBaseUrl({} as OpenClawConfig)).not.toBe(DEFAULT_TAVILY_BASE_URL);
     expect(resolveTavilySearchTimeoutSeconds()).toBe(30);
