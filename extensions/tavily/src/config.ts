@@ -49,7 +49,7 @@ function resolveTavilySearchConfig(cfg?: OpenClawConfig): TavilySearchConfig {
 export async function resolveTavilyApiKey(cfg?: OpenClawConfig): Promise<TavilyApiKeyResolution> {
   const search = resolveTavilySearchConfig(cfg);
   const resolved = await resolveConfiguredSecretInputWithFallback({
-    config: cfg ?? ({} as OpenClawConfig),
+    config: cfg ?? {},
     env: process.env,
     value: search?.apiKey,
     path: TAVILY_API_KEY_CONFIG_PATH,
