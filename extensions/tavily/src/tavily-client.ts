@@ -140,6 +140,9 @@ export async function runTavilySearch(
 ): Promise<Record<string, unknown>> {
   params.signal?.throwIfAborted();
   const keyResolution = await resolveTavilyApiKey(params.cfg);
+  // Credential resolution can await an exec/file/store secret provider, so re-check
+  // the abort signal before a cached result could be returned as success.
+  params.signal?.throwIfAborted();
   const apiKey = keyResolution.apiKey;
   if (!apiKey) {
     throw new Error(describeMissingTavilyApiKey("web_search (tavily)", keyResolution));
@@ -272,6 +275,9 @@ export async function runTavilyExtract(
 ): Promise<Record<string, unknown>> {
   params.signal?.throwIfAborted();
   const keyResolution = await resolveTavilyApiKey(params.cfg);
+  // Credential resolution can await an exec/file/store secret provider, so re-check
+  // the abort signal before a cached result could be returned as success.
+  params.signal?.throwIfAborted();
   const apiKey = keyResolution.apiKey;
   if (!apiKey) {
     throw new Error(describeMissingTavilyApiKey("tavily_extract", keyResolution));
