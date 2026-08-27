@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
+import { globSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import { parse as parseYaml } from "yaml";
 import { trimLogTail } from "./restart-sentinel.js";
 import { DEV_BRANCH, resolveDevUpstreamRefs } from "./update-channels.js";
 import { resolveDevUpdateTargetRevision, type DevUpdateTarget } from "./update-dev-target.js";
@@ -32,6 +35,20 @@ const PREFLIGHT_TEMP_PREFIX =
 const PREFLIGHT_WORKTREE_DIRNAME = process.platform === "win32" ? "wt" : "worktree";
 const PREFLIGHT_CLEANUP_TIMEOUT_MS = 60_000;
 const WINDOWS_PREFLIGHT_BASE_DIR = "ocu";
+const PREFLIGHT_DEPENDENCY_INPUTS = [
+  "package.json",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "bun.lock",
+  "bun.lockb",
+  ".npmrc",
+  ".pnpmfile.cjs",
+  ".pnpmfile.js",
+  ".pnpmfile.mjs",
+  "bunfig.toml",
+] as const;
 
 type StepFactory = (
   name: string,
@@ -97,6 +114,151 @@ function buildDevTargetRefResolutionCandidates(devTargetRef: string): string[] {
 
 function resolvePreflightWorktreeDir(preflightRoot: string) {
   return path.join(preflightRoot, PREFLIGHT_WORKTREE_DIRNAME);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveWorkspaceManifestPattern(pattern: string): { negative: boolean; value: string } {
+  const negative = pattern.startsWith("!");
+  const value = (negative ? pattern.slice(1) : pattern).replace(/^\.\//u, "").replace(/\/+$/u, "");
+  return {
+    negative,
+    value:
+      value === "." || value === ""
+        ? "package.json"
+        : value === "package.json" || value.endsWith("/package.json")
+          ? value
+          : `${value}/package.json`,
+  };
+}
+
+async function resolvePreflightWorkspaceManifestPaths(
+  worktreeDir: string,
+): Promise<string[] | null> {
+  let workspaceSource: string;
+  try {
+    workspaceSource = await fs.readFile(path.join(worktreeDir, "pnpm-workspace.yaml"), "utf8");
+  } catch (error) {
+    // SAFETY: Node fs errors expose an optional errno code property.
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? [] : null;
+  }
+
+  try {
+    const workspace = parseYaml(workspaceSource) as unknown;
+    const packagePatterns = isRecord(workspace) ? workspace.packages : undefined;
+    if (packagePatterns === undefined) {
+      return [];
+    }
+    if (!Array.isArray(packagePatterns)) {
+      return null;
+    }
+    const stringPatterns = packagePatterns.filter(
+      (pattern): pattern is string => typeof pattern === "string",
+    );
+    if (stringPatterns.length !== packagePatterns.length) {
+      return null;
+    }
+    const manifests = new Set<string>();
+    for (const rawPattern of stringPatterns) {
+      const { negative, value } = resolveWorkspaceManifestPattern(rawPattern);
+      const matches = globSync(value, { cwd: worktreeDir });
+      for (const match of matches) {
+        const relativePath = match.split(path.sep).join("/").replace(/^\.\//u, "");
+        if (negative) {
+          manifests.delete(relativePath);
+        } else {
+          manifests.add(relativePath);
+        }
+      }
+    }
+    return [...manifests].toSorted((left, right) => left.localeCompare(right));
+  } catch {
+    // Invalid workspace metadata must disable reuse rather than omit a manifest.
+    return null;
+  }
+}
+
+async function hashPreflightPatchFiles(hash: ReturnType<typeof createHash>, worktreeDir: string) {
+  const visit = async (relativeDir: string): Promise<void> => {
+    const absoluteDir = path.join(worktreeDir, relativeDir);
+    let entries;
+    try {
+      entries = await fs.readdir(absoluteDir, { withFileTypes: true });
+    } catch (error) {
+      // SAFETY: Node fs errors expose an optional errno code property.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return;
+      }
+      throw error;
+    }
+    for (const entry of entries.toSorted((left, right) => left.name.localeCompare(right.name))) {
+      const relativePath = path.join(relativeDir, entry.name);
+      if (entry.isDirectory()) {
+        await visit(relativePath);
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      const contents = await fs.readFile(path.join(worktreeDir, relativePath));
+      hash
+        .update(relativePath.split(path.sep).join("/"))
+        .update("\0")
+        .update(contents)
+        .update("\0");
+    }
+  };
+
+  await visit("patches");
+}
+
+async function resolvePreflightDependencyFingerprint(
+  worktreeDir: string,
+  manager: string,
+  installArgv: readonly string[],
+  installEnv?: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  try {
+    const hash = createHash("sha256");
+    hash.update(
+      "manager=" + manager + "\0node=" + process.execPath + "\0" + process.version + "\0",
+    );
+    hash.update("install=" + installArgv.join("\0") + "\0");
+    for (const [key, value] of Object.entries(installEnv ?? {}).sort(([left], [right]) =>
+      left.localeCompare(right),
+    )) {
+      if (value != null) {
+        hash.update("env=" + key + "\0" + value + "\0");
+      }
+    }
+    const dependencyInputPaths = new Set<string>(PREFLIGHT_DEPENDENCY_INPUTS);
+    const workspaceManifestPaths = await resolvePreflightWorkspaceManifestPaths(worktreeDir);
+    if (workspaceManifestPaths === null) {
+      return null;
+    }
+    for (const relativePath of workspaceManifestPaths) {
+      dependencyInputPaths.add(relativePath);
+    }
+    for (const relativePath of dependencyInputPaths) {
+      try {
+        const contents = await fs.readFile(path.join(worktreeDir, relativePath));
+        hash.update(relativePath).update("\0").update(contents).update("\0");
+      } catch (error) {
+        // SAFETY: Node fs errors expose an optional errno code property.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          return null;
+        }
+      }
+    }
+    await hashPreflightPatchFiles(hash, worktreeDir);
+    return hash.digest("hex");
+  } catch {
+    // The fingerprint is an optimization only. If it cannot be computed,
+    // retain the existing dependency-install safety path.
+    return null;
+  }
 }
 
 async function createPreflightRoot() {
@@ -302,6 +464,7 @@ async function testPreflightCandidates(params: {
   let selectedSha: string | null = null;
   let managerReason: string | null = null;
   let sawOtherFailure = false;
+  const installedDependencyFingerprints = new Set<string>();
   for (const sha of params.candidates) {
     const shortSha = sha.slice(0, 8);
     const checkoutStep = await runStep(
@@ -348,12 +511,41 @@ async function testPreflightCandidates(params: {
         ? `preflight deps install (ignore scripts) (${shortSha})`
         : `preflight deps install (${shortSha})`;
       const installEnv = resolveInstallEnv(manager.manager, manager.env);
-      const installStep = await runStep(
-        params.step(installName, installArgv, params.worktreeDir, installEnv),
-      );
+      // Normal installs execute lifecycle scripts whose source and side effects
+      // are not fully represented by the dependency metadata fingerprint. Only
+      // script-suppressed installs can safely reuse a prior candidate's state.
+      const canReuseDependencyInstall = installArgv.includes("--ignore-scripts");
+      const dependencyFingerprint = canReuseDependencyInstall
+        ? await resolvePreflightDependencyFingerprint(
+            params.worktreeDir,
+            manager.manager,
+            installArgv,
+            installEnv,
+          )
+        : null;
+      const dependenciesAlreadyInstalled =
+        dependencyFingerprint !== null &&
+        installedDependencyFingerprints.has(dependencyFingerprint);
+      const installStep = dependenciesAlreadyInstalled
+        ? (() => {
+            const skippedStep: UpdateStepResult = {
+              name: installName,
+              command: installArgv.join(" "),
+              cwd: params.worktreeDir,
+              durationMs: 0,
+              exitCode: 0,
+              stdoutTail: "skipped; dependency fingerprint already installed in this preflight",
+            };
+            params.steps.push(skippedStep);
+            return skippedStep;
+          })()
+        : await runStep(params.step(installName, installArgv, params.worktreeDir, installEnv));
       if (installStep.exitCode !== 0) {
         sawOtherFailure = true;
         continue;
+      }
+      if (dependencyFingerprint !== null) {
+        installedDependencyFingerprints.add(dependencyFingerprint);
       }
       const runCandidateCheck = async (name: string, argv: string[], env?: NodeJS.ProcessEnv) => {
         const check = params.step(`preflight ${name} (${shortSha})`, argv, params.worktreeDir, env);

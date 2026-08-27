@@ -400,6 +400,7 @@ describe("runGatewayUpdate", () => {
   async function createDevGitRunner(params?: {
     targetSha?: string;
     targetRef?: string;
+    candidateShas?: string[];
     packageManager?: string;
     onCommand?: (
       key: string,
@@ -409,6 +410,7 @@ describe("runGatewayUpdate", () => {
   }) {
     const calls: string[] = [];
     const targetSha = params?.targetSha ?? "upstream123";
+    const candidateShas = params?.candidateShas ?? [targetSha];
     const doctorNodePath = await resolveStableNodePath(process.execPath);
     const doctorCommand = `${doctorNodePath} ${path.join(tempDir, "openclaw.mjs")} doctor --non-interactive --fix`;
     const targetRef = params?.targetRef;
@@ -453,7 +455,7 @@ describe("runGatewayUpdate", () => {
         return toCommandResult({ stdout: targetSha });
       }
       if (!targetRef && key === `git -C ${tempDir} rev-list --max-count=10 ${targetSha}`) {
-        return toCommandResult({ stdout: `${targetSha}\n` });
+        return toCommandResult({ stdout: `${candidateShas.join("\n")}\n` });
       }
       if (targetCandidate && key === `git -C ${tempDir} rev-parse ${targetCandidate}`) {
         return toCommandResult({ stdout: `${targetSha}\n` });
@@ -475,7 +477,7 @@ describe("runGatewayUpdate", () => {
       if (
         key.startsWith("git -C ") &&
         preflightPrefixPattern.test(key) &&
-        key.includes(` checkout --detach ${targetSha}`)
+        key.includes(" checkout --detach ")
       ) {
         return toCommandResult();
       }
@@ -497,8 +499,10 @@ describe("runGatewayUpdate", () => {
       }
       if (
         key === `git -C ${tempDir} worktree prune` ||
-        key === `git -C ${tempDir} rebase ${targetSha}` ||
-        key === `git -C ${tempDir} checkout --detach ${targetSha}`
+        (key.startsWith(`git -C ${tempDir} rebase `) &&
+          candidateShas.some((sha) => key.endsWith(` ${sha}`))) ||
+        (key.startsWith(`git -C ${tempDir} checkout --detach `) &&
+          candidateShas.some((sha) => key.endsWith(` ${sha}`)))
       ) {
         return toCommandResult();
       }
@@ -1408,7 +1412,7 @@ describe("runGatewayUpdate", () => {
     const installEnvs: NodeJS.ProcessEnv[] = [];
     const { runCommand } = await createDevGitRunner({
       onCommand: (key, options) => {
-        if (key === "pnpm install") {
+        if (key === "pnpm install" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
           installEnvs.push(options?.env ?? {});
         }
         return undefined;
@@ -1418,7 +1422,7 @@ describe("runGatewayUpdate", () => {
     const result = await runWithCommand(runCommand, { channel: "dev" });
 
     expect(result.status).toBe("ok");
-    expect(installEnvs).toHaveLength(2);
+    expect(installEnvs).toHaveLength(1);
     for (const env of installEnvs) {
       expect(env).toMatchObject({
         PNPM_CONFIG_RESOLUTION_MODE: "highest",
@@ -1426,6 +1430,244 @@ describe("runGatewayUpdate", () => {
         pnpm_config_resolution_mode: "highest",
       });
     }
+  });
+
+  it("reuses dependencies across identical dev preflight candidates", async () => {
+    await setupGitPackageManagerFixture();
+    let preflightBuildAttempts = 0;
+    let preflightInstallAttempts = 0;
+    const { runCommand } = await createDevGitRunner({
+      candidateShas: ["upstream123", "older123"],
+      onCommand: (key, options) => {
+        if (
+          key === "pnpm install --ignore-scripts" &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          preflightInstallAttempts += 1;
+        }
+        if (key === "pnpm build" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightBuildAttempts += 1;
+          if (preflightBuildAttempts === 1) {
+            return { stderr: "tip build failed", code: 1 };
+          }
+        }
+        return undefined;
+      },
+    });
+
+    const result = await withMockedWindowsPlatform(() =>
+      runWithCommand(runCommand, { channel: "dev" }),
+    );
+
+    expect(result.status).toBe("ok");
+    expect(preflightInstallAttempts).toBe(1);
+    expect(preflightBuildAttempts).toBe(2);
+    expect(
+      result.steps.some(
+        (step) =>
+          step.name === "preflight deps install (ignore scripts) (older123)" &&
+          step.stdoutTail?.includes("dependency fingerprint already installed") === true,
+      ),
+    ).toBe(true);
+  });
+
+  it("does not reuse dependency state when lifecycle scripts can run", async () => {
+    await setupGitPackageManagerFixture();
+    let preflightBuildAttempts = 0;
+    let preflightInstallAttempts = 0;
+    const { runCommand } = await createDevGitRunner({
+      candidateShas: ["upstream123", "older123"],
+      onCommand: async (key, options) => {
+        if (
+          key.startsWith("git -C ") &&
+          key.includes(" checkout --detach ") &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          await fs.mkdir(path.join(options.cwd, "scripts"), { recursive: true });
+          const script = key.endsWith(" upstream123") ? "first" : "second";
+          await fs.writeFile(
+            path.join(options.cwd, "scripts", "postinstall-bundled-plugins.mjs"),
+            `console.log(${JSON.stringify(script)});\n`,
+            "utf-8",
+          );
+        }
+        if (key === "pnpm install" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightInstallAttempts += 1;
+        }
+        if (key === "pnpm build" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightBuildAttempts += 1;
+          if (preflightBuildAttempts === 1) {
+            return { stderr: "tip build failed", code: 1 };
+          }
+        }
+        return undefined;
+      },
+    });
+
+    const result = await runWithCommand(runCommand, { channel: "dev" });
+
+    expect(result.status).toBe("ok");
+    expect(preflightInstallAttempts).toBe(2);
+    expect(preflightBuildAttempts).toBe(2);
+    expect(
+      result.steps.some(
+        (step) =>
+          step.name === "preflight deps install (older123)" &&
+          step.stdoutTail?.includes("dependency fingerprint already installed") === true,
+      ),
+    ).toBe(false);
+  });
+
+  it("reinstalls dependencies when package-manager configuration changes", async () => {
+    await setupGitPackageManagerFixture();
+    let preflightBuildAttempts = 0;
+    let preflightInstallAttempts = 0;
+    const { runCommand } = await createDevGitRunner({
+      candidateShas: ["upstream123", "older123"],
+      onCommand: async (key, options) => {
+        if (
+          key.startsWith("git -C ") &&
+          key.includes(" checkout --detach ") &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          const config = key.endsWith(" upstream123")
+            ? "registry=https://registry-one.test\n"
+            : "registry=https://registry-two.test\n";
+          await fs.writeFile(path.join(options.cwd, ".npmrc"), config, "utf-8");
+        }
+        if (key === "pnpm install" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightInstallAttempts += 1;
+        }
+        if (key === "pnpm build" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightBuildAttempts += 1;
+          if (preflightBuildAttempts === 1) {
+            return { stderr: "tip build failed", code: 1 };
+          }
+        }
+        return undefined;
+      },
+    });
+
+    const result = await runWithCommand(runCommand, { channel: "dev" });
+
+    expect(result.status).toBe("ok");
+    expect(preflightInstallAttempts).toBe(2);
+    expect(preflightBuildAttempts).toBe(2);
+    expect(
+      result.steps.some(
+        (step) =>
+          step.name === "preflight deps install (older123)" &&
+          step.stdoutTail?.includes("dependency fingerprint already installed") === true,
+      ),
+    ).toBe(false);
+  });
+
+  it("reinstalls dependencies when a patched dependency changes", async () => {
+    await setupGitPackageManagerFixture();
+    let preflightBuildAttempts = 0;
+    let preflightInstallAttempts = 0;
+    const { runCommand } = await createDevGitRunner({
+      candidateShas: ["upstream123", "older123"],
+      onCommand: async (key, options) => {
+        if (
+          key.startsWith("git -C ") &&
+          key.includes(" checkout --detach ") &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          await fs.mkdir(path.join(options.cwd, "patches"), { recursive: true });
+          const patch = key.endsWith(" upstream123")
+            ? "old patched behavior\n"
+            : "new patched behavior\n";
+          await fs.writeFile(path.join(options.cwd, "patches", "example.patch"), patch, "utf-8");
+        }
+        if (key === "pnpm install" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightInstallAttempts += 1;
+        }
+        if (key === "pnpm build" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightBuildAttempts += 1;
+          if (preflightBuildAttempts === 1) {
+            return { stderr: "tip build failed", code: 1 };
+          }
+        }
+        return undefined;
+      },
+    });
+
+    const result = await runWithCommand(runCommand, { channel: "dev" });
+
+    expect(result.status).toBe("ok");
+    expect(preflightInstallAttempts).toBe(2);
+    expect(preflightBuildAttempts).toBe(2);
+    expect(
+      result.steps.some(
+        (step) =>
+          step.name === "preflight deps install (older123)" &&
+          step.stdoutTail?.includes("dependency fingerprint already installed") === true,
+      ),
+    ).toBe(false);
+  });
+
+  it("reinstalls dependencies when a workspace package manifest changes", async () => {
+    await setupGitPackageManagerFixture();
+    let preflightBuildAttempts = 0;
+    let preflightInstallAttempts = 0;
+    const { runCommand } = await createDevGitRunner({
+      candidateShas: ["upstream123", "older123"],
+      onCommand: async (key, options) => {
+        if (
+          key.startsWith("git -C ") &&
+          key.includes(" checkout --detach ") &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          await fs.mkdir(path.join(options.cwd, "packages", "example"), { recursive: true });
+          await fs.writeFile(
+            path.join(options.cwd, "pnpm-workspace.yaml"),
+            "packages:\n  - .\n  - packages/*\n",
+            "utf-8",
+          );
+          const dependency = key.endsWith(" upstream123") ? "one" : "two";
+          await fs.writeFile(
+            path.join(options.cwd, "packages", "example", "package.json"),
+            JSON.stringify({ name: "example", version: "1.0.0", dependencies: { dependency } }),
+            "utf-8",
+          );
+        }
+        if (
+          key === "pnpm install --ignore-scripts" &&
+          options?.cwd &&
+          preflightPrefixPattern.test(options.cwd)
+        ) {
+          preflightInstallAttempts += 1;
+        }
+        if (key === "pnpm build" && options?.cwd && preflightPrefixPattern.test(options.cwd)) {
+          preflightBuildAttempts += 1;
+          if (preflightBuildAttempts === 1) {
+            return { stderr: "tip build failed", code: 1 };
+          }
+        }
+        return undefined;
+      },
+    });
+
+    const result = await withMockedWindowsPlatform(() =>
+      runWithCommand(runCommand, { channel: "dev" }),
+    );
+
+    expect(result.status).toBe("ok");
+    expect(preflightInstallAttempts).toBe(2);
+    expect(preflightBuildAttempts).toBe(2);
+    expect(
+      result.steps.some(
+        (step) =>
+          step.name === "preflight deps install (ignore scripts) (older123)" &&
+          step.stdoutTail?.includes("dependency fingerprint already installed") === true,
+      ),
+    ).toBe(false);
   });
 
   it("resolves the dev preflight package manager from the checked-out candidate worktree", async () => {
