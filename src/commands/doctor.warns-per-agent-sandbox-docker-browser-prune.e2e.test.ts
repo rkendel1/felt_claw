@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDoctorRuntime, mockDoctorConfigSnapshot } from "./doctor.e2e-harness.js";
 import { loadDoctorCommandForTest, terminalNoteMock } from "./doctor.note-test-helpers.js";
 import "./doctor.fast-path-mocks.js";
@@ -10,10 +10,15 @@ import "./doctor.fast-path-mocks.js";
 let doctorCommand: typeof import("./doctor.js").doctorCommand;
 
 describe("doctor command", () => {
-  beforeEach(async () => {
+  beforeAll(async () => {
     doctorCommand = await loadDoctorCommandForTest({
       unmockModules: ["./doctor-sandbox.js", "../flows/doctor-health-contributions.js"],
     });
+    await import("../flows/doctor-health-contributions.js");
+  });
+
+  beforeEach(() => {
+    terminalNoteMock.mockClear();
   });
 
   it("warns when per-agent sandbox docker/browser/prune overrides are ignored under shared scope", async () => {
@@ -22,23 +27,24 @@ describe("doctor command", () => {
         agents: {
           defaults: {
             sandbox: {
-              mode: "all",
+              mode: "off",
               scope: "shared",
             },
           },
-          list: [
-            {
-              id: "work",
-              workspace: "~/openclaw-work",
+          entries: {
+            main: { default: true },
+            work: {
               sandbox: {
                 mode: "all",
                 scope: "shared",
                 docker: {
                   setupCommand: "echo work",
                 },
+                browser: { enabled: true },
+                prune: { idleHours: 24 },
               },
             },
-          ],
+          },
         },
       },
     });
@@ -51,7 +57,7 @@ describe("doctor command", () => {
       }
       const normalized = message.replace(/\s+/g, " ").trim();
       return (
-        normalized.includes('agents.list (id "work") sandbox docker') &&
+        normalized.includes('agents.entries.work (id "work") sandbox docker/browser/prune') &&
         normalized.includes('scope resolves to "shared"')
       );
     });
