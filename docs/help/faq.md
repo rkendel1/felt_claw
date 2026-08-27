@@ -675,6 +675,7 @@ First-run Q&A - install, onboard, auth routes, subscriptions, initial failures -
     - Invalid or destructive OpenClaw-owned writes are rejected and saved as `openclaw.json.rejected.*`.
     - A direct edit that breaks startup or hot reload makes the Gateway fail closed or skip the reload; it does not rewrite `openclaw.json`.
     - `openclaw doctor --fix` owns repair, can restore last-known-good, and saves the rejected file as `openclaw.json.clobbered.*`.
+    - A valid config that is missing only the `meta` block (typical of a hand-authored or config-managed file) is left in place and warned with `Config observe anomaly: ... (missing-meta-vs-last-good)`; it is not a clobber and is not auto-restored, since the writer always stamps `meta` and a valid file without it was authored outside OpenClaw.
 
     Recover:
 
