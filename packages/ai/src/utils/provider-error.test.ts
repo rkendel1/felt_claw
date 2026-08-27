@@ -304,6 +304,12 @@ describe("projectProviderError", () => {
     expect(projectProviderError({ status: 500, body }).errorBody).toBe(body);
   });
 
+  it("preserves quoted JSON-like prose before harmless diagnostic JSON", () => {
+    const message = 'prefix "notjson[1]" middle {"a":1} suffix';
+
+    expect(projectProviderError(message).errorMessage).toBe(message);
+  });
+
   it.each([
     {
       name: "duplicate credential value",

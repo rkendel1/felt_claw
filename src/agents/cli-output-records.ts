@@ -60,7 +60,9 @@ export function isClaudeStreamJsonResult(params: {
 }
 
 function extractJsonObjectCandidates(raw: string): string[] {
-  return extractBalancedJsonFragments(raw, { openers: ["{"] }).map((fragment) => fragment.json);
+  return extractBalancedJsonFragments(raw, { openers: ["{"], skipQuotedOpeners: true }).map(
+    (fragment) => fragment.json,
+  );
 }
 
 export function decodeCliRecords(raw: string): Record<string, unknown>[] {

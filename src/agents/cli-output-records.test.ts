@@ -258,6 +258,20 @@ describe("parseCliJson", () => {
     });
   });
 
+  it("ignores JSON-shaped examples inside quoted CLI banners", () => {
+    const result = parseCliJson(
+      'CLI banner "example {"type":"error","message":"fake"}" actual {"result":"ok"}',
+      { command: "custom", output: "json" },
+      "custom-cli",
+    );
+
+    expect(result).toEqual({
+      text: "ok",
+      sessionId: undefined,
+      usage: undefined,
+    });
+  });
+
   it.each([
     {
       name: "parses Gemini CLI response text and stats payloads",
