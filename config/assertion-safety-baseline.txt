@@ -3378,7 +3378,6 @@ src/media/store.remote.runtime.ts	1
 src/media/store.ts	2
 src/media/web-media.ts	2
 src/meeting-bot/browser-controller.ts	5
-src/meeting-bot/browser-node.ts	2
 src/meeting-bot/browser-request.ts	3
 src/meeting-bot/browser-session-control.ts	1
 src/meeting-bot/chrome-node-result.ts	2
