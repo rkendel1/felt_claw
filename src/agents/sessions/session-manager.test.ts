@@ -16,6 +16,8 @@ import {
   updateSessionEntry,
   upsertSessionEntryCore,
 } from "../../config/sessions/session-accessor.js";
+import { formatErrorMessage } from "../../infra/errors.js";
+import { redactIdentifier } from "../../logging/redact-identifier.js";
 import {
   buildSessionContext,
   CURRENT_SESSION_VERSION,
@@ -756,7 +758,7 @@ describe("SessionManager.open", () => {
     const dir = tempDirs.make("openclaw-session-manager-");
     const storePath = path.join(dir, "sessions.json");
     const sessionId = "sqlite-prompt-release-rebound";
-    const sessionKey = "agent:main:dashboard:sqlite-prompt-release-rebound";
+    const sessionKey = "agent:main:whatsapp:direct:+15551234567";
     const marker = formatSqliteSessionFileMarker({ agentId: "main", sessionId, storePath });
     const scope = { agentId: "main", sessionId, sessionKey, storePath };
     await upsertSessionEntryCore(scope, { sessionFile: marker, sessionId, updatedAt: 10 });
@@ -798,11 +800,31 @@ describe("SessionManager.open", () => {
       "entry was not persisted",
     );
     expect(() => sessionManager.appendModelChange("openai", "gpt-5.5")).toThrow(
-      "entry was not persisted",
+      `sessionKeyHash=${redactIdentifier(sessionKey)}`,
     );
+    expect(() => sessionManager.appendModelChange("openai", "gpt-5.5")).toThrow(
+      `sessionIdHash=${redactIdentifier(sessionId)}`,
+    );
+    expect(() => sessionManager.appendModelChange("openai", "gpt-5.5")).not.toThrow(sessionKey);
+    expect(() => sessionManager.appendModelChange("openai", "gpt-5.5")).not.toThrow(sessionId);
+    let thrown: unknown;
+    try {
+      sessionManager.appendModelChange("openai", "gpt-5.5");
+    } catch (error) {
+      thrown = error;
+    }
+    const operatorFacingReason = formatErrorMessage(thrown);
+    expect(operatorFacingReason).not.toContain(sessionKey);
+    expect(operatorFacingReason).not.toContain(sessionId);
+    expect(operatorFacingReason).not.toContain("replacement-session");
+    expect(operatorFacingReason).not.toContain("\n");
+    expect(operatorFacingReason).not.toContain("\x1b");
     expect(() =>
       sessionManager.appendMessage({ role: "user", content: "late message", timestamp: 1 }),
-    ).toThrow("message was not persisted");
+    ).toThrow(`message was not persisted`);
+    expect(() =>
+      sessionManager.appendMessage({ role: "user", content: "late message", timestamp: 1 }),
+    ).toThrow(`sessionKeyHash=${redactIdentifier(sessionKey)}`);
     expect(sessionManager.getEntries()).toEqual(entriesBeforeRejectedAppends);
     expect(sessionManager.getLeafId()).toBe(leafBeforeRejectedAppends);
     expect(sessionManager.getAppendParentId()).toBe(appendParentBeforeRejectedAppends);

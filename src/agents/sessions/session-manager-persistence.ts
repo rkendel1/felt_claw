@@ -5,6 +5,7 @@ import {
   ensureSessionEntrySync,
   type TranscriptEntryAnchor,
 } from "../../config/sessions/session-accessor.js";
+import { redactIdentifier } from "../../logging/redact-identifier.js";
 import { isIndexedSessionEntry, parseOpaqueLeafEntry } from "./session-manager-codec.js";
 import { SessionManagerCore } from "./session-manager-core.js";
 import type { AppendPersistenceOptions, SessionEntry } from "./session-manager-types.js";
@@ -19,6 +20,26 @@ type PersistRecordResult =
       effectiveParentId: string | null;
     };
 
+const TRANSCRIPT_IDENTITY_FIELDS = ["sessionKey", "expectedSessionId", "actualSessionId"] as const;
+
+function redactTranscriptWriteCause(cause: unknown): unknown {
+  if (!cause || typeof cause !== "object" || Array.isArray(cause)) {
+    return cause;
+  }
+  const displayCause = { ...(cause as Record<string, unknown>) };
+  const redactedCause = { ...displayCause };
+  for (const field of TRANSCRIPT_IDENTITY_FIELDS) {
+    if (typeof redactedCause[field] === "string") {
+      redactedCause[field] = redactIdentifier(redactedCause[field]);
+    }
+  }
+  Object.defineProperty(displayCause, "toJSON", {
+    value: () => redactedCause,
+    enumerable: false,
+  });
+  return displayCause;
+}
+
 function requireTranscriptEventAppend(
   result: ReturnType<typeof appendTranscriptEventSync>,
   message: string,
@@ -27,7 +48,21 @@ function requireTranscriptEventAppend(
     return;
   }
   const cause = result.ok ? { code: "transcript-event-not-appended" as const } : result.error;
-  throw new Error(`${message}: ${cause.code}`, { cause });
+  const displayCause = result.ok ? cause : redactTranscriptWriteCause(cause);
+  throw new Error(`${message}: ${cause.code}`, { cause: displayCause });
+}
+
+function describeTranscriptWriteScope(scope: {
+  agentId?: string;
+  sessionId?: string;
+  sessionKey?: string;
+}): string {
+  // Refusal messages reach operators through compaction; hash identities to preserve correlation without exposing channel peers.
+  return [
+    `sessionKeyHash=${redactIdentifier(scope.sessionKey)}`,
+    `sessionIdHash=${redactIdentifier(scope.sessionId)}`,
+    `agentIdHash=${redactIdentifier(scope.agentId)}`,
+  ].join(" ");
 }
 
 export class SessionManagerPersistence extends SessionManagerCore {
@@ -168,15 +203,19 @@ export class SessionManagerPersistence extends SessionManagerCore {
           updatedAt: Date.now(),
         })
       ) {
-        throw new Error("Session transcript header was not persisted");
+        throw new Error(
+          `Session transcript header was not persisted: ${describeTranscriptWriteScope(scope)}`,
+        );
       }
       const header = this.fileEntries[0];
       if (!header || header.type !== "session") {
-        throw new Error("Session transcript header was not persisted");
+        throw new Error(
+          `Session transcript header was not persisted: ${describeTranscriptWriteScope(scope)}`,
+        );
       }
       requireTranscriptEventAppend(
         appendTranscriptEventSync(scope, header),
-        "Session transcript header was not persisted",
+        `Session transcript header was not persisted: ${describeTranscriptWriteScope(scope)}`,
       );
       this.persistenceHeaderPending = false;
     }
@@ -184,7 +223,7 @@ export class SessionManagerPersistence extends SessionManagerCore {
     if (leafEntry) {
       requireTranscriptEventAppend(
         appendTranscriptEventSync(scope, entry),
-        `Session transcript leaf control was not persisted: ${leafEntry.id}`,
+        `Session transcript leaf control was not persisted: ${leafEntry.id} ${describeTranscriptWriteScope(scope)}`,
       );
       return undefined;
     }
@@ -200,7 +239,7 @@ export class SessionManagerPersistence extends SessionManagerCore {
             ? { appendIntent: options.appendIntent }
             : undefined,
         ),
-        `Session transcript entry was not persisted: ${entry.id}`,
+        `Session transcript entry was not persisted: ${entry.id} ${describeTranscriptWriteScope(scope)}`,
       );
       return undefined;
     }
@@ -216,7 +255,9 @@ export class SessionManagerPersistence extends SessionManagerCore {
     } satisfies Parameters<typeof appendTranscriptMessageSync>[1];
     const result = appendTranscriptMessageSync(scope, appendOptions);
     if (!result) {
-      throw new Error(`Session transcript message was not persisted: ${entry.id}`);
+      throw new Error(
+        `Session transcript message was not persisted: ${entry.id} ${describeTranscriptWriteScope(scope)}`,
+      );
     }
     if (result.messageId !== entry.id) {
       const idempotencyKey =
