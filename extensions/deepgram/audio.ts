@@ -11,8 +11,9 @@ import {
   requireTranscriptionText,
 } from "openclaw/plugin-sdk/provider-http";
 import { asOptionalRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { DEFAULT_DEEPGRAM_AUDIO_BASE_URL } from "./audio-constants.js";
+import { isDeepgramFluxModel, transcribeDeepgramFluxAudio } from "./audio-flux.js";
 
-export const DEFAULT_DEEPGRAM_AUDIO_BASE_URL = "https://api.deepgram.com/v1";
 export const DEFAULT_DEEPGRAM_AUDIO_MODEL = "nova-3";
 
 function resolveModel(model?: string): string {
@@ -48,8 +49,13 @@ function readDeepgramTranscript(payload: Record<string, unknown>): string | unde
 export async function transcribeDeepgramAudio(
   params: AudioTranscriptionRequest,
 ): Promise<AudioTranscriptionResult> {
-  const fetchFn = params.fetchFn ?? fetch;
   const model = resolveModel(params.model);
+  if (isDeepgramFluxModel(model)) {
+    // Flux models are rejected by the prerecorded REST endpoint; they only
+    // speak the /v2/listen WebSocket protocol.
+    return await transcribeDeepgramFluxAudio({ ...params, model });
+  }
+  const fetchFn = params.fetchFn ?? fetch;
   const { baseUrl, allowPrivateNetwork, headers, dispatcherPolicy } =
     resolveProviderHttpRequestConfig({
       baseUrl: params.baseUrl,

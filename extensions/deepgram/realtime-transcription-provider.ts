@@ -14,7 +14,8 @@ import {
   parseBooleanValue as readBoolean,
   parseFiniteNumber as readFiniteNumber,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { DEFAULT_DEEPGRAM_AUDIO_BASE_URL, DEFAULT_DEEPGRAM_AUDIO_MODEL } from "./audio.js";
+import { DEFAULT_DEEPGRAM_AUDIO_BASE_URL } from "./audio-constants.js";
+import { DEFAULT_DEEPGRAM_AUDIO_MODEL } from "./audio.js";
 
 type DeepgramRealtimeTranscriptionEncoding = "linear16" | "mulaw" | "alaw";
 
