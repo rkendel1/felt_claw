@@ -22,15 +22,24 @@ import type { ImageSanitizationLimits } from "./image-sanitization.js";
 import { createLazyExecTool } from "./lazy-exec-tool.js";
 import { createLazyProcessTool } from "./lazy-process-tool.js";
 import type { MemoryWriteProvenanceObserver } from "./memory-write-provenance.js";
+import {
+  createHostWorkspaceDiscoveryOperations,
+  createSandboxDiscoveryOperations,
+} from "./sandbox-discovery-tools.js";
 import type { SandboxContext } from "./sandbox.js";
+import { supportsSandboxFsDiscovery } from "./sandbox/fs-bridge.discovery.js";
 import { buildSandboxFsMounts } from "./sandbox/fs-paths.js";
 import { resolveReadOnlyWorkspaceSkillMounts } from "./sandbox/workspace-mounts.js";
+import { createFindToolDefinition } from "./sessions/tools/find.js";
+import { createGrepToolDefinition } from "./sessions/tools/grep.js";
 import type {
   createEditTool,
   createReadTool as CreateReadTool,
   createWriteTool,
 } from "./sessions/tools/index.js";
+import { createLsToolDefinition } from "./sessions/tools/ls.js";
 import { createReadTool } from "./sessions/tools/read.js";
+import { wrapToolDefinitions } from "./sessions/tools/tool-definition-wrapper.js";
 
 function sandboxReadMounts(
   sandbox: SandboxContext,
@@ -169,6 +178,34 @@ export function createCoreCodingTools(options: CoreCodingToolsOptions): AnyAgent
           instructionDeliveryCache: options.skillInstructionDeliveryCache,
         }),
       );
+    }
+    const discoveryOperations =
+      sandboxFsBridge && supportsSandboxFsDiscovery(sandboxFsBridge)
+        ? createSandboxDiscoveryOperations(sandboxFsBridge)
+        : !sandboxRoot && options.workspaceOnly
+          ? createHostWorkspaceDiscoveryOperations(options.codingRoot)
+          : undefined;
+    if (!sandboxRoot || discoveryOperations) {
+      const discoveryRoot = sandboxRoot ?? options.codingRoot;
+      const discoveryTools = wrapToolDefinitions([
+        createGrepToolDefinition(discoveryRoot, { operations: discoveryOperations?.grep }),
+        createFindToolDefinition(discoveryRoot, { operations: discoveryOperations?.find }),
+        createLsToolDefinition(discoveryRoot, { operations: discoveryOperations?.ls }),
+      ]);
+      for (const tool of discoveryTools) {
+        if (!baseToolNames.has(tool.name)) {
+          continue;
+        }
+        base.push(
+          options.workspaceOnly
+            ? sandboxRoot
+              ? wrapToolWorkspaceRootGuardWithOptions(tool, sandboxRoot, {
+                  containerWorkdir: sandbox.containerWorkdir,
+                })
+              : guardHostWorkspaceTool(tool, options)
+            : tool,
+        );
+      }
     }
     if (!options.readOnly && !sandboxRoot && baseToolNames.has("edit")) {
       const edit = createHostWorkspaceEditTool(options.codingRoot, {

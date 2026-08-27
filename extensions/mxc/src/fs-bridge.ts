@@ -7,10 +7,13 @@ import {
 import {
   createWritableRenameTargetResolver,
   type SandboxBackendHandle,
+} from "openclaw/plugin-sdk/sandbox";
+import {
+  listSandboxDirectoryWithinBounds,
   type SandboxFsBridge,
   type SandboxFsStat,
   type SandboxResolvedPath,
-} from "openclaw/plugin-sdk/sandbox";
+} from "openclaw/plugin-sdk/sandbox-fs";
 import { FsSafeError } from "openclaw/plugin-sdk/security-runtime";
 import {
   resolveMxcReadOnlySkillMounts,
@@ -77,6 +80,16 @@ class MxcFsBridge implements SandboxFsBridge {
       hardlinks: "reject",
       ...(params.maxBytes === undefined ? {} : { maxBytes: params.maxBytes }),
     })) as Buffer;
+  }
+
+  async listDirectory(params: { filePath: string; cwd?: string; signal?: AbortSignal }) {
+    params.signal?.throwIfAborted();
+    const target = this.resolveTarget(params);
+    return await listSandboxDirectoryWithinBounds({
+      source: await fsRoot(target.mount.hostRoot),
+      relativePath: target.mountRelativePath,
+      signal: params.signal,
+    });
   }
 
   async writeFile(params: {
