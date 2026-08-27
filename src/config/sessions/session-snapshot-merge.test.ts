@@ -652,3 +652,62 @@ describe("session snapshot merge", () => {
     expect(merged.mainRestartRecovery?.reservation).toBeUndefined();
   });
 });
+
+describe("pending-reset marker retention", () => {
+  it("keeps the legacy updatedAt=0 marker through bookkeeping patches", () => {
+    const tombstoned: SessionEntry = { sessionId: "session-1", updatedAt: 0 };
+    const next = mergeSessionEntry(tombstoned, { label: "touched", updatedAt: Date.now() });
+    expect(next.updatedAt).toBe(0);
+  });
+
+  it("mints a fresh updatedAt when a patch rotates the session identity", () => {
+    const tombstoned: SessionEntry = { sessionId: "session-1", updatedAt: 0 };
+    const next = mergeSessionEntry(tombstoned, {
+      sessionId: "session-2",
+      updatedAt: Date.now(),
+    });
+    expect(next.updatedAt).toBeGreaterThan(0);
+  });
+
+  it("keeps the legacy updatedAt=0 marker through same-identity snapshot merges", () => {
+    const tombstoned: SessionEntry = { sessionId: "session-1", updatedAt: 0 };
+    const next: SessionEntry = { sessionId: "session-1", updatedAt: Date.now(), label: "touched" };
+    const merged = mergeSessionSnapshotChanges({
+      initial: tombstoned,
+      next,
+      current: { ...tombstoned },
+    });
+    expect(merged.updatedAt).toBe(0);
+    expect(merged.label).toBe("touched");
+  });
+
+  it("mints a fresh updatedAt when a snapshot merge rotates the session identity", () => {
+    const tombstoned: SessionEntry = { sessionId: "session-1", updatedAt: 0 };
+    const next: SessionEntry = { sessionId: "session-2", updatedAt: Date.now() };
+    const merged = mergeSessionSnapshotChanges({
+      initial: tombstoned,
+      next,
+      current: { ...tombstoned },
+    });
+    expect(merged.updatedAt).toBeGreaterThan(0);
+  });
+
+  it("mints a fresh updatedAt when a snapshot merge keeps the session id but rotates the lifecycle revision", () => {
+    const tombstoned: SessionEntry = {
+      sessionId: "session-1",
+      updatedAt: 0,
+      lifecycleRevision: "rev-1",
+    };
+    const next: SessionEntry = {
+      sessionId: "session-1",
+      updatedAt: Date.now(),
+      lifecycleRevision: "rev-2",
+    };
+    const merged = mergeSessionSnapshotChanges({
+      initial: tombstoned,
+      next,
+      current: { ...tombstoned },
+    });
+    expect(merged.updatedAt).toBeGreaterThan(0);
+  });
+});
