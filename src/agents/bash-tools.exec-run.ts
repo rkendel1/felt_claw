@@ -68,10 +68,11 @@ import {
   createBackgroundExecTask,
   finalizeBackgroundExecTask,
 } from "./bash-tools.exec-task-tracking.js";
-import type {
-  ExecToolApprovalReview,
-  ExecToolDefaults,
-  ExecToolDetails,
+import {
+  type ExecToolApprovalReview,
+  type ExecToolDefaults,
+  type ExecToolDetails,
+  resolveExecTurnSourceRoute,
 } from "./bash-tools.exec-types.js";
 import { formatUnavailableWorkdirFailure, resolveExecWorkdir } from "./bash-tools.exec-workdir.js";
 import { clampWithDefault, readEnvInt, truncateMiddle } from "./bash-tools.shared.js";
@@ -474,10 +475,7 @@ export function createExecTool(
             bashElevated: elevatedDefaults,
             approvalReviewerDeviceId: defaults?.approvalReviewerDeviceId,
             nonInteractiveApproval: defaults?.nonInteractiveApproval,
-            turnSourceChannel: defaults?.messageProvider,
-            turnSourceTo: defaults?.currentChannelId,
-            turnSourceAccountId: defaults?.accountId,
-            turnSourceThreadId: defaults?.currentThreadTs,
+            ...resolveExecTurnSourceRoute(defaults),
             agentId,
             security,
             ask,
@@ -535,10 +533,7 @@ export function createExecTool(
             bashElevated: elevatedDefaults,
             approvalReviewerDeviceId: defaults?.approvalReviewerDeviceId,
             nonInteractiveApproval: defaults?.nonInteractiveApproval,
-            turnSourceChannel: defaults?.messageProvider,
-            turnSourceTo: defaults?.currentChannelId,
-            turnSourceAccountId: defaults?.accountId,
-            turnSourceThreadId: defaults?.currentThreadTs,
+            ...resolveExecTurnSourceRoute(defaults),
             turnSourceSenderId: defaults?.senderId,
             config: defaults?.config,
             scopeKey: defaults?.scopeKey,

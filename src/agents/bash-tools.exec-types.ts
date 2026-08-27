@@ -106,6 +106,18 @@ export type ExecToolDefaults = {
   cwd?: string;
 };
 
+/** Projects the turn's delivery route out of the exec defaults. Both host paths
+ *  need the same four fields, and `senderId` is deliberately not part of it: it
+ *  identifies the person, not the route, and only the gateway path gates on it. */
+export function resolveExecTurnSourceRoute(defaults?: ExecToolDefaults) {
+  return {
+    turnSourceChannel: defaults?.messageProvider,
+    turnSourceTo: defaults?.currentChannelId,
+    turnSourceAccountId: defaults?.accountId,
+    turnSourceThreadId: defaults?.currentThreadTs,
+  };
+}
+
 /** Outcome passed to approval follow-up factories after approved async exec. */
 export type ExecApprovalFollowupOutcome = {
   status: "completed" | "failed";
