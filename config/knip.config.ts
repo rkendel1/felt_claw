@@ -407,6 +407,10 @@ const config = {
     // Registry facades retain direct registration/reset compatibility seams used by focused
     // tests; the full-tree scan still audits every named export against those consumers.
     "src/agents/harness/registry.ts": ["exports"],
+    // drainSession is the internal pending-buffer drain primitive: production consumes it
+    // in-module (via drainSessionForPoll and the finished-session snapshot), while focused
+    // process-registry tests import it directly to assert the low-level drain/cap semantics.
+    "src/agents/bash-process-registry.ts": ["exports"],
     // Transitional public failover predicates stay available until their remaining callers
     // migrate in later consolidation PRs; focused tests audit the retained behavior.
     "src/agents/failover/classify.ts": ["exports"],
