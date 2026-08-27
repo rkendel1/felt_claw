@@ -14,6 +14,7 @@ import {
 import { createEmbeddedRunContextRecoveryState } from "./run/context-recovery-state.js";
 import type { PreparedEmbeddedRunInput } from "./run/execution-context.js";
 import type { EmbeddedRunAttemptResult } from "./run/types.js";
+import { createUsageAccumulator } from "./usage-accumulator.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const completionMocks = vi.hoisted(() => ({
@@ -242,6 +243,42 @@ describe("compactEmbeddedRunForRecovery", () => {
       ),
     ).rejects.toThrow("not bound to an active session agent");
     expect(completionMocks.prepareSimpleCompletionModelForAgent).not.toHaveBeenCalled();
+  });
+
+  it("merges compaction result usage into the run-level accumulator", async () => {
+    const compact = vi.fn(async () => ({
+      ok: true as const,
+      compacted: true as const,
+      result: {
+        summary: "compacted",
+        tokensAfter: 80_000,
+        usage: {
+          input: 13_023,
+          output: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 13_023,
+        },
+      },
+    }));
+    const usageAccumulator = createUsageAccumulator();
+
+    await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        usageAccumulator,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-usage",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(usageAccumulator.input).toBe(13_023);
+    expect(usageAccumulator.total).toBe(13_023);
   });
 });
 

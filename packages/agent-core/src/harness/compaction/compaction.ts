@@ -109,7 +109,7 @@ export interface CompactionResult<T = unknown> {
 
 type SummarizationCompletion = {
   summary: string;
-  usage: Usage;
+  usage?: Usage;
 };
 
 function mergeCompactionUsage(left?: Usage, right?: Usage): Usage | undefined {
@@ -1009,14 +1009,6 @@ export async function compact(
         )
       : ok<SummarizationCompletion, CompactionError>({
           summary: preservedPreviousSummary ?? "No prior history.",
-          usage: {
-            input: 0,
-            output: 0,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 0,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
         });
   if (!historyResult.ok) {
     return err(historyResult.error);

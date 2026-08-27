@@ -14,7 +14,7 @@ import {
 } from "../compaction-safety-timeout.js";
 import { resolveContextEngineCapabilities } from "../context-engine-capabilities.js";
 import { log } from "../logger.js";
-import { mergeUsageIntoAccumulator } from "../usage-accumulator.js";
+import { mergeUsageIntoAccumulator, type UsageAccumulator } from "../usage-accumulator.js";
 import type { EmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
 import type { PreparedEmbeddedRunInput } from "./execution-context.js";
 import type { RunEmbeddedAgentParams } from "./params.js";
@@ -68,7 +68,7 @@ export type EmbeddedRunCompactionRecoveryInput = {
   };
   prepareCompactedTranscriptRetry: () => Promise<void>;
   armPostCompactionGuard: () => void;
-  usageAccumulator?: import("../usage-accumulator.js").UsageAccumulator;
+  usageAccumulator?: UsageAccumulator;
 };
 
 /** Preserve one prepared owner snapshot for both timeout and overflow recovery. */
