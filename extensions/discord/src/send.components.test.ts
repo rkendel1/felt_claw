@@ -410,6 +410,27 @@ describe("sendDiscordComponentMessage classic message downgrade", () => {
     ]);
   });
 
+  it("forwards the component file block's attachment name through classic downgrades", async () => {
+    await sendDiscordComponentMessage(
+      "channel:chan-1",
+      {
+        blocks: [
+          { type: "text", text: "report" },
+          { type: "file", file: "attachment://report.pdf" },
+        ],
+      },
+      {
+        cfg: DISCORD_TEST_CFG,
+        token: "t",
+        mediaUrl: "https://example.com/remote-name.pdf",
+      },
+    );
+
+    expect(sendMessageDiscordMock).toHaveBeenCalledTimes(1);
+    const options = readMockCall(sendMessageDiscordMock, 0)[2] as { filename?: string };
+    expect(options.filename).toBe("report.pdf");
+  });
+
   it("forwards first-chunk reply fanout through classic media downgrades", async () => {
     await sendDiscordComponentMessage(
       "channel:chan-1",
