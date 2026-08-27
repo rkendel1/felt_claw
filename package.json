@@ -251,6 +251,7 @@
     "!dist/plugin-sdk/video-generation.d.ts",
     "!dist/plugin-sdk/video-generation-runtime.d.ts",
     "!dist/plugin-sdk/web-content-extractor.d.ts",
+    "!dist/plugin-sdk/webhook-request-release.d.ts",
     "!dist/plugin-sdk/webhook-targets.d.ts",
     "!dist/plugin-sdk/windows-spawn.d.ts",
     "!dist/plugin-sdk/src/agents/test-helpers/**",
