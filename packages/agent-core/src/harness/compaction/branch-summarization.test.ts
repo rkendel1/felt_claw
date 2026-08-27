@@ -206,6 +206,14 @@ src/write.ts
 </modified-files>`,
       readFiles: ["src/read.ts"],
       modifiedFiles: ["src/write.ts"],
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
     });
   });
 
@@ -386,5 +394,45 @@ src/write.ts
     expect(
       Math.ceil((prompt.length + systemPrompt.length) / 4) + (maxOutputTokens ?? 0),
     ).toBeLessThanOrEqual(model.contextWindow);
+  });
+
+  it("carries response.usage on the branch summary result", async () => {
+    const model = createModel(128_000);
+    const usage = {
+      input: 13_023,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      contextUsage: { state: "available" as const, promptTokens: 13_023, totalTokens: 13_023 },
+      totalTokens: 13_023,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    const streamFn = vi.fn<StreamFn>(() => {
+      const stream = createAssistantMessageEventStream();
+      stream.push({
+        type: "done",
+        reason: "stop",
+        message: { ...createResponse(model), usage },
+      });
+      stream.end();
+      return stream;
+    });
+
+    const result = await generateBranchSummary(
+      [createMessageEntry({ role: "user", content: "hello", timestamp: 1 }, 0)],
+      {
+        model,
+        apiKey: "test-key",
+        signal: new AbortController().signal,
+        streamFn,
+      },
+    );
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw result.error;
+    }
+    expect(result.value.usage).toEqual(usage);
+    expect(JSON.stringify(result.value).includes("13023")).toBe(true);
   });
 });

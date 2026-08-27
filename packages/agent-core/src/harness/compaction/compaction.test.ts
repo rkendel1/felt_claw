@@ -908,7 +908,10 @@ describe("generateSummary thinking options", () => {
       streamFn,
     );
 
-    expect(result).toEqual({ ok: true, value: "summary" });
+    expect(result).toEqual({
+      ok: true,
+      value: { summary: "summary", usage: summaryMessage.usage },
+    });
     expect(streamFn).toHaveBeenCalledOnce();
   });
 
@@ -1004,14 +1007,7 @@ describe("split-turn compaction", () => {
           api: model.api,
           provider: model.provider,
           model: model.id,
-          usage: {
-            input: 0,
-            output: 0,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 0,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
+          usage: createUsage(13_023),
           stopReason: "stop",
           timestamp: 1,
         };
@@ -1042,5 +1038,9 @@ describe("split-turn compaction", () => {
     expect(result.ok).toBe(true);
     expect(streamFn).toHaveBeenCalledTimes(2);
     expect(maxActive).toBe(1);
+    if (!result.ok) {
+      throw result.error;
+    }
+    expect(result.value.usage?.totalTokens).toBe(26_046);
   });
 });

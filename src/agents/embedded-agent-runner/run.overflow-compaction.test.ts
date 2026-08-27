@@ -6,14 +6,17 @@ import { buildContextEngineRuntimeSettings } from "../../context-engine/runtime-
 import type { ContextEngine, ContextEngineRuntimeContext } from "../../context-engine/types.js";
 import { createTestAdmittedRunContext } from "../admitted-run-context.test-support.js";
 import type { AgentRuntimeAuthPlan } from "../runtime-plan/types.js";
+import { normalizeUsage } from "../usage.js";
 import {
   compactEmbeddedRunForRecovery,
   createEmbeddedRunCompactionRuntime,
   type EmbeddedRunCompactionRecoveryInput,
 } from "./run/compaction-runtime.js";
+import { readCompactionUsageBridge } from "./run/compaction-usage-bridge.js";
 import { createEmbeddedRunContextRecoveryState } from "./run/context-recovery-state.js";
 import type { PreparedEmbeddedRunInput } from "./run/execution-context.js";
 import type { EmbeddedRunAttemptResult } from "./run/types.js";
+import { createUsageAccumulator } from "./usage-accumulator.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const completionMocks = vi.hoisted(() => ({
@@ -242,6 +245,126 @@ describe("compactEmbeddedRunForRecovery", () => {
       ),
     ).rejects.toThrow("not bound to an active session agent");
     expect(completionMocks.prepareSimpleCompletionModelForAgent).not.toHaveBeenCalled();
+  });
+
+  it("merges compaction result usage into the run-level accumulator", async () => {
+    const compact = vi.fn(async (params: { runtimeContext?: Record<string, unknown> }) => {
+      // Real compaction records its summarization usage on the internal bridge
+      // attached to the run's runtime context; the test simulates that.
+      const bridge = readCompactionUsageBridge(params.runtimeContext);
+      const usage = normalizeUsage({
+        input: 13_023,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 13_023,
+      });
+      if (usage) {
+        bridge?.record(usage);
+      }
+      return {
+        ok: true as const,
+        compacted: true as const,
+        result: { summary: "compacted", tokensAfter: 80_000 },
+      };
+    });
+    const usageAccumulator = createUsageAccumulator();
+
+    await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        usageAccumulator,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-usage",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(usageAccumulator.input).toBe(13_023);
+    expect(usageAccumulator.total).toBe(13_023);
+  });
+
+  it("does not merge usage when compaction reports failure (ok=false)", async () => {
+    const compact = vi.fn(async () => ({
+      ok: false as const,
+      compacted: false as const,
+      failure: { reason: "boom" },
+    }));
+    const usageAccumulator = createUsageAccumulator();
+
+    const result = await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        usageAccumulator,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-not-ok",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(result.result.ok).toBe(false);
+    expect(usageAccumulator.input).toBe(0);
+    expect(usageAccumulator.total).toBe(0);
+  });
+
+  it("does not merge usage when compaction is a no-op (compacted=false)", async () => {
+    const compact = vi.fn(async () => ({
+      ok: true as const,
+      compacted: false as const,
+      result: { summary: "no-op", tokensAfter: 80_000 },
+    }));
+    const usageAccumulator = createUsageAccumulator();
+
+    await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        usageAccumulator,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-noop",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(usageAccumulator.input).toBe(0);
+    expect(usageAccumulator.total).toBe(0);
+  });
+
+  it("does not merge usage when the compaction result carries no usage", async () => {
+    const compact = vi.fn(async () => ({
+      ok: true as const,
+      compacted: true as const,
+      result: { summary: "compacted", tokensAfter: 80_000 },
+    }));
+    const usageAccumulator = createUsageAccumulator();
+
+    await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        usageAccumulator,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-no-usage",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(usageAccumulator.input).toBe(0);
+    expect(usageAccumulator.total).toBe(0);
   });
 });
 

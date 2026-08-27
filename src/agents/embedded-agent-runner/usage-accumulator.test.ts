@@ -1,6 +1,9 @@
 // Usage accumulator tests cover multi-call token aggregation used for billing
 // metadata on embedded run results.
 import { describe, expect, it } from "vitest";
+import type { Model } from "../../llm/types.js";
+import { generateSummary, type StreamFn } from "../runtime/index.js";
+import { normalizeUsage } from "../usage.js";
 import {
   createUsageAccumulator,
   mergeAttemptRunStatsIntoAccumulator,
@@ -158,5 +161,84 @@ describe("usage-accumulator", () => {
         total: 150,
       });
     });
+  });
+
+  it("feeds real generateSummary usage into the run-level accumulator", async () => {
+    const model: Model = {
+      id: "summary-model",
+      name: "Summary Model",
+      api: "test-api",
+      provider: "test-provider",
+      baseUrl: "https://example.test",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 100_000,
+      maxTokens: 8_000,
+    };
+    const usage = {
+      input: 13_023,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      contextUsage: { state: "available" as const, promptTokens: 13_023, totalTokens: 13_023 },
+      totalTokens: 13_023,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    const streamFn: StreamFn = () => {
+      let consumed = false;
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              consumed = true;
+              return { done: true, value: undefined };
+            },
+          };
+        },
+        async result() {
+          // Real provider streams only expose the final assistant message after
+          // the stream has been drained. Reading result() before iteration must
+          // fail so the production path (consumeAgentCoreStream) is exercised —
+          // this guards the "no direct stream.result() reads" invariant.
+          if (!consumed) {
+            throw new Error("stream.result() read before iteration completed");
+          }
+          return {
+            role: "assistant" as const,
+            content: [{ type: "text" as const, text: "summary" }],
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage,
+            stopReason: "stop" as const,
+            timestamp: 1,
+          };
+        },
+      };
+    };
+
+    const result = await generateSummary(
+      [{ role: "user", content: "hello", timestamp: 1 }],
+      model,
+      1_000,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      streamFn,
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw result.error;
+    }
+
+    const acc = createUsageAccumulator();
+    mergeUsageIntoAccumulator(acc, normalizeUsage(result.value.usage));
+    expect(JSON.stringify(result.value).includes("13023")).toBe(true);
+    expect(acc.input).toBe(13_023);
+    expect(acc.total).toBe(13_023);
   });
 });

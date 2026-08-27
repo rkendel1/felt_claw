@@ -103,6 +103,36 @@ export interface CompactionResult<T = unknown> {
   tokensBefore: number;
   /** Optional implementation-specific details stored with the compaction entry. */
   details?: T;
+  /** Provider usage from summarization LLM calls, when those calls ran. */
+  usage?: Usage;
+}
+
+type SummarizationCompletion = {
+  summary: string;
+  usage?: Usage;
+};
+
+function mergeCompactionUsage(left?: Usage, right?: Usage): Usage | undefined {
+  if (!left) {
+    return right;
+  }
+  if (!right) {
+    return left;
+  }
+  return {
+    input: left.input + right.input,
+    output: left.output + right.output,
+    cacheRead: left.cacheRead + right.cacheRead,
+    cacheWrite: left.cacheWrite + right.cacheWrite,
+    totalTokens: left.totalTokens + right.totalTokens,
+    cost: {
+      input: left.cost.input + right.cost.input,
+      output: left.cost.output + right.cost.output,
+      cacheRead: left.cost.cacheRead + right.cost.cacheRead,
+      cacheWrite: left.cost.cacheWrite + right.cost.cacheWrite,
+      total: left.cost.total + right.cost.total,
+    },
+  };
 }
 
 // Persisted summaries replay on every later request, so their owner enforces
@@ -613,7 +643,7 @@ async function runSummarizationCompletion(params: {
   streamFn?: StreamFn;
   runtime?: AgentCoreCompletionRuntimeDeps;
   errorLabel: string;
-}): Promise<Result<string, CompactionError>> {
+}): Promise<Result<SummarizationCompletion, CompactionError>> {
   const context = {
     systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
     messages: [
@@ -655,7 +685,7 @@ async function runSummarizationCompletion(params: {
       new InvalidSummaryOutputError(`${params.errorLabel} failed: model returned no summary text`),
     );
   }
-  return ok(summary);
+  return ok({ summary, usage: response.usage });
 }
 
 /** Generate or update a conversation summary for compaction. */
@@ -671,7 +701,7 @@ export async function generateSummary(
   thinkingLevel?: ThinkingLevel,
   streamFn?: StreamFn,
   runtime?: AgentCoreCompletionRuntimeDeps,
-): Promise<Result<string, CompactionError>> {
+): Promise<Result<SummarizationCompletion, CompactionError>> {
   const maxTokens = Math.min(
     Math.floor(0.8 * reserveTokens),
     model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
@@ -977,12 +1007,15 @@ export async function compact(
           streamFn,
           runtime,
         )
-      : ok<string, CompactionError>(preservedPreviousSummary ?? "No prior history.");
+      : ok<SummarizationCompletion, CompactionError>({
+          summary: preservedPreviousSummary ?? "No prior history.",
+        });
   if (!historyResult.ok) {
     return err(historyResult.error);
   }
 
   let latestContext = "";
+  let turnPrefixUsage: Usage | undefined;
   if (summarizeTurnPrefix) {
     const turnPrefixResult = await generateTurnPrefixSummary(
       turnPrefixMessages,
@@ -998,13 +1031,14 @@ export async function compact(
     if (!turnPrefixResult.ok) {
       return err(turnPrefixResult.error);
     }
-    latestContext = `\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.value}`;
+    latestContext = `\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.value.summary}`;
+    turnPrefixUsage = turnPrefixResult.value.usage;
   }
 
   const { readFiles, modifiedFiles } = computeFileLists(fileOps);
   const fileOperations = formatFileOperations(readFiles, modifiedFiles);
   const preservedHistoryChars = Math.min(
-    historyResult.value.length,
+    historyResult.value.summary.length,
     Math.floor(MAX_COMPACTION_SUMMARY_CHARS / 2),
   );
   const latestContextBudget =
@@ -1014,7 +1048,7 @@ export async function compact(
     preservedHistoryChars;
   latestContext = `${capCompactionSummary(latestContext, latestContextBudget)}${fileOperations}`;
   const summary = capCompactionSummary(
-    `${historyResult.value}${latestContext}`,
+    `${historyResult.value.summary}${latestContext}`,
     MAX_COMPACTION_SUMMARY_CHARS,
     latestContext,
   );
@@ -1024,6 +1058,7 @@ export async function compact(
     firstKeptEntryId,
     tokensBefore,
     details: { readFiles, modifiedFiles } as CompactionDetails,
+    usage: mergeCompactionUsage(historyResult.value.usage, turnPrefixUsage),
   });
 }
 async function generateTurnPrefixSummary(
@@ -1036,7 +1071,7 @@ async function generateTurnPrefixSummary(
   thinkingLevel?: ThinkingLevel,
   streamFn?: StreamFn,
   runtime?: AgentCoreCompletionRuntimeDeps,
-): Promise<Result<string, CompactionError>> {
+): Promise<Result<SummarizationCompletion, CompactionError>> {
   const maxTokens = Math.min(
     Math.floor(0.5 * reserveTokens),
     model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,

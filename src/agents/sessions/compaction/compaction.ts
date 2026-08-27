@@ -76,7 +76,7 @@ export async function generateSummary(
   thinkingLevel?: ThinkingLevel,
   streamFn?: StreamFn,
 ): Promise<string> {
-  return unwrapCompactionResult(
+  const completion = unwrapCompactionResult(
     await generateSummaryCore(
       currentMessages,
       model,
@@ -91,6 +91,7 @@ export async function generateSummary(
       openClawAgentCoreRuntime,
     ),
   );
+  return completion.summary;
 }
 
 /** Runs full compaction through agent-core and returns the compacted conversation result. */

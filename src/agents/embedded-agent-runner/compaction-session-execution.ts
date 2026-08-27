@@ -33,6 +33,7 @@ import { agentSessionAutomaticCompaction } from "../sessions/agent-session-compa
 import { type AgentSession, estimateTokens, SessionManager } from "../sessions/index.js";
 import { getModelRegistryRuntime } from "../sessions/model-registry-runtime.js";
 import { createAgentSessionForEmbeddedRunner } from "../sessions/sdk.js";
+import { normalizeUsage, type UsageLike } from "../usage.js";
 import { resolveCompactionFailureReason } from "./compact-reasons.js";
 import { compactionCheckpointStore, persistCompactionCheckpoint } from "./compaction-checkpoint.js";
 import {
@@ -62,6 +63,7 @@ import type { PreparedCompactionRuntime } from "./prepared-compaction-runtime.js
 import { sanitizeSessionHistory, validateReplayTurns } from "./replay-history.js";
 import { createEmbeddedAgentResourceLoader } from "./resource-loader.js";
 import { wrapStreamFnWithDiagnosticModelCallEvents } from "./run/attempt.model-diagnostic-events.js";
+import { readCompactionUsageBridge } from "./run/compaction-usage-bridge.js";
 import { attemptServerEndpointCompaction } from "./server-endpoint-compaction.js";
 import { applySystemPromptToSession } from "./system-prompt.js";
 import { collectRegisteredToolNames, toSessionToolAllowlist } from "./tool-name-allowlist.js";
@@ -521,6 +523,24 @@ export async function executePreparedCompactionSession(runtime: PreparedCompacti
             firstKeptEntryId: effectiveFirstKeptEntryId,
             onHookMessages: params.onCompactionHookMessages,
           });
+          // Accounting usage is carried through the internal owner-bound bridge
+          // (attached to the run's runtime context), not on the public result.
+          const usageBridge = readCompactionUsageBridge(runtime.params as Record<string, unknown>);
+          if (usageBridge) {
+            if (clientResult?.usage) {
+              const normalized = normalizeUsage(clientResult.usage);
+              if (normalized) {
+                usageBridge.record(normalized);
+              }
+            } else if (serverResult?.usage) {
+              // Pass the full endpoint usage object through the normalizer so
+              // cache-detail fields (cache_read_input_tokens etc.) are kept.
+              const normalized = normalizeUsage(serverResult.usage as UsageLike);
+              if (normalized) {
+                usageBridge.record(normalized);
+              }
+            }
+          }
           return {
             ok: true,
             compacted: true,
