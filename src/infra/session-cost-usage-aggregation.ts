@@ -53,6 +53,10 @@ type UsageCostJsonlCheckpoint = {
   kind: "jsonl";
   parsedOffset: number;
   observedSize: number;
+  // Identity of the scanned file, so this tracks UsageCostTranscriptFile
+  // .contentMtimeMs rather than the session's activity time. A compressed
+  // archive is scanned through a materialized cache file whose mtime is the
+  // only mtime any caller can observe from the recorded path.
   observedMtimeMs: number;
   device: number;
   inode: number;
@@ -157,7 +161,7 @@ export function isUsageCostRollupFresh(params: {
   if (checkpoint.kind === "jsonl") {
     return (
       checkpoint.observedSize === params.file.size &&
-      checkpoint.observedMtimeMs === params.file.mtimeMs &&
+      checkpoint.observedMtimeMs === params.file.contentMtimeMs &&
       checkpoint.device === params.file.device &&
       checkpoint.inode === params.file.inode
     );
@@ -430,7 +434,7 @@ async function scanJsonlUsageRollup(params: {
     kind: "jsonl",
     parsedOffset: processedOffset,
     observedSize: params.file.size,
-    observedMtimeMs: params.file.mtimeMs,
+    observedMtimeMs: params.file.contentMtimeMs,
     device: params.file.device ?? 0,
     inode: params.file.inode ?? 0,
     anchorHash,
