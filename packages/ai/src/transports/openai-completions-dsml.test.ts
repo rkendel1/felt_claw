@@ -267,6 +267,204 @@ describe("openai completions DSML", () => {
     expect(JSON.stringify(events)).not.toContain("DSML");
   });
 
+  it("recovers DeepSeek DSML tool calls emitted with doubled bars", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<｜｜DSML｜｜tool_calls>\n<｜｜DSML｜｜invoke name="session_status">\n<｜｜DSML｜｜parameter name="sessionKey" string="true">current</｜｜DSML｜｜parameter>\n</｜｜DSML｜｜invoke>\n</｜｜DSML｜｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.stopReason).toBe("toolUse");
+    expect(output.content).toEqual([
+      {
+        type: "toolCall",
+        id: expect.stringMatching(/^call_[0-9a-f]{24}$/),
+        name: "session_status",
+        arguments: { sessionKey: "current" },
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("DSML");
+  });
+
+  it("recovers doubled-bar DeepSeek DSML tool calls carrying JSON arguments", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name="read">{"path":"/tmp/doubled.md"}</｜｜DSML｜｜invoke></｜｜DSML｜｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.stopReason).toBe("toolUse");
+    expect(output.content).toEqual([
+      {
+        type: "toolCall",
+        id: expect.stringMatching(/^call_[0-9a-f]{24}$/),
+        name: "read",
+        arguments: { path: "/tmp/doubled.md" },
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("DSML");
+  });
+
+  it("filters doubled-bar DeepSeek DSML error blocks out of visible text", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content: "before <｜｜DSML｜｜tool_use_error>body</｜｜DSML｜｜tool_use_error> after",
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.content).toEqual([
+      {
+        type: "text",
+        text: "before  after",
+      },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("DSML");
+  });
+
+  it("does not half-recover a mixed-width DSML delimiter the scanner cannot detect", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    // `<|｜DSML` is neither of the uniform forms the streaming scanner matches.
+    // The block parser must agree: recovering here would produce a tool call for
+    // markup the scanner never framed as a block.
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<|｜DSML|｜tool_calls><|｜DSML|｜invoke name="read">{"path":"/tmp/mixed.md"}</|｜DSML|｜invoke></|｜DSML|｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.stopReason).toBe("stop");
+    expect(output.content.filter((block) => block.type === "toolCall")).toEqual([]);
+  });
+
+  it("does not dispatch a tool when an invocation close delimiter differs from its open", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    // Doubled-bar wrapper and invoke open, single-bar invoke close. Accepting the
+    // mismatch would let malformed provider text cross into tool execution.
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name="read">{"path":"/tmp/mismatched.md"}</｜DSML｜invoke></｜｜DSML｜｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.content.filter((block) => block.type === "toolCall")).toEqual([]);
+    expect(output.stopReason).toBe("stop");
+  });
+
+  it("keeps scanning the invoke body when a close delimiter does not match its open", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    // Scanner-level invariant. Treating the single-bar close as this invoke's end
+    // would return the scanner to outer mode early, so the following wrapper would
+    // read as a nested open and abort the stream. Staying in the invoke body keeps
+    // the malformed block unterminated instead.
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              '<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name="read">body</｜DSML｜invoke><｜｜DSML｜｜tool_calls>',
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(output.content.filter((block) => block.type === "toolCall")).toEqual([]);
+  });
+
+  it("does not end a filtered DSML block on a foreign close delimiter", async () => {
+    const model = createDeepSeekCompletionsModel();
+    const output = createAssistantOutput(model);
+    const events: CapturedStreamEvent[] = [];
+
+    // Doubled-bar open, single-bar close. Accepting the mismatch ends the filtered
+    // block early and emits the rest of the markup as visible assistant text.
+    await processCompletionsStream(
+      streamChunks([
+        makeCompletionsChunk(
+          {
+            content:
+              "before <｜｜DSML｜｜tool_use_error>body</｜DSML｜tool_use_error> after</｜｜DSML｜｜tool_use_error> tail",
+          },
+          "stop",
+        ),
+      ]),
+      output,
+      model,
+      { push: (event) => events.push(event as CapturedStreamEvent) },
+    );
+
+    expect(JSON.stringify(output.content)).not.toContain("DSML");
+    expect(JSON.stringify(events)).not.toContain("DSML");
+  });
+
   it("rejects an oversized DeepSeek DSML block when the crossing chunk contains its close", async () => {
     const model = createDeepSeekCompletionsModel();
     const output = createAssistantOutput(model);

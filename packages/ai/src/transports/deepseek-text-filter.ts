@@ -4,16 +4,14 @@
  * across streamed chunks.
  */
 const DSML_KINDS = ["tool_use_error", "tool_calls", "tool_call", "function_calls"] as const;
-const DSML_BARS = ["|", "｜"] as const;
+// DeepSeek emits these delimiters singly or doubled (`<｜｜DSML｜｜tool_calls>`);
+// an unmatched form leaks raw tool markup into user-visible text.
+const DSML_DELIMITERS = ["|", "｜", "||", "｜｜"] as const;
 
-const DSML_OPEN_TOKENS = DSML_BARS.flatMap((bar) =>
+const DSML_OPEN_TOKENS = DSML_DELIMITERS.flatMap((bar) =>
   DSML_KINDS.map((kind) => `<${bar}DSML${bar}${kind}>`),
 );
-const DSML_CLOSE_TOKENS = DSML_BARS.flatMap((bar) =>
-  DSML_KINDS.map((kind) => `</${bar}DSML${bar}${kind}>`),
-);
 const MAX_OPEN_TOKEN_LEN = Math.max(...DSML_OPEN_TOKENS.map((token) => token.length));
-const MAX_CLOSE_TOKEN_LEN = Math.max(...DSML_CLOSE_TOKENS.map((token) => token.length));
 
 interface DeepSeekTextFilter {
   /** Push one streamed text chunk and receive any safe visible text segments. */
@@ -25,7 +23,11 @@ interface DeepSeekTextFilter {
 /** Create an incremental text filter that strips DeepSeek DSML tool blocks. */
 export function createDeepSeekTextFilter(): DeepSeekTextFilter {
   let buffer = "";
-  let insideDsml = false;
+  // Close token for the block currently being stripped, derived from the token that
+  // opened it. A bare "inside" flag would let any delimiter or kind close the block,
+  // so a doubled-bar open could end on a single-bar close and leak the remaining
+  // markup into visible text.
+  let pendingCloseToken: string | null = null;
 
   const consume = (final: boolean): string[] => {
     const output: string[] = [];
@@ -36,19 +38,19 @@ export function createDeepSeekTextFilter(): DeepSeekTextFilter {
     };
 
     while (buffer) {
-      if (insideDsml) {
-        const close = findEarliestToken(buffer, DSML_CLOSE_TOKENS);
-        if (close) {
-          buffer = buffer.slice(close.index + close.token.length);
-          insideDsml = false;
+      if (pendingCloseToken) {
+        const closeIndex = buffer.indexOf(pendingCloseToken);
+        if (closeIndex !== -1) {
+          buffer = buffer.slice(closeIndex + pendingCloseToken.length);
+          pendingCloseToken = null;
           continue;
         }
-        // Keep a suffix that could still become a closing tag once the next
-        // streamed chunk arrives; on final flush, drop the unterminated block.
-        const keep = final ? 0 : Math.min(buffer.length, MAX_CLOSE_TOKEN_LEN - 1);
+        // Keep a suffix that could still become this block's closing tag once the
+        // next streamed chunk arrives; on final flush, drop the unterminated block.
+        const keep = final ? 0 : Math.min(buffer.length, pendingCloseToken.length - 1);
         buffer = buffer.slice(buffer.length - keep);
         if (final) {
-          insideDsml = false;
+          pendingCloseToken = null;
         }
         return output;
       }
@@ -57,7 +59,7 @@ export function createDeepSeekTextFilter(): DeepSeekTextFilter {
       if (open) {
         emit(buffer.slice(0, open.index));
         buffer = buffer.slice(open.index + open.token.length);
-        insideDsml = true;
+        pendingCloseToken = open.token.replace("<", "</");
         continue;
       }
 
