@@ -41,6 +41,11 @@ const PREFLIGHT_DEPENDENCY_INPUTS = [
   "npm-shrinkwrap.json",
   "bun.lock",
   "bun.lockb",
+  ".npmrc",
+  ".pnpmfile.cjs",
+  ".pnpmfile.js",
+  ".pnpmfile.mjs",
+  "bunfig.toml",
 ] as const;
 
 type StepFactory = (
@@ -113,6 +118,7 @@ async function resolvePreflightDependencyFingerprint(
   worktreeDir: string,
   manager: string,
   installArgv: readonly string[],
+  installEnv?: NodeJS.ProcessEnv,
 ): Promise<string | null> {
   try {
     const hash = createHash("sha256");
@@ -120,6 +126,13 @@ async function resolvePreflightDependencyFingerprint(
       "manager=" + manager + "\0node=" + process.execPath + "\0" + process.version + "\0",
     );
     hash.update("install=" + installArgv.join("\0") + "\0");
+    for (const [key, value] of Object.entries(installEnv ?? {}).sort(([left], [right]) =>
+      left.localeCompare(right),
+    )) {
+      if (value != null) {
+        hash.update("env=" + key + "\0" + value + "\0");
+      }
+    }
     for (const relativePath of PREFLIGHT_DEPENDENCY_INPUTS) {
       try {
         const contents = await fs.readFile(path.join(worktreeDir, relativePath));
@@ -392,6 +405,7 @@ async function testPreflightCandidates(params: {
         params.worktreeDir,
         manager.manager,
         installArgv,
+        installEnv,
       );
       const dependenciesAlreadyInstalled =
         dependencyFingerprint !== null &&
