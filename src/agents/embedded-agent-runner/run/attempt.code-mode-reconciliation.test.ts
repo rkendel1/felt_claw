@@ -39,8 +39,8 @@ const model: Model = {
   maxTokens: 8_192,
 };
 
-function streamAssistant(content: AssistantMessage["content"]) {
-  const message: AssistantMessage = {
+function buildAssistant(content: AssistantMessage["content"]): AssistantMessage {
+  return {
     role: "assistant",
     content,
     api: model.api,
@@ -57,6 +57,10 @@ function streamAssistant(content: AssistantMessage["content"]) {
     stopReason: content.some((entry) => entry.type === "toolCall") ? "toolUse" : "stop",
     timestamp: Date.now(),
   };
+}
+
+function streamAssistant(content: AssistantMessage["content"]) {
+  const message = buildAssistant(content);
   const stream = createAssistantMessageEventStream();
   queueMicrotask(() => {
     stream.push({
@@ -83,7 +87,7 @@ describe("runEmbeddedAttempt Code Mode reconciliation boundary", () => {
     await cleanupTempPaths(tempPaths);
   });
 
-  it("settles a real partial bridge mutation before exposing only core read", async () => {
+  it("settles a partial bridge mutation, fences its replay, and allows different work", async () => {
     const appliedChanges: string[] = [];
     const read = fakeTool("read", "Inspect current file contents");
     const applyPatch = pluginToolWithExecute("apply_patch", "Apply a patch", async () => {
@@ -102,7 +106,20 @@ describe("runEmbeddedAttempt Code Mode reconciliation boundary", () => {
     ]);
 
     const providerContexts: Context[] = [];
-    let reconciliationAttempt = false;
+    let attemptPhase: "mutation" | "reconciliation" | "continuation" = "mutation";
+    const baseSubscribe = hoisted.subscribeEmbeddedAgentSessionMock.getMockImplementation();
+    if (!baseSubscribe) {
+      throw new Error("missing embedded subscription test implementation");
+    }
+    hoisted.subscribeEmbeddedAgentSessionMock.mockImplementation((params) => {
+      const subscription = baseSubscribe(params);
+      if (attemptPhase === "reconciliation") {
+        subscription.toolMetas.push({ toolName: "read", isError: false });
+        subscription.getCurrentAttemptAssistant = () =>
+          buildAssistant([{ type: "text", text: "first hunk applied" }]);
+      }
+      return subscription;
+    });
     const createSession = () => {
       const session = createDefaultEmbeddedSession();
       const options = hoisted.createAgentSessionMock.mock.calls.at(-1)?.[0] as {
@@ -117,16 +134,35 @@ describe("runEmbeddedAttempt Code Mode reconciliation boundary", () => {
           if (assistantTurn++ > 0) {
             return streamAssistant([{ type: "text", text: "first hunk applied" }]);
           }
-          return streamAssistant([
-            reconciliationAttempt
-              ? { type: "toolCall", id: "observe", name: "read", arguments: { value: "file" } }
-              : {
-                  type: "toolCall",
-                  id: "mutate",
-                  name: "exec",
-                  arguments: { code: "return await apply_patch({});" },
-                },
-          ]);
+          return streamAssistant(
+            attemptPhase === "reconciliation"
+              ? [{ type: "toolCall", id: "observe", name: "read", arguments: { value: "file" } }]
+              : attemptPhase === "continuation"
+                ? [
+                    {
+                      type: "toolCall",
+                      id: "replay",
+                      name: "exec",
+                      arguments: {
+                        code: "// harmless source rewrite\nreturn await apply_patch({});",
+                      },
+                    },
+                    {
+                      type: "toolCall",
+                      id: "continue",
+                      name: "exec",
+                      arguments: { code: "return await write({});" },
+                    },
+                  ]
+                : [
+                    {
+                      type: "toolCall",
+                      id: "mutate",
+                      name: "exec",
+                      arguments: { code: "return await apply_patch({});" },
+                    },
+                  ],
+          );
         },
       });
       session.agent = agent as typeof session.agent;
@@ -160,7 +196,10 @@ describe("runEmbeddedAttempt Code Mode reconciliation boundary", () => {
       },
     });
 
-    expect(firstAttempt.codeModeReconciliationCandidate).toBe(true);
+    expect(firstAttempt.codeModeReconciliationCandidate).toEqual({
+      code: "return await apply_patch({});",
+      mutationKeys: [expect.stringMatching(/^callValue:/)],
+    });
     expect(appliedChanges).toEqual(["first hunk applied"]);
     expect(applyPatch.execute).toHaveBeenCalledOnce();
 
@@ -178,8 +217,8 @@ describe("runEmbeddedAttempt Code Mode reconciliation boundary", () => {
     ).toBe(true);
     expect(recoveryPrompt).toContain("may have partially applied");
 
-    reconciliationAttempt = true;
-    await createContextEngineAttemptRunner({
+    attemptPhase = "reconciliation";
+    const reconciliationAttempt = await createContextEngineAttemptRunner({
       contextEngine: createContextEngineBootstrapAndAssemble(),
       createSession,
       sessionKey: "agent:main:main",
@@ -202,5 +241,42 @@ describe("runEmbeddedAttempt Code Mode reconciliation boundary", () => {
     expect(message.execute).not.toHaveBeenCalled();
     expect(shell.execute).not.toHaveBeenCalled();
     expect(appliedChanges).toEqual(["first hunk applied"]);
+    expect(reconciliationAttempt.toolMetas).toEqual([
+      expect.objectContaining({ toolName: "read", isError: false }),
+    ]);
+
+    let continuationPrompt: string | undefined;
+    expect(
+      activateCodeModeReconciliation({
+        attempt: reconciliationAttempt,
+        hostOwnsToolSurface: true,
+        retryState,
+        activateInternalPrompt: (prompt) => {
+          continuationPrompt = prompt;
+        },
+      }),
+    ).toBe(true);
+    expect(retryState.forceCodeModeReconciliationTools).toBe(false);
+
+    attemptPhase = "continuation";
+    await createContextEngineAttemptRunner({
+      contextEngine: createContextEngineBootstrapAndAssemble(),
+      createSession,
+      sessionKey: "agent:main:main",
+      tempPaths,
+      attemptOverrides: {
+        config: { tools: { codeMode: true } },
+        disableMessageTool: false,
+        disableTools: false,
+        forceCodeModeReconciliationTools: retryState.forceCodeModeReconciliationTools,
+        codeModeReconciliationReplayFence: retryState.codeModeReconciliationReplayFence,
+        model,
+        prompt: continuationPrompt,
+      },
+    });
+
+    expect(providerContexts).toHaveLength(5);
+    expect(write.execute).toHaveBeenCalledOnce();
+    expect(applyPatch.execute).toHaveBeenCalledOnce();
   });
 });

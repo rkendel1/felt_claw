@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { registerRepairableCodeModeFailure } from "../../code-mode-repair-provenance.js";
+import {
+  registerRepairableCodeModeFailure,
+  registerUncertainCodeModeMutations,
+} from "../../code-mode-repair-provenance.js";
 import type { Agent } from "../../runtime/index.js";
 import { installCodeModeOutcomeHook } from "./code-mode-outcome.js";
 
@@ -20,17 +23,19 @@ function createOutcome(
   };
   if (options.noToolStarted) {
     registerRepairableCodeModeFailure(details);
+  } else if (options.bridgeStarted) {
+    registerUncertainCodeModeMutations(details, ["callValue:mutation"]);
   }
   const toolCall = {
     type: "toolCall" as const,
     id: "call-1",
     name: options.toolName ?? "exec",
-    arguments: {},
+    arguments: { code: "return await apply_patch({});" },
   };
   return {
     assistantMessage: { role: "assistant", content: [toolCall], timestamp: 1 },
     toolCall,
-    args: {},
+    args: { code: "return await apply_patch({});" },
     result: {
       content: [{ type: "text", text: JSON.stringify(details) }],
       details,
@@ -79,7 +84,10 @@ describe("Code Mode outcome safety", () => {
     await expect(
       agent.afterToolOutcome?.(createOutcome({ bridgeStarted: true })),
     ).resolves.toMatchObject({ isError: true, terminate: true });
-    expect(onReconciliationCandidate).toHaveBeenCalledOnce();
+    expect(onReconciliationCandidate).toHaveBeenCalledWith({
+      code: "return await apply_patch({});",
+      mutationKeys: ["callValue:mutation"],
+    });
   });
 
   it("cannot grant reconciliation from a wait failure", async () => {
