@@ -69,7 +69,7 @@ import type {
 } from "./message-handler.preflight.types.js";
 import { resolveDiscordPreflightRoute } from "./message-handler.routing-preflight.js";
 import { resolveForwardedMediaList, resolveMediaList } from "./message-media.js";
-import { resolveDiscordMessageText } from "./message-text.js";
+import { resolveDiscordMessageText, resolveDiscordPrimaryContentText } from "./message-text.js";
 import { resolveDiscordSenderIdentity, resolveDiscordWebhookId } from "./sender-identity.js";
 import {
   DISCORD_ATTACHMENT_IDLE_TIMEOUT_MS,
@@ -378,6 +378,7 @@ export async function preflightDiscordMessage(
   const baseText = resolveDiscordMessageText(message, {
     includeForwarded: false,
   });
+  const hasTypedText = Boolean(resolveDiscordPrimaryContentText(message));
 
   recordChannelActivity({
     channel: "discord",
@@ -592,20 +593,22 @@ export async function preflightDiscordMessage(
 
   // Only authorized guild senders should reach the expensive transcription path.
   const { resolveDiscordPreflightAudioMentionContext } = await loadPreflightAudioRuntime();
-  const { hasTypedText, transcript: preflightTranscript } =
-    await resolveDiscordPreflightAudioMentionContext({
-      message,
-      isDirectMessage,
-      shouldRequireMention,
-      mentionRegexes,
-      cfg: params.cfg,
-      abortSignal: params.abortSignal,
-    });
+  const { transcript: preflightTranscript } = await resolveDiscordPreflightAudioMentionContext({
+    message,
+    hasTypedText,
+    isDirectMessage,
+    shouldRequireMention,
+    mentionRegexes,
+    cfg: params.cfg,
+    abortSignal: params.abortSignal,
+  });
   if (isPreflightAborted(params.abortSignal)) {
     return null;
   }
 
-  const mentionText = hasTypedText ? baseText : "";
+  // Mention matching uses the selected sanitized text. The primary-content
+  // flag only controls whether audio needs preflight transcription.
+  const mentionText = baseText;
   const { implicitMentionKinds, wasMentioned } = resolveDiscordMentionState({
     authorIsBot: Boolean(author.bot),
     botId,
