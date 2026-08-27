@@ -1,7 +1,8 @@
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { createTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { loadTranscriptEvents, replaceSessionEntry } from "../config/sessions/session-accessor.js";
+import { closeOpenClawAgentDatabasesForTest } from "../state/openclaw-agent-db.js";
 import { commitBackgroundResultToSession } from "./background-session-result.js";
 import {
   beginSessionWorkAdmission,
@@ -10,7 +11,12 @@ import {
 import { onSessionTranscriptUpdate } from "./transcript-events.js";
 
 describe("commitBackgroundResultToSession", () => {
-  const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+  const tempDirs = createTempDirTracker();
+
+  afterEach(() => {
+    closeOpenClawAgentDatabasesForTest();
+    tempDirs.cleanup();
+  });
 
   async function createTarget() {
     const dir = tempDirs.make("openclaw-background-result-");
@@ -23,6 +29,7 @@ describe("commitBackgroundResultToSession", () => {
     );
     return {
       config: { session: { store: storePath } },
+      lifecycleRevision: "source-revision",
       sessionId,
       sessionKey,
       storePath,
@@ -128,5 +135,92 @@ describe("commitBackgroundResultToSession", () => {
         config: target.config,
       }),
     ).resolves.toMatchObject({ ok: false, reason: expect.stringContaining("archived") });
+  });
+
+  it.each([
+    {
+      name: "session-id replacement",
+      replacementSessionId: "replacement-session",
+      replacementLifecycleRevision: "replacement-revision",
+    },
+    {
+      name: "lifecycle-revision replacement",
+      replacementSessionId: "source-session",
+      replacementLifecycleRevision: "replacement-revision",
+    },
+  ])("refuses a result captured before $name", async (replacement) => {
+    const target = await createTarget();
+    await replaceSessionEntry(
+      { agentId: "main", sessionKey: target.sessionKey, storePath: target.storePath },
+      {
+        sessionId: replacement.replacementSessionId,
+        lifecycleRevision: replacement.replacementLifecycleRevision,
+        updatedAt: 2,
+      },
+    );
+
+    await expect(
+      commitBackgroundResultToSession({
+        agentId: "main",
+        sessionKey: target.sessionKey,
+        expectedGeneration: {
+          sessionId: target.sessionId,
+          lifecycleRevision: target.lifecycleRevision,
+        },
+        text: "Do not append this stale cron result.",
+        idempotencyKey: "cron-current-completion:cron:job-stale:3000",
+        provenance: { kind: "cron", jobId: "job-stale", runId: "cron:job-stale:3000" },
+        config: target.config,
+      }),
+    ).resolves.toMatchObject({ ok: false, reason: expect.stringContaining("session rebound") });
+
+    await expect(
+      loadTranscriptEvents({
+        agentId: "main",
+        sessionId: replacement.replacementSessionId,
+        sessionKey: target.sessionKey,
+        storePath: target.storePath,
+      }),
+    ).resolves.toEqual([]);
+  });
+
+  it("treats a missing legacy lifecycle revision as exact generation state", async () => {
+    const target = await createTarget();
+    await replaceSessionEntry(
+      { agentId: "main", sessionKey: target.sessionKey, storePath: target.storePath },
+      { sessionId: target.sessionId, updatedAt: 2 },
+    );
+
+    await expect(
+      commitBackgroundResultToSession({
+        agentId: "main",
+        sessionKey: target.sessionKey,
+        expectedGeneration: { sessionId: target.sessionId, lifecycleRevision: undefined },
+        text: "This still belongs to the revision-less legacy session.",
+        idempotencyKey: "cron-current-completion:cron:job-legacy:4000",
+        provenance: { kind: "cron", jobId: "job-legacy", runId: "cron:job-legacy:4000" },
+        config: target.config,
+      }),
+    ).resolves.toMatchObject({ ok: true });
+
+    await replaceSessionEntry(
+      { agentId: "main", sessionKey: target.sessionKey, storePath: target.storePath },
+      {
+        sessionId: target.sessionId,
+        lifecycleRevision: "materialized-revision",
+        updatedAt: 3,
+      },
+    );
+    await expect(
+      commitBackgroundResultToSession({
+        agentId: "main",
+        sessionKey: target.sessionKey,
+        expectedGeneration: { sessionId: target.sessionId, lifecycleRevision: undefined },
+        text: "Do not append after the legacy generation changes.",
+        idempotencyKey: "cron-current-completion:cron:job-legacy:5000",
+        provenance: { kind: "cron", jobId: "job-legacy", runId: "cron:job-legacy:5000" },
+        config: target.config,
+      }),
+    ).resolves.toMatchObject({ ok: false, reason: expect.stringContaining("session rebound") });
   });
 });

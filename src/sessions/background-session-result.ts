@@ -35,6 +35,8 @@ type BackgroundSessionResultProvenance = {
 export async function commitBackgroundResultToSession(params: {
   agentId: string;
   sessionKey: string;
+  /** Pins output to the conversation generation that admitted the background run. */
+  expectedGeneration?: { sessionId: string; lifecycleRevision: string | undefined };
   text: string;
   idempotencyKey: string;
   provenance: BackgroundSessionResultProvenance;
@@ -51,17 +53,26 @@ export async function commitBackgroundResultToSession(params: {
   const storePath = resolveSessionStorePathCore(params.config.session?.store, {
     agentId: params.agentId,
   });
-  const initial = loadSessionEntryReadOnly({
-    agentId: params.agentId,
-    sessionKey,
-    storePath,
-    readConsistency: "latest",
-  });
-  const expectedSessionId = normalizeOptionalString(initial?.sessionId);
+  const pinnedGeneration = params.expectedGeneration;
+  const pinnedSessionId = normalizeOptionalString(pinnedGeneration?.sessionId);
+  if (pinnedGeneration && !pinnedSessionId) {
+    return { ok: false, reason: "background session result has an invalid expected generation" };
+  }
+  const initial = pinnedGeneration
+    ? undefined
+    : loadSessionEntryReadOnly({
+        agentId: params.agentId,
+        sessionKey,
+        storePath,
+        readConsistency: "latest",
+      });
+  const expectedSessionId = pinnedSessionId ?? normalizeOptionalString(initial?.sessionId);
   if (!expectedSessionId) {
     return { ok: false, reason: `unknown sessionKey: ${sessionKey}` };
   }
-  const expectedLifecycleRevision = normalizeOptionalString(initial?.lifecycleRevision);
+  const expectedLifecycleRevision = pinnedGeneration
+    ? normalizeOptionalString(pinnedGeneration.lifecycleRevision)
+    : normalizeOptionalString(initial?.lifecycleRevision);
   const identities = [sessionKey, expectedSessionId];
 
   return await runExclusiveSessionLifecycleMutation({
@@ -80,8 +91,7 @@ export async function commitBackgroundResultToSession(params: {
       });
       if (
         current?.sessionId !== expectedSessionId ||
-        (expectedLifecycleRevision !== undefined &&
-          current.lifecycleRevision !== expectedLifecycleRevision)
+        normalizeOptionalString(current.lifecycleRevision) !== expectedLifecycleRevision
       ) {
         return { ok: false, reason: `session rebound for sessionKey: ${sessionKey}` };
       }

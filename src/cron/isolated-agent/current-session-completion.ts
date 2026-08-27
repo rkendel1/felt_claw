@@ -24,6 +24,14 @@ export async function commitCurrentSessionCronCompletion(
   if (!sourceSessionKey) {
     return { ok: false, reason: "current cron delivery is missing its source session binding" };
   }
+  const sourceSessionId = normalizeOptionalString(params.sourceSessionGeneration?.sessionId);
+  if (!sourceSessionId) {
+    return { ok: false, reason: "current cron delivery is missing its source session generation" };
+  }
+  const sourceSessionGeneration = {
+    sessionId: sourceSessionId,
+    lifecycleRevision: normalizeOptionalString(params.sourceSessionGeneration?.lifecycleRevision),
+  };
   const completionText =
     resolveDirectCronTranscriptMirrorText(
       projectOutboundPayloadPlanForMirror(
@@ -37,6 +45,7 @@ export async function commitCurrentSessionCronCompletion(
   const committed = await commitBackgroundResultToSession({
     agentId: params.agentId,
     sessionKey: sourceSessionKey,
+    expectedGeneration: sourceSessionGeneration,
     text: completionText,
     idempotencyKey: `cron-current-completion:${runId}`,
     provenance: { kind: "cron", jobId: params.job.id, runId },

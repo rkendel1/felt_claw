@@ -21,6 +21,7 @@ import { formatSqliteSessionFileMarker } from "../config/sessions/legacy-sqlite-
 import {
   loadTranscriptEvents,
   persistSessionTranscriptTurn,
+  replaceSessionEntry,
 } from "../config/sessions/session-accessor.js";
 import { appendAssistantMessageToSessionTranscript } from "../config/sessions/transcript.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
@@ -966,7 +967,7 @@ describe("session.message websocket events", () => {
     }
   });
 
-  test("publishes a background completion live and restores it from WebChat history", async () => {
+  test("publishes a current completion live and fences a reset replacement", async () => {
     const storePath = await createSessionStoreFile();
     const sessionId = "sess-current-cron-completion";
     const sessionKey = "agent:main:webchat:direct:cron-owner";
@@ -999,7 +1000,7 @@ describe("session.message websocket events", () => {
       await rpcReq(webWs, "sessions.messages.subscribe", { key: sessionKey });
 
       const liveEventPromise = waitForSessionMessageEvent(webWs, sessionKey);
-      const dispatched = await dispatchCronDelivery({
+      const deliveryParams = {
         cfg: { session: { store: storePath } },
         cfgWithAgentDefaults: { session: { store: storePath } },
         deps: {},
@@ -1019,6 +1020,10 @@ describe("session.message websocket events", () => {
         agentId: "main",
         agentSessionKey: "cron:job-webchat",
         sourceSessionKey: sessionKey,
+        sourceSessionGeneration: {
+          sessionId,
+          lifecycleRevision: "current-cron-revision",
+        },
         runSessionKey: "cron:job-webchat:run:3000",
         sessionId: "detached-cron-session",
         lifecycleRevision: "detached-cron-revision",
@@ -1054,7 +1059,8 @@ describe("session.message websocket events", () => {
           sessionId: "detached-cron-session",
           sessionKey: "cron:job-webchat:run:3000",
         }),
-      });
+      } satisfies Parameters<typeof dispatchCronDelivery>[0];
+      const dispatched = await dispatchCronDelivery(deliveryParams);
       expect(dispatched).toMatchObject({ delivered: true, deliveryAttempted: true });
 
       const liveEvent = await liveEventPromise;
@@ -1108,6 +1114,51 @@ describe("session.message websocket events", () => {
             runId: "cron:job-webchat:3000",
           },
           role: "assistant",
+        }),
+      );
+
+      const replacementSessionId = "sess-current-cron-replacement";
+      const staleText = "This stale completion must not enter the replacement conversation.";
+      await replaceSessionEntry(
+        { agentId: "main", sessionKey, storePath },
+        {
+          sessionId: replacementSessionId,
+          lifecycleRevision: "replacement-cron-revision",
+          updatedAt: 4_000,
+        },
+      );
+      const staleDelivery = await dispatchCronDelivery({
+        ...deliveryParams,
+        deliveryPayloads: [{ text: staleText }],
+        synthesizedText: staleText,
+        summary: staleText,
+        outputText: staleText,
+        runStartedAt: 4_000,
+        runEndedAt: 4_001,
+      });
+      expect(staleDelivery).toMatchObject({
+        delivered: false,
+        deliveryAttempted: true,
+        deliveryError: expect.stringContaining("session rebound"),
+      });
+      const replacementHistory = await rpcReq<{ messages?: unknown[] }>(
+        reconnectedWebWs,
+        "chat.history",
+        { sessionKey },
+      );
+      expect(replacementHistory.ok).toBe(true);
+      const stalePresentInHistory = JSON.stringify(
+        replacementHistory.payload?.messages ?? [],
+      ).includes(staleText);
+      expect(stalePresentInHistory).toBe(false);
+      console.info(
+        "[behavior-evidence] current-cron-source-generation-fence",
+        JSON.stringify({
+          capturedSessionId: sessionId,
+          replacementSessionId,
+          deliveryAttempted: staleDelivery.deliveryAttempted,
+          delivered: staleDelivery.delivered,
+          stalePresentInHistory,
         }),
       );
     } finally {

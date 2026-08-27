@@ -10,6 +10,11 @@ import type { RunCronAgentTurnResult } from "./run.types.js";
 
 export type SuccessfulCronDeliveryTarget = Extract<DeliveryTargetResolution, { ok: true }>;
 
+export type CronSourceSessionGeneration = {
+  sessionId: string;
+  lifecycleRevision: string | undefined;
+};
+
 export type DispatchCronDeliveryParams = {
   cfg: OpenClawConfig;
   cfgWithAgentDefaults: OpenClawConfig;
@@ -18,6 +23,7 @@ export type DispatchCronDeliveryParams = {
   agentId: string;
   agentSessionKey: string;
   sourceSessionKey?: string;
+  sourceSessionGeneration?: CronSourceSessionGeneration;
   runSessionKey: string;
   sessionId: string;
   lifecycleRevision: string;
