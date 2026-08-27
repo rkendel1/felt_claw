@@ -2477,6 +2477,69 @@ describe("session cost usage", () => {
     });
   });
 
+  it("keeps a compressed archive fresh across discovery and per-session cache reads", async () => {
+    // Regression: the two usage refresh paths recorded different checkpoint
+    // mtimes for one compressed archive, so each marked the other's rollup row
+    // stale. `usage.cost` refreshes from discovery and records the archive's
+    // mtime; `sessions.usage` refreshes per session and re-stats the recorded
+    // path, which for a compressed archive is a materialized cache file whose
+    // mtime is the materialization time. The Control UI calls both on every
+    // load, so the usage view sat on "Usage cache is rebuilding" indefinitely.
+    const root = await makeSessionCostRoot("archive-cross-path-freshness");
+    const sessionsDir = path.join(root, "agents", "main", "sessions");
+    await fs.mkdir(sessionsDir, { recursive: true });
+    const encoded = encodeSessionArchiveContent(
+      transcriptText("sess-cross-path", {
+        type: "message",
+        timestamp: "2026-02-12T10:00:00.000Z",
+        message: {
+          role: "assistant",
+          usage: { input: 6, output: 4, totalTokens: 10, cost: { total: 0.01 } },
+        },
+      }),
+    );
+    if (!encoded.suffix) {
+      return;
+    }
+    const archivePath = path.join(
+      sessionsDir,
+      `sess-cross-path.jsonl.deleted.2026-02-12T11-00-00.000Z${encoded.suffix}`,
+    );
+    await fs.writeFile(archivePath, encoded.bytes);
+    // Backdate the archive so its own mtime cannot coincide with the mtime of
+    // the materialized cache file written during this test run. Without this the
+    // two paths can agree by accident and the regression stays invisible.
+    const archivedAt = new Date("2026-02-12T11:00:00.000Z");
+    await fs.utimes(archivePath, archivedAt, archivedAt);
+
+    await withStateDir(root, async () => {
+      // Discovery hands the materialized cache path forward as the session file,
+      // which is what the per-session caller re-stats.
+      const discovered = await discoverAllSessions({ includeFirstUserMessage: false });
+      const session = requireValue(
+        discovered.find((entry) => entry.sessionFile.includes("session-archive-read-cache")),
+        "expected the compressed archive to be discovered",
+      );
+      expect(session.mtime).toBe(archivedAt.getTime());
+
+      // Alternate the two refresh paths the way the dashboard does. Before the
+      // fix the second round reported the archive stale again, and it never
+      // converged no matter how many rounds ran.
+      for (let round = 0; round < 3; round += 1) {
+        await loadCostUsageSummary({});
+
+        const { cacheStatus } = await loadSessionCostSummariesFromCache({
+          sessions: [{ sessionId: session.sessionId, sessionFile: session.sessionFile }],
+        });
+
+        expect(cacheStatus.staleFiles).toBe(0);
+        expect(cacheStatus.pendingFiles).toBe(0);
+        expect(cacheStatus.cachedFiles).toBe(1);
+        expect(cacheStatus.status).toBe("fresh");
+      }
+    });
+  });
+
   it("uses the candidate session directory for archived fallback lookups", async () => {
     const root = await makeSessionCostRoot("session-custom-archive");
     const customSessionsDir = path.join(root, "custom-store", "sessions");

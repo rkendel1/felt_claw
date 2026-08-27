@@ -42,7 +42,19 @@ export type UsageCostTranscriptFile = {
   filePath: string;
   kind: "jsonl" | "sqlite";
   size: number;
+  /**
+   * Session activity time, used for range filtering and dashboard ordering. A
+   * compressed archive reports the archive's own mtime here so an archived
+   * session keeps the date it was actually active.
+   */
   mtimeMs: number;
+  /**
+   * Identity time of `filePath` itself, used only for cache freshness. The two
+   * differ for a compressed archive, whose `filePath` is a materialized cache
+   * file: every caller that re-stats `filePath` observes the materialization
+   * time, so the durable rollup checkpoint has to record that same value.
+   */
+  contentMtimeMs: number;
   sessionId?: string;
   device?: number;
   inode?: number;
@@ -102,6 +114,7 @@ async function listUsageCountedTranscriptFileStats(
             kind: "jsonl",
             size: materializedStats.size,
             mtimeMs: stats.mtimeMs,
+            contentMtimeMs: materializedStats.mtimeMs,
             device: materializedStats.dev,
             inode: materializedStats.ino,
           };
@@ -117,6 +130,7 @@ async function listUsageCountedTranscriptFileStats(
         kind: "jsonl",
         size: stats.size,
         mtimeMs: stats.mtimeMs,
+        contentMtimeMs: stats.mtimeMs,
         device: stats.dev,
         inode: stats.ino,
       };
@@ -159,6 +173,7 @@ function listUsageCountedSqliteTranscriptStats(
       filePath: formatCanonicalUsageCostSqliteMarker(marker),
       kind: "sqlite",
       mtimeMs,
+      contentMtimeMs: mtimeMs,
       sessionId: marker.sessionId,
       size: stats.sizeBytes,
       eventCount: stats.eventCount,
@@ -203,6 +218,7 @@ export async function resolveUsageCostTranscriptFile(
       filePath: formatCanonicalUsageCostSqliteMarker(marker),
       kind: "sqlite",
       mtimeMs: stats.lastMutationAtMs ?? 0,
+      contentMtimeMs: stats.lastMutationAtMs ?? 0,
       sessionId: marker.sessionId,
       size: stats.sizeBytes,
       eventCount: stats.eventCount,
@@ -219,6 +235,7 @@ export async function resolveUsageCostTranscriptFile(
         kind: "jsonl",
         size: materializedStats.size,
         mtimeMs: archiveStats.mtimeMs,
+        contentMtimeMs: materializedStats.mtimeMs,
         device: materializedStats.dev,
         inode: materializedStats.ino,
       };
@@ -233,6 +250,7 @@ export async function resolveUsageCostTranscriptFile(
         kind: "jsonl",
         size: stats.size,
         mtimeMs: stats.mtimeMs,
+        contentMtimeMs: stats.mtimeMs,
         device: stats.dev,
         inode: stats.ino,
       }
