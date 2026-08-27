@@ -23,6 +23,14 @@ const DISCORD_USER_NAME_KIND = "username" satisfies ChannelIngressIdentifierKind
 
 export type DiscordDmPolicy = "open" | "pairing" | "allowlist" | "disabled";
 
+type DiscordIngressSender = {
+  id: string;
+  name?: string;
+  tag?: string;
+  isPluralKit?: boolean;
+  authorKind?: "user" | "bot";
+};
+
 function normalizeDiscordIdEntry(entry: string): string | null {
   const text = entry.trim();
   if (!text) {
@@ -64,6 +72,15 @@ function normalizeDiscordNameSubject(value: string): string | null {
 }
 
 const discordIngressIdentity = defineStableChannelIngressIdentity({
+  resolveParticipant: (subject) => {
+    const kind = subject.aliases?.participantKind;
+    const id = subject.stableId;
+    return typeof id === "string" &&
+      id &&
+      (kind === "user" || kind === "bot" || kind === "pluralkit-member")
+      ? { domain: kind === "pluralkit-member" ? "pluralkit" : "discord", idKind: kind, id }
+      : undefined;
+  },
   key: "discordUserId",
   kind: DISCORD_USER_ID_KIND,
   // Discord binds author/user.id on events delivered over the authenticated bot-token session.
@@ -86,17 +103,15 @@ const discordIngressIdentity = defineStableChannelIngressIdentity({
   })),
 });
 
-function createDiscordDmIngressSubject(sender: {
-  id: string;
-  name?: string;
-  tag?: string;
-  isPluralKit?: boolean;
-}): ChannelIngressIdentitySubjectInput {
+function createDiscordDmIngressSubject(
+  sender: DiscordIngressSender,
+): ChannelIngressIdentitySubjectInput {
   return {
     stableId: sender.id,
     aliases: {
       discordUserName: sender.name,
       discordUserTag: sender.tag,
+      participantKind: sender.isPluralKit ? "pluralkit-member" : sender.authorKind,
     },
     // PluralKit replaces Discord's Gateway author id with a member id returned by
     // its API. The lookup is trusted input, but Discord did not bind that exact id.
@@ -186,7 +201,7 @@ export async function resolveDiscordDmCommandAccess(params: {
   accountId: string;
   dmPolicy: DiscordDmPolicy;
   configuredAllowFrom: string[];
-  sender: { id: string; name?: string; tag?: string; isPluralKit?: boolean };
+  sender: DiscordIngressSender;
   allowNameMatching: boolean;
   cfg?: OpenClawConfig;
   token?: string;
@@ -238,7 +253,7 @@ export async function resolveDiscordDmCommandAccess(params: {
 
 export async function resolveDiscordTextCommandAccess(params: {
   accountId: string;
-  sender: { id: string; name?: string; tag?: string; isPluralKit?: boolean };
+  sender: DiscordIngressSender;
   ownerAllowFrom?: string[];
   memberAccessConfigured: boolean;
   memberAllowed: boolean;
