@@ -69,6 +69,10 @@ const DISCORD_GATEWAY_PAYLOAD_LIMIT_BYTES = 4096;
 // bounding ws's 100 MiB default before an inbound payload reaches JSON parsing.
 export const DISCORD_GATEWAY_WS_CLIENT_OPTIONS = Object.freeze({
   maxPayload: 16 * 1024 * 1024,
+  // Bound the CONNECTING state on every construction path: a handshake that
+  // never completes emits no open/close/error and nothing else is armed until
+  // HELLO; ws turns this into error+close, which the close handler recovers.
+  handshakeTimeout: 30_000,
 }) satisfies ws.ClientOptions;
 const INVALID_SESSION_MIN_DELAY_MS = 1_000;
 const INVALID_SESSION_JITTER_MS = 4_000;

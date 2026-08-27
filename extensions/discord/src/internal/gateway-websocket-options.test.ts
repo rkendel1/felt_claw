@@ -27,7 +27,7 @@ describe("GatewayPlugin websocket options", () => {
     ({ GatewayPlugin } = await import("./gateway.js"));
   });
 
-  it("bounds inbound gateway websocket payloads", () => {
+  it("bounds inbound gateway websocket payloads and the opening handshake", () => {
     const gateway = new GatewayPlugin({
       autoInteractions: false,
       url: "wss://gateway.example.test",
@@ -38,7 +38,10 @@ describe("GatewayPlugin websocket options", () => {
     expect(webSocketCtorCalls).toHaveLength(1);
     expect(webSocketCtorCalls[0]).toEqual({
       url: "wss://gateway.example.test/?v=10&encoding=json",
-      options: { maxPayload: 16 * 1024 * 1024 },
+      // handshakeTimeout bounds the CONNECTING state on every construction
+      // path (#122950); ws turns a stuck handshake into error+close, which
+      // the close handler recovers with a scheduled reconnect.
+      options: { maxPayload: 16 * 1024 * 1024, handshakeTimeout: 30_000 },
     });
   });
 });

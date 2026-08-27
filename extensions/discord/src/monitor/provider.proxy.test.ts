@@ -147,7 +147,9 @@ const {
 
 // Unit test: don't import the real gateway just to check the prototype chain.
 vi.mock("../internal/gateway.js", () => ({
-  DISCORD_GATEWAY_WS_CLIENT_OPTIONS: { maxPayload: 16 * 1024 * 1024 },
+  // Mirrors the real shared options: handshakeTimeout now rides in the base
+  // options instead of a factory-local override.
+  DISCORD_GATEWAY_WS_CLIENT_OPTIONS: { maxPayload: 16 * 1024 * 1024, handshakeTimeout: 30_000 },
   GatewayIntents,
   GatewayPlugin,
 }));
