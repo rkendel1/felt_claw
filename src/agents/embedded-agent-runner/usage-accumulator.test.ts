@@ -185,27 +185,33 @@ describe("usage-accumulator", () => {
       totalTokens: 13_023,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     };
-    const streamFn: StreamFn = () => ({
-      [Symbol.asyncIterator]() {
-        return {
-          async next() {
-            return { done: true as const, value: undefined };
-          },
-        };
-      },
-      async result() {
-        return {
-          role: "assistant" as const,
-          content: [{ type: "text" as const, text: "summary" }],
-          api: model.api,
-          provider: model.provider,
-          model: model.id,
-          usage,
-          stopReason: "stop" as const,
-          timestamp: 1,
-        };
-      },
-    });
+    const streamFn: StreamFn = () => {
+      let consumed = false;
+      return {
+        async *[Symbol.asyncIterator]() {
+          consumed = true;
+        },
+        async result() {
+          // Real provider streams only expose the final assistant message after
+          // the stream has been drained. Reading result() before iteration must
+          // fail so the production path (consumeAgentCoreStream) is exercised —
+          // this guards the "no direct stream.result() reads" invariant.
+          if (!consumed) {
+            throw new Error("stream.result() read before iteration completed");
+          }
+          return {
+            role: "assistant" as const,
+            content: [{ type: "text" as const, text: "summary" }],
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage,
+            stopReason: "stop" as const,
+            timestamp: 1,
+          };
+        },
+      };
+    };
 
     const result = await generateSummary(
       [{ role: "user", content: "hello", timestamp: 1 }],

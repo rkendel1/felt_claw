@@ -280,6 +280,89 @@ describe("compactEmbeddedRunForRecovery", () => {
     expect(usageAccumulator.input).toBe(13_023);
     expect(usageAccumulator.total).toBe(13_023);
   });
+
+  it("does not merge usage when compaction reports failure (ok=false)", async () => {
+    const compact = vi.fn(async () => ({
+      ok: false as const,
+      compacted: false as const,
+      failure: { reason: "boom" },
+    }));
+    const usageAccumulator = createUsageAccumulator();
+
+    const result = await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        usageAccumulator,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-not-ok",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(result.result.ok).toBe(false);
+    expect(usageAccumulator.input).toBe(0);
+    expect(usageAccumulator.total).toBe(0);
+  });
+
+  it("does not merge usage when compaction is a no-op (compacted=false)", async () => {
+    const compact = vi.fn(async () => ({
+      ok: true as const,
+      compacted: false as const,
+      result: {
+        summary: "no-op",
+        tokensAfter: 80_000,
+        usage: { input: 9_999, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 9_999 },
+      },
+    }));
+    const usageAccumulator = createUsageAccumulator();
+
+    await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        usageAccumulator,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-noop",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(usageAccumulator.input).toBe(0);
+    expect(usageAccumulator.total).toBe(0);
+  });
+
+  it("does not merge usage when the compaction result carries no usage", async () => {
+    const compact = vi.fn(async () => ({
+      ok: true as const,
+      compacted: true as const,
+      result: { summary: "compacted", tokensAfter: 80_000 },
+    }));
+    const usageAccumulator = createUsageAccumulator();
+
+    await compactEmbeddedRunForRecovery(
+      makeRecoveryInput({
+        contextEngine: makeContextEngine(compact),
+        usageAccumulator,
+      }),
+      {
+        tokenBudget: 200_000,
+        trigger: "overflow",
+        diagId: "diag-no-usage",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    );
+
+    expect(usageAccumulator.input).toBe(0);
+    expect(usageAccumulator.total).toBe(0);
+  });
 });
 
 describe("createEmbeddedRunCompactionRuntime", () => {
