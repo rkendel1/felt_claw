@@ -359,6 +359,7 @@ async function persistExpectedSessionTranscriptTurn(
           sessionLifecyclePatch: options.sessionLifecyclePatch,
           sessionFile: target.sessionKey!,
           touchSessionEntry: options.touchSessionEntry,
+          touchLastInteractionAt: options.touchLastInteractionAt,
         },
       ),
   );
