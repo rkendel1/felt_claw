@@ -28,6 +28,7 @@ import {
 } from "./authored-text.js";
 import { SLACK_TEXT_LIMIT } from "./limits.js";
 import { escapeSlackMrkdwn } from "./monitor/mrkdwn.js";
+import { buildSlackPollMessage, createSlackPollStoreState } from "./polls.js";
 import { SLACK_PRESENTATION_CAPABILITIES } from "./presentation.js";
 import {
   resolveSlackQuestionActionIds,
@@ -287,6 +288,32 @@ export const slackOutbound: ChannelOutboundAdapter = {
     return resolution.segments.length > 0
       ? withSlackRenderedPresentation(payload, slackData, resolution)
       : null;
+  },
+  sendPoll: async ({ cfg, to, poll, accountId }) => {
+    const maxSelections = poll.maxSelections ?? 1;
+    const built = buildSlackPollMessage({
+      question: poll.question,
+      options: poll.options,
+      maxSelections,
+    });
+    const { sendMessageSlack } = await loadSlackSendRuntime();
+    const sent = await sendMessageSlack(to, built.text, {
+      cfg,
+      accountId: accountId ?? undefined,
+      blocks: built.blocks,
+    });
+    const pollStore = createSlackPollStoreState();
+    await pollStore.createPoll({
+      id: built.pollId,
+      question: poll.question,
+      options: poll.options,
+      maxSelections,
+      createdAt: new Date().toISOString(),
+      conversationId: sent.channelId,
+      messageId: sent.messageId,
+      votes: {},
+    });
+    return { pollId: built.pollId, messageId: sent.messageId, chatId: sent.channelId };
   },
   sendPayload: async (ctx) => {
     const payload = {

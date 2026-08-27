@@ -578,6 +578,20 @@ const slackChannelOutbound: ChannelOutboundAdapter = {
       }),
     });
   },
+  sendPoll: async (ctx) => {
+    const { to } = await resolveSlackSendContext({
+      cfg: ctx.cfg,
+      accountId: ctx.accountId ?? undefined,
+      to: ctx.to,
+    });
+    const { slackOutbound } = await loadSlackOutboundAdapterModule();
+    return await slackOutbound.sendPoll!({
+      cfg: ctx.cfg,
+      to,
+      poll: ctx.poll,
+      accountId: ctx.accountId ?? undefined,
+    });
+  },
 };
 
 const slackMessageAdapterBase = createChannelMessageAdapterFromOutbound({
