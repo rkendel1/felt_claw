@@ -547,6 +547,7 @@ export async function handleControlUiAssistantMediaRequest(
     res.setHeader("Cache-Control", "no-cache");
     const byteResponse = resolveByteResponse({
       file: opened.stat,
+      validatorPolicy: "none",
       method: req.method,
       request: req,
     });
