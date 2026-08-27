@@ -18,6 +18,7 @@ describe("formatCommandSpans", () => {
   it("returns executable token spans without risk or severity metadata", () => {
     const explanation: CommandExplanation = {
       ok: true,
+      truncated: false,
       source: 'ls | grep "stuff" | python -c \'print("hi")\'',
       shapes: ["pipeline"],
       topLevelCommands: [
@@ -103,6 +104,7 @@ describe("formatCommandSpans", () => {
   it("ignores invalid executable spans", () => {
     const explanation: CommandExplanation = {
       ok: true,
+      truncated: false,
       source: "echo hi",
       shapes: [],
       topLevelCommands: [

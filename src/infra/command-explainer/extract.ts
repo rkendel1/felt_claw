@@ -36,6 +36,7 @@ type MutableExplanation = {
   operatorSources: OperatorSource[];
   risks: CommandRisk[];
   hasParseError: boolean;
+  walkDepthExceeded: boolean;
   nextCommandIndex: number;
 };
 
@@ -61,12 +62,23 @@ type CommandArgv = {
 };
 
 type WalkState = {
+  depth: number;
   wrapperPayloadDepth: number;
   spanBase: SpanBase;
   parentCommandId?: string;
 };
 
 const MAX_WRAPPER_PAYLOAD_DEPTH = 2;
+/**
+ * Maximum depth of the post-parse tree walk, counted in tree-sitter named-node
+ * levels (not command-substitution nesting levels — each `$(...)` expands to
+ * several named nodes, so this corresponds to roughly 40+ substitution levels).
+ * This is a stack-safety bound, not a semantic nesting limit: it is well below
+ * the JS call-stack overflow threshold (~thousands of frames) and well above
+ * any realistic shell nesting depth. When exceeded, the walk records a
+ * `syntax-error` risk, marks the explanation truncated, and stops recursing.
+ */
+const MAX_WALK_DEPTH = 256;
 
 const PARSEABLE_SHELL_WRAPPERS = new Set<string>(POSIX_PARSEABLE_SHELL_WRAPPERS);
 
@@ -893,6 +905,25 @@ async function walk(
   context: CommandContext,
   state: WalkState,
 ): Promise<void> {
+  if (state.depth >= MAX_WALK_DEPTH) {
+    // Truncation means deeper nodes were skipped, so the analysis is
+    // incomplete. Mark the explanation as unsuccessful so every caller
+    // (execution-control guard, authorization planner, allowlist) fails
+    // closed instead of consuming partial command metadata as complete.
+    // `walkDepthExceeded` lets the execution-control guard distinguish
+    // truncation from a genuine parse error: a genuine parse error leaves
+    // the top-level structure visible to fallback splitting, but truncation
+    // hides arbitrary nested syntax (e.g. a control command buried inside a
+    // deeply nested command substitution) that fallback parsing cannot see.
+    output.hasParseError = true;
+    output.walkDepthExceeded = true;
+    output.risks.push({
+      kind: "syntax-error",
+      text: node.text,
+      span: spanFromNode(node, state.spanBase),
+    });
+    return;
+  }
   recordShape(node, output);
 
   const span = spanFromNode(node, state.spanBase);
@@ -993,6 +1024,7 @@ async function walk(
               });
             }
             await walk(wrapperTree.rootNode, output, "wrapper-payload", {
+              depth: state.depth + 1,
               wrapperPayloadDepth: state.wrapperPayloadDepth + 1,
               spanBase: wrapperSpanBase,
               parentCommandId: commandId,
@@ -1005,7 +1037,7 @@ async function walk(
     }
   }
   for (const child of node.namedChildren) {
-    await walk(child, output, childContext, state);
+    await walk(child, output, childContext, { ...state, depth: state.depth + 1 });
   }
 }
 
@@ -1187,9 +1219,11 @@ export async function explainShellCommand(source: string): Promise<CommandExplan
       operatorSources: [],
       risks: [],
       hasParseError: tree.rootNode.hasError,
+      walkDepthExceeded: false,
       nextCommandIndex: 0,
     };
     await walk(tree.rootNode, output, "top-level", {
+      depth: 0,
       wrapperPayloadDepth: 0,
       spanBase: ROOT_SPAN_BASE,
     });
@@ -1197,6 +1231,7 @@ export async function explainShellCommand(source: string): Promise<CommandExplan
     const operators = resolveOperators(source, output.commands, output.operatorSources);
     return {
       ok: !output.hasParseError,
+      truncated: output.walkDepthExceeded,
       source,
       shapes: [...output.shapes],
       topLevelCommands,

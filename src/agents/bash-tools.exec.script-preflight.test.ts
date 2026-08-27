@@ -8,7 +8,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { __setFsSafeTestHooksForTest } from "@openclaw/fs-safe/test-hooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { detectUnsafeExecControlShellCommand } from "../infra/exec-control-command-guard.js";
+import { explainShellCommand } from "../infra/command-explainer/extract.js";
+import {
+  detectUnsafeExecControlShellCommand,
+  rejectUnsafeExecControlShellCommand,
+} from "../infra/exec-control-command-guard.js";
 import { prepareSystemRunMutableFileApproval } from "../infra/system-run-approval-binding.js";
 import { withTempDir } from "../test-utils/temp-dir.js";
 import { createExecTool } from "./bash-tools.exec-run.js";
@@ -671,5 +675,101 @@ describe("exec interpreter heuristics ReDoS guard", () => {
     await validateScriptFileForShellBleed({ command, workdir: process.cwd() });
     const elapsed = Date.now() - start;
     expect(elapsed).toBeLessThan(5000);
+  });
+});
+
+describe("exec control guard depth-truncation fail-closed", () => {
+  // A prohibited control command buried inside deeply nested command
+  // substitution beyond the walk depth limit. The walk is truncated, so the
+  // nested /approve is never visited; the guard must still reject before exec
+  // instead of trusting the line-local fallback (which cannot see into the
+  // skipped nested syntax).
+  const buildDeeplyNested = (inner: string, depth: number): string => {
+    let cmd = inner;
+    for (let index = 0; index < depth; index += 1) {
+      cmd = "$( " + cmd + " )";
+    }
+    return cmd;
+  };
+
+  it("marks a depth-truncated explanation as truncated and unsuccessful", async () => {
+    const cmd = buildDeeplyNested("echo hi", 300);
+    const explanation = await explainShellCommand(cmd);
+    expect(explanation.truncated).toBe(true);
+    expect(explanation.ok).toBe(false);
+    expect(explanation.risks.some((risk) => risk.kind === "syntax-error")).toBe(true);
+  });
+
+  it("rejects a prohibited control command hidden beyond the depth cap before exec", async () => {
+    // /approve buried at nesting depth 300 (> MAX_WALK_DEPTH 256). Before the
+    // fail-closed fix this returned null and rejectUnsafe allowed execution.
+    const cmd = buildDeeplyNested("/approve abc123 allow-once", 300);
+    await expect(detectUnsafeExecControlShellCommand(cmd)).resolves.toBe("incomplete-analysis");
+    await expect(rejectUnsafeExecControlShellCommand(cmd)).rejects.toThrow(
+      /exec cannot run a shell command whose analysis was truncated/,
+    );
+  });
+
+  it("rejects every prohibited control-command kind hidden beyond the depth cap", async () => {
+    // The fail-closed outcome must not depend on which control command is
+    // hidden in the skipped nested syntax: both /approve and channel-login
+    // buried beyond the cap are rejected as incomplete-analysis before exec.
+    const cases = ["/approve abc123 allow-once", "openclaw channels login --channel whatsapp"];
+    for (const inner of cases) {
+      const cmd = buildDeeplyNested(inner, 300);
+      await expect(detectUnsafeExecControlShellCommand(cmd)).resolves.toBe("incomplete-analysis");
+      await expect(rejectUnsafeExecControlShellCommand(cmd)).rejects.toThrow(
+        /exec cannot run a shell command whose analysis was truncated/,
+      );
+    }
+  });
+
+  it("rejects a prohibited command hidden beyond the depth cap inside a shell wrapper", async () => {
+    // The wrapper-payload recursion path (bash -lc "$(...)") also propagates
+    // walk depth; a prohibited command buried beyond the cap inside a wrapper
+    // payload must still be rejected, not inspected only at the wrapper surface.
+    const inner = buildDeeplyNested("/approve abc123 allow-once", 300);
+    const cmd = `bash -lc "${inner}"`;
+    await expect(detectUnsafeExecControlShellCommand(cmd)).resolves.toBe("incomplete-analysis");
+    await expect(rejectUnsafeExecControlShellCommand(cmd)).rejects.toThrow(
+      /exec cannot run a shell command whose analysis was truncated/,
+    );
+  });
+
+  it("rejects any truncated command regardless of hidden content", async () => {
+    // Even a benign inner command must be rejected when truncated, because the
+    // skipped nested syntax is uninspectable.
+    const cmd = buildDeeplyNested("echo hi", 300);
+    await expect(detectUnsafeExecControlShellCommand(cmd)).resolves.toBe("incomplete-analysis");
+    await expect(rejectUnsafeExecControlShellCommand(cmd)).rejects.toThrow();
+  });
+
+  it("still blocks a shallow nested control command and allows normal commands", async () => {
+    // Shallow nesting stays within the depth limit: the /approve is visited and
+    // blocked via the normal "approve" path, and ordinary commands pass.
+    const shallowProhibited = buildDeeplyNested("/approve abc123 allow-once", 5);
+    await expect(detectUnsafeExecControlShellCommand(shallowProhibited)).resolves.toBe("approve");
+    await expect(rejectUnsafeExecControlShellCommand(shallowProhibited)).rejects.toThrow(
+      /exec cannot run \/approve commands/,
+    );
+
+    await expect(detectUnsafeExecControlShellCommand("echo $(echo $(whoami))")).resolves.toBeNull();
+    await expect(
+      rejectUnsafeExecControlShellCommand("echo hi && npm test"),
+    ).resolves.toBeUndefined();
+  });
+
+  it("rejects a truncated command on the production exec-tool path before any spawn", async () => {
+    // The production exec tool calls rejectUnsafeExecControlShellCommand at
+    // bash-tools.exec-run.ts before workdir resolution, host dispatch, or
+    // runExecProcess. A depth-truncated command must be rejected on that path
+    // — proving the child-process launcher is never reached, not just that the
+    // guard returns a kind. The thrown message is the exec-boundary rejection.
+    const tool = createPreflightTool();
+    const truncated = buildDeeplyNested("/approve abc123 allow-once", 300);
+
+    await expect(
+      tool.execute("call-depth-truncated-reject", { command: truncated }),
+    ).rejects.toThrow(/exec cannot run a shell command whose analysis was truncated/);
   });
 });
