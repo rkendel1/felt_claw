@@ -779,12 +779,53 @@ export function findLatestTaskFlowForOwnerKey(ownerKey: string): TaskFlowRecord 
   return flow ? cloneFlowRecord(flow) : undefined;
 }
 
+/**
+ * Whether a flow is terminal for owner-key lookup. Mirrors the maintenance
+ * terminal contract (task-flow-registry.maintenance.ts): a blocked flow is
+ * resumable state unless it carries an endedAt timestamp, so only terminal
+ * blocked flows are skipped. Other statuses use the plain terminal predicate.
+ */
+function isTerminalFlowForOwnerLookup(flow: TaskFlowRecord): boolean {
+  if (flow.status === "blocked") {
+    return flow.endedAt != null;
+  }
+  return isTerminalTaskFlowStatus(flow.status);
+}
+
+/**
+ * Owner-key lookup selector: the newest live flow when the newest overall is
+ * terminal, else the newest overall. Reads one ordered snapshot (newest-first
+ * from `listTaskFlowsForOwnerKey`) and picks both candidates in a single pass,
+ * so `show`/`cancel <ownerKey>` do not silently target a finished flow while
+ * not re-sorting the owner's flows twice. A resumable blocked flow (no endedAt)
+ * is non-terminal and stays the lookup target.
+ */
+export function findNewestLiveOrLatestTaskFlowForOwnerKey(
+  ownerKey: string,
+): TaskFlowRecord | undefined {
+  const ordered = listTaskFlowsForOwnerKey(ownerKey);
+  const latest = ordered[0];
+  if (!latest || !isTerminalFlowForOwnerLookup(latest)) {
+    return latest;
+  }
+  return ordered.find((flow) => !isTerminalFlowForOwnerLookup(flow)) ?? latest;
+}
+
 export function resolveTaskFlowForLookupToken(token: string): TaskFlowRecord | undefined {
   const lookup = token.trim();
   if (!lookup) {
     return undefined;
   }
-  return getTaskFlowById(lookup) ?? findLatestTaskFlowForOwnerKey(lookup);
+  const direct = getTaskFlowById(lookup);
+  if (direct) {
+    return direct;
+  }
+  // #119129: an owner-key lookup must resolve to a live flow. When the newest
+  // flow for the owner is terminal but an older one is still running, fall back
+  // to the newest non-terminal flow so `show`/`cancel <ownerKey>` do not
+  // silently target a finished flow. A resumable blocked flow (no endedAt) is
+  // not terminal and stays the lookup target.
+  return findNewestLiveOrLatestTaskFlowForOwnerKey(lookup);
 }
 
 export function listTaskFlowRecords(): TaskFlowRecord[] {
