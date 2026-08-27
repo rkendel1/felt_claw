@@ -206,6 +206,9 @@ export type CronState = {
   client: GatewayBrowserClient | null;
   connected: boolean;
   cronLoading: boolean;
+  // True once at least one cron.list response has completed, so the view can
+  // distinguish an initial pending load from a refresh of a loaded inventory.
+  cronLoaded: boolean;
   cronJobsLoadingMore: boolean;
   cronJobsReloadPending: boolean;
   cronJobsReloadPendingTableFilters: boolean;
@@ -270,6 +273,7 @@ export function createInitialCronState(
     client: snapshot.client ?? null,
     connected: snapshot.connected ?? false,
     cronLoading: false,
+    cronLoaded: false,
     cronJobsLoadingMore: false,
     cronJobsReloadPending: false,
     cronJobsReloadPendingTableFilters: false,
@@ -753,6 +757,7 @@ export async function loadCronJobsPage(
     state.cronJobsTotal = page.total;
     state.cronJobsHasMore = page.hasMore;
     state.cronJobsNextOffset = page.nextOffset;
+    state.cronLoaded = true;
     // A filtered/paged list is not deletion authority. Only an explicit remove
     // may clear an editor opened from an exact job definition.
   } catch (err) {

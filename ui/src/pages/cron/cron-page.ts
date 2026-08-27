@@ -433,6 +433,7 @@ class CronPage extends OpenClawLightDomElement {
           basePath: this.context.basePath,
           agentId: fallbackAgentId,
           loading: this.cron.cronLoading,
+          hasLoaded: this.cron.cronLoaded,
           canManage,
           status: this.cron.cronStatus,
           failingCount: this.cron.cronFailingCount,
