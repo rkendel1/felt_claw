@@ -250,7 +250,7 @@ function buildSubagentRecallResult(params: {
   const hasUsableMemoryResult =
     params.subagentResult.hasUsableMemoryResult === true ||
     params.fallbackHasUsableMemoryResult === true;
-  if (summary.length > 0 && hasUsableMemoryResult) {
+  if (resultStatus !== "failed" && summary.length > 0 && hasUsableMemoryResult) {
     return { status: "ok", elapsedMs: params.elapsedMs, rawReply, summary, searchDebug };
   }
   const status =
