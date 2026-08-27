@@ -13,7 +13,6 @@ import {
   type MainSessionRecoveryPendingTarget,
   type MainSessionRecoveryOwnerLease,
 } from "../../agents/main-session-recovery/main-session-recovery-store.js";
-import { loadPublishedGatewayReplyDispatchRuntime } from "../../agents/prepared-model-runtime.js";
 import { resolveScheduledToolPolicyContext } from "../../agents/scheduled-tool-policy.js";
 import { resolveIngressWorkspaceOverrideForSessionRun } from "../../agents/spawned-context.js";
 import { isExecutionIdentityCollectionEnabled } from "../../audit/audit-config.js";
@@ -55,6 +54,7 @@ import type { PreparedAgentRunDispatch } from "./agent-run-admission-phase.js";
 import { withAgentRunDispatchExecutionIdentity } from "./agent-run-dispatch-execution-identity.js";
 import {
   resolveAbortedAgentStopReason,
+  asPreparedAgentCommandRuntimeContext,
   dispatchAgentRunFromGateway,
 } from "./agent-run-dispatch.js";
 import { resolveExecutionIdentitySpawnFacts } from "./agent-run-execution-lineage.js";
@@ -212,7 +212,10 @@ export function startAgentRunExecution(params: {
       const ingressAgentId = params.resolvedSessionKey
         ? params.activeSessionAgentId
         : params.agentId;
-      const replyDispatchRuntime = await loadPublishedGatewayReplyDispatchRuntime({
+      // Resolve through the live Gateway context rather than this module's imports. Plugin
+      // loaders can host a second OpenClaw module graph; the context callback remains bound to
+      // the Gateway owner that published this generation.
+      const replyDispatchRuntime = await params.context.loadPublishedGatewayReplyDispatchRuntime?.({
         agentId: params.activeSessionAgentId,
         abortSignal: prepared.activeRunAbort.controller.signal,
       });
@@ -287,10 +290,7 @@ export function startAgentRunExecution(params: {
       dispatchAgentRunFromGateway(
         withAgentRunDispatchExecutionIdentity(
           {
-            commandRuntimeContext: {
-              config: replyDispatchRuntime.config,
-              pluginGeneration: replyDispatchRuntime.pluginGeneration,
-            },
+            commandRuntimeContext: asPreparedAgentCommandRuntimeContext(replyDispatchRuntime),
             cronCreatorAuthority: prepared.cronCreatorAuthority,
             ingressOpts: {
               message,
