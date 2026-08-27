@@ -35,6 +35,7 @@ export type ClaudeCliProjectEntry = {
   isMeta?: unknown;
   isCompactSummary?: unknown;
   isVisibleInTranscriptOnly?: unknown;
+  sourceToolUseID?: unknown;
   message?: {
     role?: unknown;
     content?: unknown;
@@ -413,6 +414,13 @@ export function parseClaudeCliHistoryEntry(
     // Record provenance here, where the native flags are known, so downstream
     // display never has to infer operator authorship from message text.
     const harnessInjected = isClaudeCliHarnessInjectedEntry(entry);
+    // A harness row that a tool call of the turn in progress produced — a skill
+    // instruction body carries the `tool_use` id that injected it — continues
+    // that turn, exactly as an unpaired tool result does. Compaction summaries
+    // and standalone injected notices carry no source tool use and keep their
+    // own boundary contract, so they still end the turn.
+    const sourceToolUseId = normalizeOptionalString(entry.sourceToolUseID);
+    const continuesTurn = harnessInjected && sourceToolUseId !== undefined;
     return attachOpenClawTranscriptMeta(
       {
         role: "user",
@@ -422,7 +430,7 @@ export function parseClaudeCliHistoryEntry(
           : {}),
         ...(timestamp !== undefined ? { timestamp } : {}),
       },
-      baseMeta,
+      { ...baseMeta, ...(continuesTurn ? { continuesAssistantTurn: true } : {}) },
     ) as TranscriptLikeMessage;
   }
 
