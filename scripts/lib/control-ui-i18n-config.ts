@@ -23,7 +23,7 @@ export const CONTROL_UI_LOCALE_ENTRIES: readonly LocaleEntry[] = [
   { locale: "ru", fileName: "ru.ts", exportName: "ru", languageKey: "ru" },
 ];
 
-export const CONTROL_UI_STAGED_LOCALE_ENTRIES: readonly LocaleEntry[] = [
+const CONTROL_UI_STAGED_LOCALE_ENTRIES: readonly LocaleEntry[] = [
   { locale: "sv", fileName: "sv.ts", exportName: "sv", languageKey: "sv" },
 ];
 

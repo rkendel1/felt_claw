@@ -19,8 +19,8 @@ import { runInNewContext } from "node:vm";
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { NATIVE_I18N_LOCALES } from "../../scripts/native-i18n-locales.ts";
 import { CONTROL_UI_LOCALE_REFRESH_ENTRIES } from "../../scripts/lib/control-ui-i18n-config.ts";
+import { NATIVE_I18N_LOCALES } from "../../scripts/native-i18n-locales.ts";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
 const CHECKOUT_V6 = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1";
