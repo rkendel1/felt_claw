@@ -144,6 +144,69 @@ describe("session transcript inbound context", () => {
     });
   });
 
+  it("opts into marked cron delivery context only when synthesizing a missing chat window", async () => {
+    readRecent.mockResolvedValue([
+      { id: "cron-1", role: "assistant", text: "scheduled payload", timestamp: 2_000 },
+    ]);
+    const ctx = context({
+      SessionTranscriptContext: { chatWindow: true, historyLimit: 3 },
+    });
+
+    await mergeSessionTranscriptContext({
+      agentId: "main",
+      ctx,
+      sessionKey: ctx.SessionKey!,
+      storePath: "/tmp/sessions.json",
+    });
+
+    expect(readRecent).toHaveBeenCalledWith(
+      expect.objectContaining({ includeCronDirectDeliveryContext: true }),
+    );
+    expect(ctx.ChannelStructuredContext).toEqual([
+      expect.objectContaining({
+        source: "session",
+        type: "chat_window",
+        payload: expect.objectContaining({
+          messages: [
+            expect.objectContaining({
+              message_id: "session:cron-1",
+              sender: "Assistant",
+              body: "scheduled payload",
+            }),
+          ],
+        }),
+      }),
+    ]);
+  });
+
+  it("does not opt into cron delivery mirrors when a channel chat window survives", async () => {
+    readRecent.mockResolvedValue([]);
+    const ctx = context({
+      SessionTranscriptContext: { chatWindow: true, historyLimit: 3 },
+      ChannelStructuredContext: [
+        {
+          label: "Conversation context",
+          source: "telegram",
+          type: "chat_window",
+          payload: {
+            messages: [{ message_id: "42", body: "explicit reply target", is_reply_target: true }],
+          },
+        },
+      ],
+    });
+
+    await mergeSessionTranscriptContext({
+      agentId: "main",
+      ctx,
+      sessionKey: ctx.SessionKey!,
+      storePath: "/tmp/sessions.json",
+    });
+
+    const call = readRecent.mock.calls[0]?.[0];
+    expect(call).toBeDefined();
+    expect(call).not.toHaveProperty("includeCronDirectDeliveryContext");
+  });
+
   it("keeps a reply target bounded when it consumes the full window", async () => {
     readRecent.mockResolvedValue([
       { id: "a1", role: "assistant", text: "older reply", timestamp: 1_000 },

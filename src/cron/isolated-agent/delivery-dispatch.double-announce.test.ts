@@ -1615,6 +1615,9 @@ describe("dispatchCronDelivery — double-announce guard", () => {
         mediaUrls: undefined,
       }),
     );
+    expect(
+      vi.mocked(appendAssistantMessageToSessionTranscript).mock.calls[0]?.[0],
+    ).not.toHaveProperty("deliveryMirror");
     expect(enqueueSystemEvent).toHaveBeenCalledWith("Redacted cron update.", {
       sessionKey: "agent:main:main",
       contextKey: "cron-direct-delivery:v1:cron:test-job:1000:telegram::123456:",
@@ -1778,6 +1781,40 @@ describe("dispatchCronDelivery — double-announce guard", () => {
         sessionKey: "agent:main:main",
         text: "Best-effort main session briefing complete.",
         mediaUrls: undefined,
+        deliveryMirror: { kind: "cron-direct-delivery-context" },
+      }),
+    );
+  });
+
+  it("marks best-effort threaded multi-payload mirrors for durable destination context", async () => {
+    mockResolvedOutboundRoute({
+      sessionKey: "agent:main:telegram:direct:123456:thread:42",
+      baseSessionKey: "agent:main:telegram:direct:123456",
+      to: "telegram:123456",
+      threadId: "42",
+    });
+    vi.mocked(deliverOutboundPayloads).mockImplementationOnce(async (params) => {
+      params.onPayload?.({ text: "First scheduled payload.", mediaUrls: [] });
+      params.onPayload?.({ text: "Second scheduled payload.", mediaUrls: [] });
+      return [{ channel: "telegram", messageId: "tg-thread" }];
+    });
+
+    const params = makeBaseParams({
+      synthesizedText: "Second scheduled payload.",
+      deliveryBestEffort: true,
+      runStartedAt: 1_000,
+    });
+    params.resolvedDelivery = makeResolvedDelivery({ threadId: "42" });
+    const state = await dispatchCronDelivery(params);
+
+    expect(state.result).toBeUndefined();
+    expect(state.delivered).toBe(true);
+    expect(enqueueSystemEvent).not.toHaveBeenCalled();
+    expect(appendAssistantMessageToSessionTranscript).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionKey: "agent:main:telegram:direct:123456:thread:42",
+        text: "First scheduled payload.\nSecond scheduled payload.",
+        deliveryMirror: { kind: "cron-direct-delivery-context" },
       }),
     );
   });
@@ -2936,6 +2973,7 @@ describe("dispatchCronDelivery — double-announce guard", () => {
       error: deliveryError.message,
       deliveryAttempted: true,
     });
+    expect(appendAssistantMessageToSessionTranscript).not.toHaveBeenCalled();
     expect(enqueueSystemEvent).toHaveBeenCalledExactlyOnceWith(
       [
         "A scheduled automation attempted to deliver to this channel, but delivery failed.",
