@@ -60,6 +60,7 @@ function mockReadySession(params: {
   spec: ConfiguredAcpBindingSpec;
   cwd: string;
   model?: string;
+  thinking?: string;
   state?: "idle" | "running" | "error";
 }) {
   const sessionKey = buildConfiguredAcpSessionKey(params.spec);
@@ -74,6 +75,7 @@ function mockReadySession(params: {
       runtimeOptions: {
         cwd: params.cwd,
         ...(params.model ? { model: params.model } : {}),
+        ...(params.thinking ? { thinking: params.thinking } : {}),
       },
       state: params.state ?? "idle",
       lastActivityAt: Date.now(),
@@ -120,14 +122,17 @@ describe("ensureConfiguredAcpBindingSession", () => {
     expect(managerMocks.updateSessionRuntimeOptions).not.toHaveBeenCalled();
   });
 
-  it("updates a configured model in place for a structurally matching session", async () => {
-    const spec = createPersistentSpec({
-      model: "anthropic/claude-sonnet-4-6",
-    });
+  it.each([
+    { model: "anthropic/claude-sonnet-4-6" },
+    { thinking: "off" },
+    { model: "anthropic/claude-sonnet-4-6", thinking: "off" },
+  ])("updates configured runtime options %j in place", async (runtimeOptions) => {
+    const spec = createPersistentSpec(runtimeOptions);
     const sessionKey = mockReadySession({
       spec,
       cwd: "/workspace/openclaw",
       model: "anthropic/claude-haiku-4-5",
+      thinking: "high",
     });
 
     const ensured = await ensureConfiguredAcpBindingSession({
@@ -139,8 +144,21 @@ describe("ensureConfiguredAcpBindingSession", () => {
     expect(managerMocks.updateSessionRuntimeOptions).toHaveBeenCalledWith({
       cfg: baseCfg,
       sessionKey,
-      patch: { model: "anthropic/claude-sonnet-4-6" },
+      patch: runtimeOptions,
     });
+    expect(managerMocks.closeSession).not.toHaveBeenCalled();
+    expect(managerMocks.initializeSession).not.toHaveBeenCalled();
+  });
+
+  it("does not rewrite matching runtime options", async () => {
+    const spec = createPersistentSpec({ model: "selected/model", thinking: "off" });
+    const sessionKey = mockReadySession({ spec, cwd: "/workspace/openclaw", ...spec });
+
+    expect(await ensureConfiguredAcpBindingSession({ cfg: baseCfg, spec })).toEqual({
+      ok: true,
+      sessionKey,
+    });
+    expect(managerMocks.updateSessionRuntimeOptions).not.toHaveBeenCalled();
     expect(managerMocks.closeSession).not.toHaveBeenCalled();
     expect(managerMocks.initializeSession).not.toHaveBeenCalled();
   });
@@ -206,5 +224,67 @@ describe("ensureConfiguredAcpBindingSession", () => {
       model: "anthropic/claude-sonnet-4-6",
     });
     expect(initializeArgs).not.toHaveProperty("modelExplicit");
+  });
+
+  it("forwards the owner agent's configured thinking default on session init", async () => {
+    const spec = createPersistentSpec({
+      model: "ollama-cloud/glm-5.2:cloud",
+      thinking: "off",
+    });
+    managerMocks.resolveSession.mockReturnValue({ kind: "none" });
+
+    const ensured = await ensureConfiguredAcpBindingSession({
+      cfg: baseCfg,
+      spec,
+    });
+
+    expect(ensured.ok).toBe(true);
+    const initializeArgs = expectInitializeArgs();
+    expect(initializeArgs.runtimeOptions).toEqual({
+      model: "ollama-cloud/glm-5.2:cloud",
+      thinking: "off",
+    });
+  });
+
+  it("patches thinking drift in place for a structurally matching session", async () => {
+    const spec = createPersistentSpec({ thinking: "off" });
+    const sessionKey = mockReadySession({
+      spec,
+      cwd: "/workspace/openclaw",
+    });
+
+    const ensured = await ensureConfiguredAcpBindingSession({
+      cfg: baseCfg,
+      spec,
+    });
+
+    expect(ensured).toEqual({ ok: true, sessionKey });
+    expect(managerMocks.updateSessionRuntimeOptions).toHaveBeenCalledWith({
+      cfg: baseCfg,
+      sessionKey,
+      patch: { thinking: "off" },
+    });
+    expect(managerMocks.closeSession).not.toHaveBeenCalled();
+    expect(managerMocks.initializeSession).not.toHaveBeenCalled();
+  });
+
+  it("preserves the session selection once configured defaults are removed", async () => {
+    const spec = createPersistentSpec();
+    const sessionKey = mockReadySession({
+      spec,
+      cwd: "/workspace/openclaw",
+      model: "manual/selected-model",
+      thinking: "off",
+    });
+
+    const ensured = await ensureConfiguredAcpBindingSession({
+      cfg: baseCfg,
+      spec,
+    });
+
+    expect(ensured).toEqual({ ok: true, sessionKey });
+    expect(managerMocks.updateSessionRuntimeOptions).not.toHaveBeenCalled();
+    expect(managerMocks.closeSession).not.toHaveBeenCalled();
+    expect(managerMocks.initializeSession).not.toHaveBeenCalled();
   });
 });
