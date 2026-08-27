@@ -19,6 +19,8 @@ import {
 } from "../config/sessions/transcript-tree.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { HealthFinding, HealthRepairEffect } from "../flows/health-checks.js";
+import { formatErrorMessage } from "../infra/errors.js";
+import { replaceFileAtomic } from "../infra/replace-file.js";
 import { shortenHomePath } from "../utils.js";
 import {
   repairCanonicalSessionKeys,
@@ -251,6 +253,22 @@ function hasBrokenPromptRewriteBranch(entries: TranscriptEntry[], activePath: Tr
   return false;
 }
 
+/** Replaces a live transcript atomically so a failed repair never truncates the original. */
+async function writeRepairedTranscript(
+  filePath: string,
+  entries: TranscriptEntry[],
+): Promise<void> {
+  const content = `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+  await replaceFileAtomic({
+    filePath,
+    content,
+    preserveExistingMode: true,
+    syncTempFile: true,
+    syncParentDir: true,
+    tempPrefix: path.basename(filePath),
+  });
+}
+
 async function writeActiveTranscript(params: {
   filePath: string;
   entries: TranscriptEntry[];
@@ -276,10 +294,8 @@ async function writeActiveTranscript(params: {
     header,
     ...params.activePath.entriesToPersist,
     ...(terminalLeafControl ? [terminalLeafControl] : []),
-  ]
-    .map((entry) => JSON.stringify(entry))
-    .join("\n");
-  await fs.writeFile(params.filePath, `${next}\n`, "utf-8");
+  ];
+  await writeRepairedTranscript(params.filePath, next);
   return backupPath;
 }
 
@@ -291,8 +307,7 @@ async function writeTranscriptEntries(params: {
     .toISOString()
     .replace(/[:.]/g, "-")}.bak`;
   await fs.copyFile(params.filePath, backupPath);
-  const next = params.entries.map((entry) => JSON.stringify(entry)).join("\n");
-  await fs.writeFile(params.filePath, `${next}\n`, "utf-8");
+  await writeRepairedTranscript(params.filePath, params.entries);
   return backupPath;
 }
 
@@ -370,12 +385,12 @@ async function repairBrokenSessionTranscriptFile(params: {
   } catch (err) {
     return {
       filePath: params.filePath,
-      broken: false,
+      broken: params.shouldRepair,
       repaired: false,
       originalEntries: 0,
       activeEntries: 0,
       legacyOpenAICodexEntries: 0,
-      reason: String(err),
+      reason: formatErrorMessage(err),
     };
   }
 }
@@ -482,12 +497,20 @@ export async function noteSessionTranscriptHealth(params?: {
       `- Found ${broken.length} transcript file${broken.length === 1 ? "" : "s"} with legacy state.`,
       ...broken.slice(0, 20).map((result) => {
         const backup = result.backupPath ? ` backup=${shortenHomePath(result.backupPath)}` : "";
-        const status = result.repaired ? "repaired" : "needs repair";
+        const status = result.repaired
+          ? "repaired"
+          : result.reason && result.reason !== "no active branch"
+            ? "repair failed"
+            : "needs repair";
         const metadata =
           result.legacyOpenAICodexEntries > 0
             ? ` openai-codex=${result.legacyOpenAICodexEntries}`
             : "";
-        return `- ${shortenHomePath(result.filePath)} ${status} entries=${result.originalEntries}->${result.activeEntries + 1}${metadata}${backup}`;
+        const reason =
+          result.reason && !(result.repaired && result.reason === "no active branch")
+            ? ` error=${result.reason.replace(/\s+/g, " ").trim()}`
+            : "";
+        return `- ${shortenHomePath(result.filePath)} ${status} entries=${result.originalEntries}->${result.activeEntries + 1}${metadata}${backup}${reason}`;
       }),
     ];
     if (broken.length > 20) {
