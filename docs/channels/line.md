@@ -61,6 +61,77 @@ Security notes:
 - LINE signature verification is body-dependent (HMAC over the raw body), so OpenClaw applies a strict pre-auth body limit (64 KB) and read timeout before verification.
 - OpenClaw processes webhook events from the verified raw request bytes. Upstream middleware-transformed `req.body` values are ignored for signature-integrity safety.
 
+## Inbound durability
+
+The [Setup](#setup) webhook contract acknowledges an event only after it is durably
+queued. The durable `200` carries `x-openclaw-delivery-accepted: durable`; signed
+verification pings (empty event lists) and error responses omit the marker, so
+reverse proxies can require it to distinguish durable acceptance from a generic
+`200`. From there, delivery runs through the core channel-ingress drain with
+LINE-specific settings:
+
+- **Per-conversation ordering.** Events are serialized by source lane —
+  `group:<groupId>`, `room:<roomId>`, or `user:<userId>`; events without a
+  conversation source use their own event-scoped lane. Within a lane, events
+  dispatch in received order, so a retrying event delays later events in the same
+  chat. One chat's backlog never blocks another chat's lane, but all lanes share
+  a cap of 8 concurrent deliveries: other chats progress independently while a
+  slot is free, and a 9th lane waits for one to open.
+- **Retries.** A failed delivery retries with exponential backoff starting at
+  1 second and doubling per attempt, roughly two minutes of cumulative backoff
+  across the window. After the 8th failed attempt the event dead-letters
+  (`retry-limit-exceeded`) immediately: LINE opts out of the generic 24-hour
+  dead-letter age floor so a poison event cannot block its conversation lane for
+  a day.
+- **Non-retryable failures.** These dead-letter immediately, with no further
+  retries regardless of the attempt count: stored payloads that no longer parse
+  (`invalid-event`), deliveries that already committed side effects
+  (`delivery-side-effects-committed`), and LINE API authentication failures
+  (`authentication-failed`, HTTP 401/403).
+- **Stall watchdog.** A claimed delivery that never reaches agent-turn adoption
+  is aborted after 5 minutes and released back to its lane through the same retry
+  policy as any other failure: the event returns to pending with its attempt count
+  incremented and `handler-timeout` recorded as its last error, and it keeps its
+  place at the head of its lane. A stall is not itself a dead letter — only the
+  retry limit above ends the event, as `retry-limit-exceeded`. The watchdog only
+  covers the window between claim and adoption: adoption clears it, so a long
+  agent turn is never interrupted by it. Adoption that arrives after the watchdog
+  fires is fenced off, so a late turn cannot claim an event that has already been
+  handed back.
+- **Crash recovery.** Every drain pass opens with a recovery sweep that reclaims
+  any claim whose owning Gateway process is no longer running, so a delivery lost
+  to a hard crash is retried on the next sweep rather than after a timeout. The
+  30-minute claim lease is the fallback bound for the opposite case: it caps how
+  long a claim stays protected while its owner still looks alive — a running
+  process, or a reused PID whose process identity cannot be verified. Events
+  accepted while the Gateway is stopping are still persisted and drain after the
+  next start.
+- **Duplicate suppression window.** Completed and failed queue records are
+  retained for up to 30 days, subject to a cap of 4096 records each per account —
+  whichever limit is reached first. The cap is an independent pruning limit, not a
+  reporting detail: it keeps the most recently updated 4096 records of each kind
+  and drops the rest, so a busy account can evict a record well before 30 days.
+  LINE prunes on every admission rather than on a timer, so the cap applies as
+  soon as it is exceeded. While a record exists, a redelivered webhook for the
+  same event is acknowledged without a second dispatch; once it is gone — by age
+  or by cap — a redelivery is admitted and dispatched again, so handlers with
+  external side effects should not treat this window as a substitute for their own
+  idempotency.
+
+The `500`-on-persistence-failure contract only helps if LINE re-sends the event.
+LINE redelivers a webhook when **Webhook redelivery** is enabled for the channel in
+the LINE Developers Console (Messaging API settings, alongside **Use webhook**) and
+the bot server did not answer `2xx`. Without that setting, an event refused with
+`500` is not re-sent. Even enabled, redelivery is best effort rather than a
+guarantee: LINE documents that it is not reliable, that the retry count and
+interval are undisclosed, and that redelivered events may arrive out of order or
+more than once (the duplicate suppression window above absorbs the repeats). See
+[Redeliver a webhook that failed to be received](https://developers.line.biz/en/docs/messaging-api/receiving-messages/#webhook-redelivery).
+
+Dead-lettered events stay inspectable and, depending on the failure reason,
+recoverable; see [Inbound dead letters](/cli/channels#inbound-dead-letters) and
+[Troubleshooting](#troubleshooting) below.
+
 ## Configure
 
 Minimal config:
@@ -285,6 +356,31 @@ Generic media sends without LINE-specific options use the image route.
   and that the gateway is reachable from LINE.
 - **Media download errors:** raise `channels.line.mediaMaxMb` if media exceeds the
   default limit.
+- **Bot silently skips messages (events dead-lettered):** `openclaw logs` shows
+  `line: spooled update <id> ... dead-lettered` lines with the failure reason.
+  Inspect with `openclaw channels dead-letters list --channel line --account default`
+  and check the failure reason before recovering: `resubmit` re-enqueues by event
+  id without checking why the event failed. After fixing the cause of a failure
+  with no committed side effects (for example `retry-limit-exceeded` after a
+  provider outage), re-enqueue one event with
+  `openclaw channels dead-letters resubmit <event-id> --channel line --account default`.
+  Never resubmit a `delivery-side-effects-committed` event: that reason means the
+  delivery already adopted an agent turn or consumed its reply token, so
+  re-enqueuing repeats the committed work — for example a second visible reply.
+  `openclaw health` reports dead-letter counts and `openclaw doctor` names
+  affected accounts.
+- **`handler-timeout` retries:** the delivery was claimed but never reached
+  agent-turn adoption within 5 minutes. This is a stall _before_ the turn starts —
+  adoption clears the watchdog, so a turn that is already running is never the
+  cause and is never cut off by it. Look at the dispatch path instead: the
+  delivery preparation that runs between claim and adoption, such as inbound
+  media download or a Gateway that is not accepting new work. This does not
+  dead-letter the event; `openclaw logs` shows
+  `applying retry policy (handler-timeout)` and the event waits out its backoff
+  with `handler-timeout` as its last error. A stall that keeps repeating is what
+  eventually exhausts the retry limit, so an event that stalls its way to a dead
+  letter lands under `retry-limit-exceeded`, not under a timeout reason. Check
+  `openclaw logs --follow` around the affected event id.
 
 ## Related
 
