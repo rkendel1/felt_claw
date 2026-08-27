@@ -32,7 +32,15 @@ const SNIPPET_MAX_CHARS = 700;
 const VECTOR_TABLE = MEMORY_INDEX_VECTOR_TABLE;
 const FTS_TABLE = MEMORY_INDEX_FTS_TABLE;
 const log = createSubsystemLogger("memory");
-type MemoryIndexSearchOptions = NonNullable<Parameters<MemorySearchManager["search"]>[1]>;
+type MemoryIndexSearchOptions = NonNullable<Parameters<MemorySearchManager["search"]>[1]> & {
+  /**
+   * When true, a dirty-index refresh triggered by this search runs in the
+   * background instead of blocking the search. Internal scheduling option for
+   * the deadline-bounded gateway tool path; not part of the exported
+   * MemorySearchManager contract.
+   */
+  nonblockingRefresh?: boolean;
+};
 
 export abstract class MemorySearchOrchestration extends MemoryKeywordRetrieval {
   protected abstract sessionWarm: Set<string>;
@@ -141,6 +149,7 @@ export abstract class MemorySearchOrchestration extends MemoryKeywordRetrieval {
         enabled: this.settings.sync.onSearch,
         dirty: this.dirty,
         sessionsDirty: this.sessionsDirty,
+        nonblocking: opts?.nonblockingRefresh,
         sync: async (params) => await this.syncAdmitted(params),
         onError: (err) => {
           log.warn(`memory sync failed (search): ${String(err)}`);

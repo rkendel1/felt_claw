@@ -574,6 +574,32 @@ describe("memory_search unavailable payloads", () => {
     expect(result.details).not.toHaveProperty("action");
   });
 
+  it("preserves stale warning when background sync clears dirty during search", async () => {
+    setMemoryStatusDirty(true);
+    setMemoryPendingSyncSources(["memory"]);
+    setMemorySearchImpl(async () => {
+      // Simulate a nonblocking background sync completing during the search:
+      // dirty and pendingSyncSources clear before the tool samples status.
+      setMemoryStatusDirty(false);
+      setMemoryPendingSyncSources(undefined);
+      return [];
+    });
+    const tool = createMemorySearchToolOrThrow({
+      config: {
+        agents: { list: [{ id: "main", default: true }] },
+        memory: { citations: "off" },
+      },
+    });
+
+    const result = await tool.execute("race-sync", { query: "hidden codeword" });
+
+    expect(result.details).toMatchObject({
+      results: [],
+      stale: true,
+      warning: "Memory index is dirty. Search results may be incomplete.",
+    });
+  });
+
   it("surfaces embedding bootstrap degradation when keyword search has no hits", async () => {
     let searchCalls = 0;
     setMemorySearchImpl(async (opts) => {
