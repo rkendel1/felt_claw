@@ -54,6 +54,7 @@ import {
 } from "./policy.js";
 import {
   getRegisteredAgentHarness,
+  hasBundledCodexAgentHarnessSourceFinalization,
   listRegisteredAgentHarnesses,
   resolveAgentHarnessOwnerPluginId,
 } from "./registry.js";
@@ -611,7 +612,16 @@ async function runSelectedAgentHarnessAttempt(
           harness,
           effectiveAttemptParams.pluginHarnessToolPolicyRestricted === true,
         );
-        return runAgentHarnessLifecycleAttempt(harness, effectiveAttemptParams);
+        const privateCodexExecutor = selection.builtIn
+          ? undefined
+          : createPrivateCodexSourceFinalizationExecutor({
+              harness,
+              params: effectiveAttemptParams,
+              onBeforeAgentFinalize: attemptParams.onBeforeAgentFinalize,
+            });
+        return privateCodexExecutor
+          ? runAgentHarnessLifecycleAttempt(harness, effectiveAttemptParams, privateCodexExecutor)
+          : runAgentHarnessLifecycleAttempt(harness, effectiveAttemptParams);
       }),
     );
   } finally {
@@ -790,7 +800,9 @@ function withoutPluginHarnessPrivateState(
   const {
     admittedRunContext: _admittedRunContext,
     contextEngineLogicalTurnLease: _contextEngineLogicalTurnLease,
+    deferSourceMessageToolDelivery: _deferSourceMessageToolDelivery,
     hostCapabilities: _hostCapabilities,
+    onBeforeAgentFinalize: _onBeforeAgentFinalize,
     onContextEngineTurnCandidate: _onContextEngineTurnCandidate,
     trajectoryRecorder: _trajectoryRecorder,
     __openclawSourceReplyDeliveryRuntime: _sourceReplyDeliveryRuntime,
@@ -799,6 +811,64 @@ function withoutPluginHarnessPrivateState(
     __openclawSourceReplyDeliveryRuntime?: unknown;
   };
   return pluginParams;
+}
+
+type PrivateCodexBeforeAgentFinalize = NonNullable<
+  EmbeddedRunAttemptParams["onBeforeAgentFinalize"]
+>;
+
+type PrivateCodexRunAttempt = (
+  this: AgentHarness,
+  params: import("./types.js").AgentHarnessAttemptParamsV2,
+  onBeforeAgentFinalize: PrivateCodexBeforeAgentFinalize,
+) => ReturnType<AgentHarness["runAttempt"]>;
+
+/**
+ * Hands source-finalization authority to the exact registry-owned Codex
+ * runtime without placing it on the public plugin attempt object.
+ */
+function createPrivateCodexSourceFinalizationExecutor(params: {
+  harness: AgentHarness;
+  params: import("./types.js").AgentHarnessAttemptParamsV2;
+  onBeforeAgentFinalize?: EmbeddedRunAttemptParams["onBeforeAgentFinalize"];
+}):
+  | ((
+      attemptParams: import("./types.js").AgentHarnessAttemptParamsV2,
+    ) => ReturnType<AgentHarness["runAttempt"]>)
+  | undefined {
+  if (!params.onBeforeAgentFinalize) {
+    return undefined;
+  }
+  if (!hasBundledCodexAgentHarnessSourceFinalization(params.harness)) {
+    throw new AgentHarnessPreflightError(
+      `${params.harness.label} does not support this turn's private source-finalization contract.`,
+    );
+  }
+  const sourceFinalizer = params.onBeforeAgentFinalize;
+  const assertActive = params.params.hostCapabilities.assertActive;
+  const guardedFinalizer: PrivateCodexBeforeAgentFinalize = async (event) => {
+    assertActive();
+    const result = await sourceFinalizer(event);
+    assertActive();
+    if (result.action === "continue" || !result.onAccepted) {
+      return result;
+    }
+    const onAccepted = result.onAccepted;
+    return {
+      ...result,
+      onAccepted: async () => {
+        assertActive();
+        await onAccepted();
+        assertActive();
+      },
+    };
+  };
+  return async (attemptParams) =>
+    await (params.harness.runAttempt as PrivateCodexRunAttempt).call(
+      params.harness,
+      attemptParams,
+      guardedFinalizer,
+    );
 }
 
 function preparePluginHarnessParams(

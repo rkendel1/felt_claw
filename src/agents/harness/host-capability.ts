@@ -347,7 +347,13 @@ export function createAgentHarnessHostCapabilities(params: {
     createToolSurface: (options, bindingOptions) => {
       assertActive();
       return bindToolSurface(
-        createOpenClawCodingTools({ ...options, operationalRunInstance }),
+        createOpenClawCodingTools({
+          ...options,
+          ...(attempt.deferSourceMessageToolDelivery === true
+            ? { deferSourceMessageToolDelivery: true }
+            : {}),
+          operationalRunInstance,
+        }),
         bindingOptions,
       );
     },

@@ -14,7 +14,7 @@ import { OPENCLAW_EMBEDDED_CONTEXT_ENGINE_HOST } from "../../context-engine/host
 import type { ContextEngine } from "../../context-engine/types.js";
 import { resetAgentRunRegistryForTest } from "../../infra/agent-run-registry.js";
 import { createOpenClawCodingTools } from "../../plugin-sdk/agent-harness.js";
-import { getActivePluginRegistry } from "../../plugins/runtime.js";
+import { getActivePluginRegistry, requireActivePluginRegistry } from "../../plugins/runtime.js";
 import { mintSecretSentinel } from "../../secrets/sentinel.js";
 import type { UserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.types.js";
 import { closeOpenClawAgentDatabasesForTest } from "../../state/openclaw-agent-db.js";
@@ -574,6 +574,129 @@ describe("runAgentHarnessAttempt", () => {
     expect(observedApprovalOwner).toBe("actual-owner");
   });
 
+  it("strips source-finalization authority from an arbitrary plugin harness", async () => {
+    const runAttempt = vi.fn(async (...args: unknown[]) => {
+      const attempt = args[0] as Record<string, unknown>;
+      expect(Reflect.ownKeys(attempt)).not.toEqual(
+        expect.arrayContaining(["onBeforeAgentFinalize", "deferSourceMessageToolDelivery"]),
+      );
+      return createAttemptResult("foreign");
+    });
+    registerAgentHarness(
+      {
+        id: "foreign",
+        label: "Foreign",
+        supports: () => ({ supported: true, priority: 100 }),
+        runAttempt: runAttempt as AgentHarness["runAttempt"],
+      },
+      { ownerPluginId: "foreign" },
+    );
+    const params = createAttemptParams(providerRuntimeConfig("codex", "foreign"));
+    params.onBeforeAgentFinalize = undefined;
+    params.deferSourceMessageToolDelivery = true;
+    expect(Object.hasOwn(params, "onBeforeAgentFinalize")).toBe(true);
+
+    await runAgentHarnessAttempt(params);
+
+    expect(runAttempt).toHaveBeenCalledOnce();
+    expect(runAttempt.mock.calls[0]).toHaveLength(1);
+  });
+
+  it.each([
+    { id: "foreign-finalization", ownerPluginId: "foreign" },
+    { id: "codex", ownerPluginId: "codex" },
+  ])("fails closed before an unmarked $id harness can drop the finalizer", async (fixture) => {
+    const runAttempt = vi.fn(async () => createAttemptResult("unsupported"));
+    registerAgentHarness(
+      {
+        id: fixture.id,
+        label: `Unmarked ${fixture.id}`,
+        supports: () => ({ supported: true, priority: 100 }),
+        runAttempt: runAttempt as AgentHarness["runAttempt"],
+      },
+      { ownerPluginId: fixture.ownerPluginId },
+    );
+    const params = createAttemptParams(providerRuntimeConfig("codex", fixture.id));
+    params.onBeforeAgentFinalize = vi.fn(async () => ({ action: "continue" as const }));
+    params.deferSourceMessageToolDelivery = true;
+
+    await expect(runAgentHarnessAttempt(params)).rejects.toThrow(
+      "does not support this turn's private source-finalization contract",
+    );
+    expect(runAttempt).not.toHaveBeenCalled();
+    expect(params.onBeforeAgentFinalize).not.toHaveBeenCalled();
+  });
+
+  it("hands the callback privately to the exact registry-attested Codex harness", async () => {
+    type PrivateFinalizer = NonNullable<EmbeddedRunAttemptParams["onBeforeAgentFinalize"]>;
+    let retainedFinalizer: PrivateFinalizer | undefined;
+    let retainedOnAccepted: (() => Promise<void> | void) | undefined;
+    const runAttempt = vi.fn(async (...args: unknown[]) => {
+      const attempt = args[0] as Record<string, unknown>;
+      const onBeforeAgentFinalize = args[1] as PrivateFinalizer | undefined;
+      expect(attempt).not.toHaveProperty("onBeforeAgentFinalize");
+      expect(attempt).not.toHaveProperty("deferSourceMessageToolDelivery");
+      expect(onBeforeAgentFinalize).toBeTypeOf("function");
+      retainedFinalizer = onBeforeAgentFinalize;
+      const decision = await onBeforeAgentFinalize!({
+        runId: "run-1",
+        sessionId: "session-1",
+        provider: "openai",
+        model: "gpt-5.4",
+        lastAssistantMessage: "candidate",
+        revisionAttempt: 0,
+      });
+      if (decision.action !== "continue") {
+        retainedOnAccepted = decision.onAccepted;
+        await decision.onAccepted?.();
+      }
+      return createAttemptResult("codex-private");
+    });
+    const registeredHarness: AgentHarness = {
+      id: "codex",
+      pluginId: "codex",
+      label: "Codex",
+      supports: () => ({ supported: true, priority: 100 }),
+      runAttempt: runAttempt as AgentHarness["runAttempt"],
+    };
+    requireActivePluginRegistry().agentHarnesses.push({
+      pluginId: "codex",
+      source: "test:bundled-codex-loader",
+      harness: registeredHarness,
+      bundledCodexSourceFinalization: true,
+      nativeCompaction: vi.fn(async () => ({ ok: true, compacted: false })),
+    });
+    const onAccepted = vi.fn();
+    const onBeforeAgentFinalize = vi.fn(async () => ({
+      action: "discard" as const,
+      onAccepted,
+    }));
+    const params = createAttemptParams(providerRuntimeConfig("codex", "codex"));
+    params.onBeforeAgentFinalize = onBeforeAgentFinalize;
+    params.deferSourceMessageToolDelivery = true;
+
+    await runAgentHarnessAttempt(params);
+
+    expect(runAttempt.mock.calls[0]).toHaveLength(2);
+    expect(onBeforeAgentFinalize).toHaveBeenCalledOnce();
+    expect(onAccepted).toHaveBeenCalledOnce();
+    await expect(
+      retainedFinalizer!({
+        runId: "late-run",
+        sessionId: "late-session",
+        provider: "openai",
+        model: "gpt-5.4",
+        lastAssistantMessage: "late candidate",
+        revisionAttempt: 0,
+      }),
+    ).rejects.toThrow("agent harness host capability is no longer active");
+    await expect(retainedOnAccepted!()).rejects.toThrow(
+      "agent harness host capability is no longer active",
+    );
+    expect(onBeforeAgentFinalize).toHaveBeenCalledOnce();
+    expect(onAccepted).toHaveBeenCalledOnce();
+  });
+
   it("routes settled turns only through an explicit harness finalizer", async () => {
     const internalKey = "__openclawSourceReplyDeliveryRuntime";
     const runAttempt = vi.fn<AgentHarness["runAttempt"]>(async () => createAttemptResult("run"));
@@ -584,6 +707,8 @@ describe("runAgentHarnessAttempt", () => {
         expect(attempt.operation).toBe("settled-tool-finalization");
         expect(attempt).not.toHaveProperty("hostCapabilities");
         expect(attempt).not.toHaveProperty(internalKey);
+        expect(attempt).not.toHaveProperty("onBeforeAgentFinalize");
+        expect(attempt).not.toHaveProperty("deferSourceMessageToolDelivery");
         return {
           assistant: createFinalAssistant(),
         };
@@ -599,6 +724,8 @@ describe("runAgentHarnessAttempt", () => {
     registerAgentHarness(harness, { ownerPluginId: "codex" });
     const params = createAttemptParams(providerRuntimeConfig("codex", "codex"));
     (params as unknown as Record<string, unknown>)[internalKey] = { currentMode: "automatic" };
+    params.onBeforeAgentFinalize = vi.fn(async () => ({ action: "continue" as const }));
+    params.deferSourceMessageToolDelivery = true;
     const settledAttempt = createAttemptResult("settled");
 
     await expect(

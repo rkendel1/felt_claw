@@ -63,6 +63,39 @@ function cloneIfObject<T>(value: T): T {
   return value;
 }
 
+function splitMatrixRoomScopeForAccountPromotion(value: unknown): {
+  accountValue?: unknown;
+  channelValue?: unknown;
+} {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { accountValue: cloneIfObject(value) };
+  }
+
+  const accountEntries: Record<string, unknown> = {};
+  const channelEntries: Record<string, unknown> = {};
+  for (const [roomId, rawEntry] of Object.entries(value)) {
+    if (
+      rawEntry &&
+      typeof rawEntry === "object" &&
+      !Array.isArray(rawEntry) &&
+      (rawEntry as Record<string, unknown>).turnTaking === false
+    ) {
+      const { turnTaking: _turnTaking, ...accountEntry } = rawEntry as Record<string, unknown>;
+      channelEntries[roomId] = { turnTaking: false };
+      if (Object.keys(accountEntry).length > 0) {
+        accountEntries[roomId] = cloneIfObject(accountEntry);
+      }
+      continue;
+    }
+    accountEntries[roomId] = cloneIfObject(rawEntry);
+  }
+
+  return {
+    accountValue: Object.keys(accountEntries).length > 0 ? accountEntries : undefined,
+    channelValue: Object.keys(channelEntries).length > 0 ? channelEntries : undefined,
+  };
+}
+
 function resolveSetupAvatarUrl(input: MatrixSetupInput): string | undefined {
   const avatarUrl = input.avatarUrl;
   if (typeof avatarUrl !== "string") {
@@ -125,12 +158,24 @@ export function moveSingleMatrixAccountConfigToNamedAccount(cfg: CoreConfig): Co
   const resolvedTargetAccountId = resolveExistingMatrixAccountKey(accounts, targetAccountId);
 
   const nextAccount: Record<string, unknown> = { ...accounts[resolvedTargetAccountId] };
-  for (const key of keysToMove) {
-    nextAccount[key] = cloneIfObject(base[key]);
-  }
   const nextChannel = { ...base };
   for (const key of keysToMove) {
-    delete nextChannel[key];
+    if (key === "groups" || key === "rooms") {
+      const split = splitMatrixRoomScopeForAccountPromotion(base[key]);
+      if (split.accountValue === undefined) {
+        delete nextAccount[key];
+      } else {
+        nextAccount[key] = split.accountValue;
+      }
+      if (split.channelValue === undefined) {
+        delete nextChannel[key];
+      } else {
+        nextChannel[key] = split.channelValue;
+      }
+    } else {
+      nextAccount[key] = cloneIfObject(base[key]);
+      delete nextChannel[key];
+    }
   }
 
   return {

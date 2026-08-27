@@ -20,6 +20,25 @@ vi.mock("../send.js", () => ({
     sendMessageMatrixMock(to, message, opts),
 }));
 
+vi.mock("../accounts.js", () => ({
+  listMatrixAccountIds: () => ["alpha", "beta"],
+  resolveMatrixAccount: ({ accountId }: { accountId: string }) => ({
+    accountId,
+    enabled: true,
+    configured: true,
+  }),
+}));
+
+vi.mock("./route.js", () => ({
+  resolveMatrixInboundRoute: ({ accountId }: { accountId: string }) => ({
+    route: {
+      accountId,
+      agentId: `agent-${accountId}`,
+      sessionKey: `agent:${accountId}:main`,
+    },
+  }),
+}));
+
 import { setMatrixRuntime } from "../../runtime.js";
 import { deliverMatrixReplies } from "./replies.js";
 
@@ -218,6 +237,22 @@ describe("deliverMatrixReplies", () => {
     expect(sendOptions(1).threadId).toBeUndefined();
     expect(sendOptions(2).replyToId).toBeUndefined();
     expect(sendOptions(2).threadId).toBeUndefined();
+  });
+
+  it("honors a payload-explicit replyToId when implicit reply mode is off", async () => {
+    await deliverMatrixReplies({
+      cfg,
+      replies: [{ text: "explicit reply", replyToId: "$explicit", replyToIdSource: "explicit" }],
+      roomId: "room:1",
+      client: {} as MatrixClient,
+      runtime: runtimeEnv,
+      textLimit: 4000,
+      replyToMode: "off",
+      replyToId: "$implicit-disabled",
+    });
+
+    expect(sendMessageMatrixMock).toHaveBeenCalledOnce();
+    expect(sendOptions(0).replyToId).toBe("$explicit");
   });
 
   it("shares the first reply across separately dispatched, chunked payloads", async () => {
