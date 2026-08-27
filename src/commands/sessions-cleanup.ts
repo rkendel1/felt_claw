@@ -12,6 +12,7 @@ import {
   resolveSessionCleanupAction,
   runSessionsCleanup,
   serializeSessionCleanupResult,
+  SessionsCleanupPartialError,
   type SessionCleanupSummary,
   type SessionsCleanupOptions,
   type SessionsCleanupResult,
@@ -284,8 +285,14 @@ export async function sessionsCleanupCommand(opts: SessionsCleanupOptions, runti
   if (gatewayCleanup.delegated) {
     // The Gateway owns this path. Preserve its syntax because resolving a remote
     // Windows path on a POSIX client (or vice versa) would fabricate a local path.
+    const partialErrObj =
+      "partialError" in gatewayCleanup.result ? gatewayCleanup.result.partialError : null;
+
     if (opts.json) {
       writeRuntimeJson(runtime, gatewayCleanup.result);
+      if (partialErrObj) {
+        process.exitCode = 1;
+      }
       return;
     }
     renderAppliedSummaries({
@@ -294,6 +301,11 @@ export async function sessionsCleanupCommand(opts: SessionsCleanupOptions, runti
       runtime,
       locallyOwned: false,
     });
+    if (partialErrObj) {
+      const msg = partialErrObj.message || "Session cleanup failed partially on Gateway.";
+      runtime.error(`[error] ${msg}`);
+      process.exitCode = 1;
+    }
     return;
   }
 
@@ -311,11 +323,30 @@ export async function sessionsCleanupCommand(opts: SessionsCleanupOptions, runti
   if (!targets) {
     return;
   }
-  const { mode, previewResults, appliedSummaries } = await runSessionsCleanup({
-    cfg,
-    opts,
-    targets,
-  });
+  let mode: SessionCleanupSummary["mode"];
+  let previewResults: Awaited<ReturnType<typeof runSessionsCleanup>>["previewResults"];
+  let appliedSummaries: Awaited<ReturnType<typeof runSessionsCleanup>>["appliedSummaries"];
+  let partialError: SessionsCleanupPartialError | null = null;
+
+  try {
+    const runResult = await runSessionsCleanup({
+      cfg,
+      opts,
+      targets,
+    });
+    mode = runResult.mode;
+    previewResults = runResult.previewResults;
+    appliedSummaries = runResult.appliedSummaries;
+  } catch (error) {
+    if (error instanceof SessionsCleanupPartialError) {
+      partialError = error;
+      mode = error.mode;
+      previewResults = error.previewResults;
+      appliedSummaries = error.appliedSummaries;
+    } else {
+      throw error;
+    }
+  }
 
   if (opts.dryRun) {
     if (opts.json) {
@@ -352,10 +383,32 @@ export async function sessionsCleanupCommand(opts: SessionsCleanupOptions, runti
         mode,
         dryRun: false,
         summaries: appliedSummaries.map(toDisplayedCleanupSummary),
+        ...(partialError
+          ? {
+              partialError: {
+                failingAgentId: partialError.failingTarget.agentId,
+                failingStorePath: partialError.failingTarget.storePath,
+                message: partialError.message,
+                lifecycleCommitted: partialError.lifecycleCommitted,
+              },
+            }
+          : {}),
       }),
     );
+    if (partialError) {
+      process.exitCode = 1;
+    }
     return;
   }
 
-  renderAppliedSummaries({ summaries: appliedSummaries, runtime, locallyOwned: true });
+  if (appliedSummaries.length > 0) {
+    renderAppliedSummaries({ summaries: appliedSummaries, runtime, locallyOwned: true });
+  }
+  if (partialError) {
+    if (appliedSummaries.length > 0) {
+      runtime.log("");
+    }
+    runtime.error(`[error] ${partialError.message}`);
+    process.exitCode = 1;
+  }
 }

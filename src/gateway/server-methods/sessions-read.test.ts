@@ -662,3 +662,10 @@ test("session reads do not provision missing stores for default or configured ag
       .filter((agentId) => agentId === "main" || agentId === "work"),
   ).toEqual([]);
 });
+
+test("sessions.get accepts legacy sessionKey parameter", async () => {
+  const messages = await directSessionReq<{ messages: unknown[] }>("sessions.get", {
+    sessionKey: UNKNOWN_SESSION_KEY,
+  });
+  expect(messages).toMatchObject({ ok: true, payload: { messages: [] } });
+});

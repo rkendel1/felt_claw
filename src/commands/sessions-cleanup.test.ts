@@ -1,7 +1,7 @@
 // Sessions cleanup tests cover stale session cleanup and runtime output.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { visibleWidth } from "../../packages/terminal-core/src/ansi.js";
-import type { SessionEntry } from "../config/sessions.js";
+import { SessionsCleanupPartialError, type SessionEntry } from "../config/sessions.js";
 import { GatewayTransportError } from "../gateway/transport-error.js";
 import type { RuntimeEnv } from "../runtime.js";
 
@@ -33,7 +33,8 @@ vi.mock("./session-store-targets.js", () => ({
   resolveSessionStoreTargetsOrExit: mocks.resolveSessionStoreTargetsOrExit,
 }));
 
-vi.mock("../config/sessions.js", () => ({
+vi.mock("../config/sessions.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../config/sessions.js")>()),
   resolveMaintenanceConfig: mocks.resolveMaintenanceConfig,
   loadSessionStore: mocks.loadSessionStore,
   resolveSessionFilePathCore: mocks.resolveSessionFilePath,
@@ -56,15 +57,17 @@ vi.mock("../gateway/call.js", async () => ({
 
 import { sessionsCleanupCommand } from "./sessions-cleanup.js";
 
-function makeRuntime(): { runtime: RuntimeEnv; logs: string[] } {
+function makeRuntime(): { runtime: RuntimeEnv; logs: string[]; errors: string[] } {
   const logs: string[] = [];
+  const errors: string[] = [];
   return {
     runtime: {
       log: (msg: unknown) => logs.push(String(msg)),
-      error: () => {},
+      error: (msg: unknown) => errors.push(String(msg)),
       exit: () => {},
     },
     logs,
+    errors,
   };
 }
 
@@ -851,5 +854,178 @@ describe("sessionsCleanupCommand", () => {
         },
       ],
     });
+  });
+
+  it("renders completed summaries and sets exitCode 1 when runSessionsCleanup throws SessionsCleanupPartialError", async () => {
+    mocks.resolveSessionStoreTargetsOrExit.mockReturnValue([
+      { agentId: "main", storePath: "/store/main/sessions.json" },
+      { agentId: "work", storePath: "/store/work/sessions.json" },
+    ]);
+    const completedSummary = {
+      agentId: "main",
+      storePath: "/store/main/sessions.json",
+      mode: "enforce" as const,
+      dryRun: false,
+      beforeCount: 5,
+      afterCount: 3,
+      missing: 0,
+      dmScopeRetired: 0,
+      modelRunPruned: 0,
+      archived: 0,
+      pruned: 2,
+      capped: 0,
+      unreferencedArtifacts: { scannedFiles: 0, removedFiles: 0, freedBytes: 0, olderThanMs: 0 },
+      diskBudget: null,
+      wouldMutate: true,
+      applied: true as const,
+      appliedCount: 3,
+    };
+    const partialErr = new SessionsCleanupPartialError({
+      mode: "enforce",
+      previewResults: [],
+      appliedSummaries: [completedSummary],
+      failingTarget: { agentId: "work", storePath: "/store/work/sessions.json" },
+      cause: new Error("injected work store failure"),
+    });
+    mocks.runSessionsCleanup.mockRejectedValue(partialErr);
+    mocks.serializeSessionCleanupResult.mockReturnValue({
+      allAgents: true,
+      mode: "enforce",
+      dryRun: false,
+      stores: [completedSummary],
+      partialError: {
+        failingAgentId: "work",
+        failingStorePath: "/store/work/sessions.json",
+        message: partialErr.message,
+      },
+    });
+
+    const { runtime, logs } = makeRuntime();
+    const prevExitCode = process.exitCode;
+    try {
+      await sessionsCleanupCommand(
+        { json: true, enforce: true, allAgents: true, store: "/store/main/sessions.json" },
+        runtime,
+      );
+      expect(process.exitCode).toBe(1);
+      expect(logs).toHaveLength(1);
+      expect(JSON.parse(logs[0] ?? "{}")).toMatchObject({
+        allAgents: true,
+        partialError: {
+          failingAgentId: "work",
+        },
+      });
+    } finally {
+      process.exitCode = prevExitCode;
+    }
+  });
+
+  it("delegates through Gateway with --json, renders completed summaries, and sets exitCode 1 on partial error", async () => {
+    const remoteStorePath = "/store/main/sessions.json";
+    mocks.callGateway.mockResolvedValue({
+      allAgents: true,
+      mode: "enforce",
+      dryRun: false,
+      stores: [
+        {
+          agentId: "main",
+          storePath: remoteStorePath,
+          mode: "enforce",
+          dryRun: false,
+          beforeCount: 5,
+          afterCount: 3,
+          missing: 0,
+          dmScopeRetired: 0,
+          modelRunPruned: 0,
+          archived: 0,
+          pruned: 2,
+          capped: 0,
+          unreferencedArtifacts: {
+            scannedFiles: 0,
+            removedFiles: 0,
+            freedBytes: 0,
+            olderThanMs: 0,
+          },
+          diskBudget: null,
+          wouldMutate: true,
+          applied: true,
+          appliedCount: 3,
+        },
+      ],
+      partialError: {
+        failingAgentId: "work",
+        failingStorePath: "/store/work/sessions.json",
+        message: "Failed to apply cleanup for target work: disk error",
+      },
+    });
+
+    const { runtime, logs } = makeRuntime();
+    const prevExitCode = process.exitCode;
+    try {
+      await sessionsCleanupCommand({ json: true, enforce: true, allAgents: true }, runtime);
+      expect(process.exitCode).toBe(1);
+      expect(logs).toHaveLength(1);
+      expect(JSON.parse(logs[0] ?? "{}")).toMatchObject({
+        allAgents: true,
+        partialError: {
+          failingAgentId: "work",
+        },
+      });
+    } finally {
+      process.exitCode = prevExitCode;
+    }
+  });
+
+  it("delegates through Gateway with human text output, renders completed summary, and sets exitCode 1 on partial error", async () => {
+    const remoteStorePath = "/store/main/sessions.json";
+    mocks.callGateway.mockResolvedValue({
+      allAgents: true,
+      mode: "enforce",
+      dryRun: false,
+      stores: [
+        {
+          agentId: "main",
+          storePath: remoteStorePath,
+          mode: "enforce",
+          dryRun: false,
+          beforeCount: 5,
+          afterCount: 3,
+          missing: 0,
+          dmScopeRetired: 0,
+          modelRunPruned: 0,
+          archived: 0,
+          pruned: 2,
+          capped: 0,
+          unreferencedArtifacts: {
+            scannedFiles: 0,
+            removedFiles: 0,
+            freedBytes: 0,
+            olderThanMs: 0,
+          },
+          diskBudget: null,
+          wouldMutate: true,
+          applied: true,
+          appliedCount: 3,
+        },
+      ],
+      partialError: {
+        failingAgentId: "work",
+        failingStorePath: "/store/work/sessions.json",
+        message: "Failed to apply cleanup for target work: disk error",
+      },
+    });
+
+    const { runtime, logs, errors } = makeRuntime();
+    const prevExitCode = process.exitCode;
+    try {
+      await sessionsCleanupCommand({ enforce: true, allAgents: true }, runtime);
+      expect(process.exitCode).toBe(1);
+      expect(logs.some((line) => line.includes("main"))).toBe(true);
+      expect(errors.some((line) => line.includes("Failed to apply cleanup for target work"))).toBe(
+        true,
+      );
+    } finally {
+      process.exitCode = prevExitCode;
+    }
   });
 });
