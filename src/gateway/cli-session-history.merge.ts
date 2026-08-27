@@ -22,6 +22,9 @@ type ComparableHistoryMessage = {
   isCliAggregate?: boolean;
   hasNonTextContent?: boolean;
   isToolResultOnly?: boolean;
+  // Set by the importer on a harness row a tool call of the turn in progress
+  // produced, so it continues that turn instead of ending it.
+  continuesAssistantTurn?: boolean;
   // Set when this imported block belongs to a turn that replaced a persisted
   // aggregate: it is then the only copy of that text, so weak text dedupe must
   // not discard it against an unrelated local message repeating it.
@@ -127,6 +130,7 @@ function prepareComparableMessage(message: unknown, order: number): ComparableHi
     isCliAggregate: isPersistedCliAggregate(record.api, record.idempotencyKey),
     hasNonTextContent: content.hasNonText,
     isToolResultOnly: role === "user" && content.toolResultOnly,
+    continuesAssistantTurn: meta?.continuesAssistantTurn === true,
     provider: normalizeOptionalString(record.provider),
     importedFrom: normalizeOptionalString(meta?.importedFrom),
   };
@@ -307,9 +311,10 @@ function indexImportedAssistantTurns(
       }
       continue;
     }
-    // A tool-result the importer could not pair stays a user-role record, but
-    // it continues the surrounding assistant turn rather than starting a new one.
-    if (current && entry.isToolResultOnly) {
+    // A tool-result the importer could not pair, and a harness row a tool call
+    // of this turn produced, both stay user-role records but continue the
+    // surrounding assistant turn rather than starting a new one.
+    if (current && (entry.isToolResultOnly || entry.continuesAssistantTurn)) {
       current.hasNonTextContent = true;
       continue;
     }
