@@ -5,20 +5,27 @@ import { createStreamingResponse } from "../../test-support/streaming-error-resp
 // Capture every call to postTrustedWebToolsJson so we can assert on extraHeaders.
 const postTrustedWebToolsJson = vi.fn();
 const writeCache = vi.fn();
+const readCache = vi.fn<(cache: unknown, key: string) => { value: unknown } | undefined>(
+  () => undefined,
+);
+const resolveTavilyApiKey = vi.fn<() => Promise<{ apiKey?: string }>>(() =>
+  Promise.resolve({ apiKey: "test-key" }),
+);
 
 vi.mock("openclaw/plugin-sdk/provider-web-search", async (importOriginal) => ({
   ...(await importOriginal<typeof import("openclaw/plugin-sdk/provider-web-search")>()),
   DEFAULT_CACHE_TTL_MINUTES: 5,
   normalizeCacheKey: (k: string) => k,
   postTrustedWebToolsJson,
-  readCache: () => undefined,
+  readCache,
   resolveCacheTtlMs: () => 300_000,
   writeCache,
 }));
 
 vi.mock("./config.js", () => ({
   DEFAULT_TAVILY_BASE_URL: "https://api.tavily.com",
-  resolveTavilyApiKey: () => "test-key",
+  describeMissingTavilyApiKey: (label: string) => `${label} needs a Tavily API key.`,
+  resolveTavilyApiKey,
   resolveTavilyBaseUrl: () => "https://api.tavily.com",
   resolveTavilySearchTimeoutSeconds: () => 30,
   resolveTavilyExtractTimeoutSeconds: () => 60,
@@ -35,6 +42,10 @@ describe("tavily client X-Client-Source header", () => {
   beforeEach(() => {
     postTrustedWebToolsJson.mockReset();
     writeCache.mockReset();
+    readCache.mockReset();
+    readCache.mockReturnValue(undefined);
+    resolveTavilyApiKey.mockReset();
+    resolveTavilyApiKey.mockResolvedValue({ apiKey: "test-key" });
     postTrustedWebToolsJson.mockImplementation(
       async (_params: unknown, parse: (r: Response) => Promise<unknown>) =>
         parse(Response.json({ results: [] })),
@@ -319,4 +330,49 @@ describe("tavily client X-Client-Source header", () => {
       expect(writeCache).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("tavily client cancellation during credential resolution", () => {
+  let runTavilySearch: typeof import("./tavily-client.js").runTavilySearch;
+  let runTavilyExtract: typeof import("./tavily-client.js").runTavilyExtract;
+
+  beforeAll(async () => {
+    ({ runTavilySearch, runTavilyExtract } = await import("./tavily-client.js"));
+  });
+
+  beforeEach(() => {
+    postTrustedWebToolsJson.mockReset();
+    writeCache.mockReset();
+    readCache.mockReset();
+    resolveTavilyApiKey.mockReset();
+    // A warm cache entry is what makes this observable: without a post-resolution
+    // abort check the aborted call returns this as a successful result.
+    readCache.mockReturnValue({ value: { results: [] } });
+  });
+
+  it("runTavilySearch rejects instead of returning a cached result", async () => {
+    const controller = new AbortController();
+    resolveTavilyApiKey.mockImplementationOnce(async () => {
+      controller.abort(new Error("aborted while resolving the credential"));
+      return { apiKey: "test-key" };
+    });
+
+    await expect(runTavilySearch({ query: "test query", signal: controller.signal })).rejects.toBe(
+      controller.signal.reason,
+    );
+    expect(postTrustedWebToolsJson).not.toHaveBeenCalled();
+  });
+
+  it("runTavilyExtract rejects instead of returning a cached result", async () => {
+    const controller = new AbortController();
+    resolveTavilyApiKey.mockImplementationOnce(async () => {
+      controller.abort(new Error("aborted while resolving the credential"));
+      return { apiKey: "test-key" };
+    });
+
+    await expect(
+      runTavilyExtract({ urls: ["https://example.com"], signal: controller.signal }),
+    ).rejects.toBe(controller.signal.reason);
+    expect(postTrustedWebToolsJson).not.toHaveBeenCalled();
+  });
 });

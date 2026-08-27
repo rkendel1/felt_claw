@@ -17,6 +17,7 @@ import {
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   DEFAULT_TAVILY_BASE_URL,
+  describeMissingTavilyApiKey,
   resolveTavilyApiKey,
   resolveTavilyBaseUrl,
   resolveTavilyExtractTimeoutSeconds,
@@ -138,11 +139,13 @@ export async function runTavilySearch(
   params: TavilySearchParams,
 ): Promise<Record<string, unknown>> {
   params.signal?.throwIfAborted();
-  const apiKey = resolveTavilyApiKey(params.cfg);
+  const keyResolution = await resolveTavilyApiKey(params.cfg);
+  // Credential resolution can await an exec/file/store secret provider, so re-check
+  // the abort signal before a cached result could be returned as success.
+  params.signal?.throwIfAborted();
+  const apiKey = keyResolution.apiKey;
   if (!apiKey) {
-    throw new Error(
-      "web_search (tavily) needs a Tavily API key. Set TAVILY_API_KEY in the Gateway environment, or configure plugins.entries.tavily.config.webSearch.apiKey.",
-    );
+    throw new Error(describeMissingTavilyApiKey("web_search (tavily)", keyResolution));
   }
   const count =
     typeof params.maxResults === "number" && Number.isFinite(params.maxResults)
@@ -271,11 +274,13 @@ export async function runTavilyExtract(
   params: TavilyExtractParams,
 ): Promise<Record<string, unknown>> {
   params.signal?.throwIfAborted();
-  const apiKey = resolveTavilyApiKey(params.cfg);
+  const keyResolution = await resolveTavilyApiKey(params.cfg);
+  // Credential resolution can await an exec/file/store secret provider, so re-check
+  // the abort signal before a cached result could be returned as success.
+  params.signal?.throwIfAborted();
+  const apiKey = keyResolution.apiKey;
   if (!apiKey) {
-    throw new Error(
-      "tavily_extract needs a Tavily API key. Set TAVILY_API_KEY in the Gateway environment, or configure plugins.entries.tavily.config.webSearch.apiKey.",
-    );
+    throw new Error(describeMissingTavilyApiKey("tavily_extract", keyResolution));
   }
   const baseUrl = resolveTavilyBaseUrl(params.cfg);
   const timeoutSeconds = resolveTavilyExtractTimeoutSeconds(params.timeoutSeconds);
