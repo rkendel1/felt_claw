@@ -85,6 +85,7 @@ import {
 } from "./pending-final-delivery.js";
 import { getPreparedReplyDispatchRuntime } from "./prepared-reply-dispatch-context.js";
 import { attachProgressNarratorToReplyOptions } from "./progress-narrator.js";
+import { cleanHostWorkspaceStaging } from "./queue.js";
 import { createReplyTimingTracker } from "./reply-timing-tracker.js";
 import { resolveRuntimePolicySessionKey } from "./runtime-policy-session-key.js";
 import { initSessionState, resolveReplySessionPreprocessingState } from "./session.js";
@@ -686,7 +687,7 @@ export async function getReplyFromConfig(
   const optsWithSessionSkillOverrides = sessionEntry.toolOverrides?.skills
     ? { ...optsWithCommandQueueOverride, skillOverrides: sessionEntry.toolOverrides.skills }
     : optsWithCommandQueueOverride;
-  const resolvedOpts = attachProgressNarratorToReplyOptions({
+  let resolvedOpts = attachProgressNarratorToReplyOptions({
     cfg,
     agentId,
     userMessage: finalized.agentText,
@@ -1127,7 +1128,6 @@ export async function getReplyFromConfig(
   cleanedBody = inlineActionResult.cleanedBody;
   const explicitSkillSelections = inlineActionResult.explicitSkillSelections;
   const queueModeOverride = inlineActionResult.queueModeOverride;
-  const preparedReplyOpts = withExtractedFileImages(resolvedOpts, extractedFileImages);
   abortedLastRun = inlineActionResult.abortedLastRun ?? abortedLastRun;
   const runAutoFallbackPrimaryProbe = directives.hasModelDirective
     ? undefined
@@ -1227,6 +1227,12 @@ export async function getReplyFromConfig(
       }),
     );
     stagedAttachmentPaths = stageResult.staged;
+    if (stageResult.hostWorkspaceStagingDir) {
+      resolvedOpts = {
+        ...resolvedOpts,
+        hostWorkspaceStagingDir: stageResult.hostWorkspaceStagingDir,
+      };
+    }
   }
 
   if (
@@ -1253,7 +1259,7 @@ export async function getReplyFromConfig(
   }
 
   logResolverTiming("milestone", "before_run_prepared_reply");
-  const replyResult = await traceGetReplyPhase("reply.run_prepared_reply", () =>
+  const runPreparedReplyPromise = traceGetReplyPhase("reply.run_prepared_reply", () =>
     runPreparedReply({
       ctx,
       sessionCtx,
@@ -1291,7 +1297,16 @@ export async function getReplyFromConfig(
       perMessageQueueMode,
       perMessageQueueOptions,
       typing,
-      opts: queueModeOverride ? { ...preparedReplyOpts, queueModeOverride } : preparedReplyOpts,
+      opts: {
+        ...(queueModeOverride
+          ? { ...withExtractedFileImages(resolvedOpts, extractedFileImages), queueModeOverride }
+          : withExtractedFileImages(resolvedOpts, extractedFileImages)),
+        onHostStagingDelegated: () => {
+          if (resolvedOpts) {
+            delete resolvedOpts.hostWorkspaceStagingDir;
+          }
+        },
+      },
       defaultModel,
       timeoutMs,
       isNewSession,
@@ -1308,6 +1323,16 @@ export async function getReplyFromConfig(
       autoFallbackPrimaryProbe: runAutoFallbackPrimaryProbe,
     }),
   );
+
+  let replyResult: ReplyPayload | ReplyPayload[] | undefined;
+  try {
+    replyResult = await runPreparedReplyPromise;
+  } catch (err) {
+    if (resolvedOpts?.hostWorkspaceStagingDir) {
+      cleanHostWorkspaceStaging(resolvedOpts);
+    }
+    throw err;
+  }
   logResolverTiming("completed", "prepared_reply");
   return replyResult;
 }
