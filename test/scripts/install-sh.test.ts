@@ -3139,7 +3139,7 @@ EOF
     chmodSync(join(home, ".bash_profile"), 0o000);
 
     try {
-      const script = `source "${SCRIPT_PATH}"; ensure_user_local_bin_on_path`;
+      const shellCmd = `source "${SCRIPT_PATH}"; ensure_user_local_bin_on_path`;
       let result: ReturnType<typeof spawnSync>;
       if (process.getuid?.() === 0) {
         chmodSync(tmp, 0o755);
@@ -3148,7 +3148,7 @@ EOF
         chownSync(join(home, ".bash_login"), 65534, 65534);
         result = spawnSync(
           "setpriv",
-          ["--reuid=65534", "--regid=65534", "--clear-groups", "bash", "-c", script],
+          ["--reuid=65534", "--regid=65534", "--clear-groups", "bash", "-c", shellCmd],
           {
             encoding: "utf8",
             env: {
@@ -3163,7 +3163,11 @@ EOF
           },
         );
       } else {
-        result = runInstallShell(script, { HOME: home, PATH: "/usr/bin:/bin", SHELL: "/bin/bash" });
+        result = runInstallShell(shellCmd, {
+          HOME: home,
+          PATH: "/usr/bin:/bin",
+          SHELL: "/bin/bash",
+        });
       }
 
       expect(result.status).toBe(0);
@@ -3216,7 +3220,7 @@ EOF
     chmodSync(profile, 0o400);
 
     try {
-      const script = `source "${SCRIPT_PATH}"; persist_path_line_to_profile "$HOME/.profile" 'export PATH="$HOME/.local/bin:$PATH"'`;
+      const shellCmd = `source "${SCRIPT_PATH}"; persist_path_line_to_profile "$HOME/.profile" 'export PATH="$HOME/.local/bin:$PATH"'`;
       let result: ReturnType<typeof spawnSync>;
       if (process.getuid?.() === 0) {
         chmodSync(tmp, 0o755);
@@ -3224,7 +3228,7 @@ EOF
         chownSync(profile, 65534, 65534);
         result = spawnSync(
           "setpriv",
-          ["--reuid=65534", "--regid=65534", "--clear-groups", "bash", "-c", script],
+          ["--reuid=65534", "--regid=65534", "--clear-groups", "bash", "-c", shellCmd],
           {
             encoding: "utf8",
             env: {
@@ -3238,7 +3242,7 @@ EOF
           },
         );
       } else {
-        result = runInstallShell(script, { HOME: home, PATH: "/usr/bin:/bin" });
+        result = runInstallShell(shellCmd, { HOME: home, PATH: "/usr/bin:/bin" });
       }
 
       expect(result.status).toBe(0);
@@ -3341,7 +3345,9 @@ EOF
 
     try {
       const result = runInstallShell(
-        `source "${SCRIPT_PATH}"; persist_shell_path_prepend "$HOME/.local/bin" '\$HOME/.local/bin'`,
+        `source "${SCRIPT_PATH}"; persist_shell_path_prepend "$HOME/.local/bin" '` +
+          "$HOME/.local/bin" +
+          `'`,
         { HOME: home, PATH: "/usr/bin:/bin", SHELL: "/bin/bash" },
       );
 
@@ -3578,6 +3584,95 @@ EOF
     expect(result.stdout).toContain("semver=v2026.5.12-beta.3");
     expect(result.stdout).toContain("beta=v2026.5.12-beta.3");
     expect(result.stdout).toContain("main=main");
+  });
+
+  it("does not fall back to an older base tag for npm correction releases", () => {
+    // Silent vX.Y.Z-N -> vX.Y.Z substitution installs different code than npm
+    // latest and was rejected (openclaw.ai#218 / openclaw#112754 review).
+    expect(script).not.toContain("npm_republish_git_tag_fallback");
+    expect(script).not.toMatch(/trying \$\{fallback_ref\}|trying v\$\{/);
+    expect(script).toContain("Correction releases must publish an immutable tag");
+    expect(script).toContain("assert_git_checkout_matches_ref");
+    expect(script).toContain("--no-git-update skips pull only");
+    expect(script).toContain("still resolve, check out, and");
+  });
+
+  it("does not resolve npm release tags when the existing git checkout is dirty", () => {
+    // Dirty trees skip checkout/update; resolving npm/latest first would fail-closed
+    // on missing tags even though the tree is intentionally left alone (#112754 P1).
+    expect(script).toContain("Dirty checkout ref:");
+    expect(script).toContain("Do not call resolve_git_openclaw_ref");
+    expect(script).toMatch(/local changes; skipping git checkout\/update[\s\S]*Dirty checkout ref/);
+  });
+
+  it("asserts package.json version matches the checked-out version tag", () => {
+    const home = (() => {
+      const result = runInstallShell(`
+        set -euo pipefail
+        source "${SCRIPT_PATH}"
+        tmp="$(mktemp -d)"
+        printf '%s\\n' '{"name":"openclaw","version":"2026.7.1"}' > "$tmp/package.json"
+        if assert_git_checkout_matches_ref "$tmp" v2026.7.1-2; then
+          printf 'mismatch_allowed=1\\n'
+        else
+          printf 'mismatch_rejected=1\\n'
+        fi
+        printf '%s\\n' '{"name":"openclaw","version":"2026.7.1-2"}' > "$tmp/package.json"
+        if assert_git_checkout_matches_ref "$tmp" v2026.7.1-2; then
+          printf 'match_ok=1\\n'
+        else
+          printf 'match_failed=1\\n'
+        fi
+        if assert_git_checkout_matches_ref "$tmp" main; then
+          printf 'main_skip=1\\n'
+        fi
+        rm -rf "$tmp"
+      `);
+      return result;
+    })();
+
+    expect(home.status).toBe(0);
+    expect(home.stdout).toContain("mismatch_rejected=1");
+    expect(home.stdout).not.toContain("mismatch_allowed=1");
+    expect(home.stdout).toContain("match_ok=1");
+    expect(home.stdout).toContain("main_skip=1");
+    expect(home.stderr + home.stdout).toMatch(/version mismatch|expected 2026\.7\.1-2/i);
+  });
+
+  it("fails closed when a version tag is missing instead of downgrading", () => {
+    const result = runInstallShell(`
+      set -euo pipefail
+      source "${SCRIPT_PATH}"
+      git() {
+        if [[ "$1" == "-C" && "$3" == "ls-remote" ]]; then
+          return 1
+        fi
+        if [[ "$1" == "-C" && "$3" == "fetch" ]]; then
+          return 0
+        fi
+        if [[ "$1" == "-C" && "$3" == "rev-parse" ]]; then
+          return 1
+        fi
+        return 1
+      }
+      run_quiet_step() {
+        shift
+        "$@"
+      }
+      ui_error() { printf 'error=%s\\n' "$*" >&2; }
+      ui_info() { printf 'info=%s\\n' "$*"; }
+      set +e
+      checkout_git_openclaw_ref /repo v2026.7.1-2
+      code=$?
+      set -e
+      printf 'exit=%s\\n' "$code"
+    `);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain("exit=1");
+    expect(result.stderr + result.stdout).toContain("Requested git version not found: v2026.7.1-2");
+    expect(result.stderr + result.stdout).toMatch(/immutable tag|install-method npm/i);
+    expect(result.stderr + result.stdout).not.toMatch(/trying v2026\.7\.1[^-]/);
   });
 
   it("fetches moving git refs without tags for git installs", () => {
