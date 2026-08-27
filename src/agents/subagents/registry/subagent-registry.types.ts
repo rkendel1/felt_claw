@@ -274,6 +274,8 @@ export type SubagentRunRecord = {
   browserCleanupDispatchedAt?: number;
   /** Set immediately before irreversible sessions.delete cleanup is dispatched. */
   deleteCleanupDispatchedAt?: number;
+  /** Set only after sessions.delete succeeded or the child identity already changed. */
+  deleteCleanupCompletedAt?: number;
   /** Durable outbox marker for parent/external completion delivery. */
   delivery?: SubagentCompletionDeliveryState;
   /** Durable top-level requester wake obligation, replayed after restart. */

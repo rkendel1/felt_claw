@@ -24,6 +24,9 @@ export function normalizeSubagentRunState(entry: SubagentRunRecord): SubagentRun
   entry.deleteCleanupDispatchedAt = Number.isFinite(entry.deleteCleanupDispatchedAt)
     ? entry.deleteCleanupDispatchedAt
     : undefined;
+  entry.deleteCleanupCompletedAt = Number.isFinite(entry.deleteCleanupCompletedAt)
+    ? entry.deleteCleanupCompletedAt
+    : undefined;
   entry.suppressCompletionDelivery = entry.suppressCompletionDelivery === true ? true : undefined;
   entry.terminalOwner =
     entry.terminalOwner === "interrupted-recovery" &&

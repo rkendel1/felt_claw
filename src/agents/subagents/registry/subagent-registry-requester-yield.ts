@@ -1,5 +1,6 @@
 /** Settles durable child ownership when the spawning requester turn ends. */
 import type { AcceptedSessionSpawn } from "../../accepted-session-spawn.js";
+import { retireOrRetainSubagentRun } from "./subagent-registry-helpers.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
 /** Persists explicit yield intent before the requester run is aborted. */
@@ -90,6 +91,8 @@ export function settleRequesterTurnAfterSessionSpawns(params: {
     requesterTurnRunId: entry.requesterTurnRunId,
     requesterTurnYielded: entry.requesterTurnYielded,
     retireAfterRequesterTurn: entry.retireAfterRequesterTurn,
+    archiveAtMs: entry.archiveAtMs,
+    cleanupCompletedAt: entry.cleanupCompletedAt,
   }));
   const requesterAlreadyDeliveredFinal =
     params.requesterYielded &&
@@ -153,7 +156,11 @@ export function settleRequesterTurnAfterSessionSpawns(params: {
           entry.requesterSettleWake.retireAfterSettle = true;
           entry.retireAfterRequesterTurn = undefined;
         } else {
-          params.runs.delete(entry.runId);
+          retireOrRetainSubagentRun({
+            runs: params.runs,
+            runId: entry.runId,
+            entry,
+          });
         }
       }
     }
@@ -169,6 +176,16 @@ export function settleRequesterTurnAfterSessionSpawns(params: {
       entry.requesterTurnRunId = previous?.requesterTurnRunId;
       entry.requesterTurnYielded = previous?.requesterTurnYielded;
       entry.retireAfterRequesterTurn = previous?.retireAfterRequesterTurn;
+      if (previous?.archiveAtMs === undefined) {
+        delete entry.archiveAtMs;
+      } else {
+        entry.archiveAtMs = previous.archiveAtMs;
+      }
+      if (previous?.cleanupCompletedAt === undefined) {
+        delete entry.cleanupCompletedAt;
+      } else {
+        entry.cleanupCompletedAt = previous.cleanupCompletedAt;
+      }
     });
     throw error;
   }

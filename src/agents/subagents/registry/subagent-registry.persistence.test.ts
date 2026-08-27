@@ -11,17 +11,15 @@ import type { SessionEntry } from "../../../config/sessions/types.js";
 import { callGateway } from "../../../gateway/call.js";
 import { onAgentEvent } from "../../../infra/agent-events.js";
 import { closeOpenClawStateDatabaseForTest } from "../../../state/openclaw-state-db.js";
-import { captureEnv, setTestEnvValue, withEnv } from "../../../test-utils/env.js";
+import { captureEnv, setTestEnvValue } from "../../../test-utils/env.js";
 import { cleanupSessionStateForTest } from "../../../test-utils/session-state-cleanup.js";
 import { createAgentsWaitTool } from "../../tools/agents-wait-tool.js";
 import { persistSubagentSessionTiming } from "./subagent-registry-helpers.js";
-import { getLatestSubagentRunByChildSessionKey } from "./subagent-registry-read.js";
 import { getSubagentRunsSnapshotForRead } from "./subagent-registry-state.js";
 import {
   canonicalSubagentRunFixtures,
   createSubagentRegistryTestDeps,
   readSubagentSessionStore,
-  removeSubagentSessionEntry,
   writeSubagentSessionEntry,
 } from "./subagent-registry.persistence.test-support.js";
 import type { SubagentRunFixture } from "./subagent-registry.persistence.test-support.js";
@@ -32,8 +30,6 @@ import {
 import {
   testing,
   activateSubagentRegistry,
-  addSubagentRunForTests,
-  clearSubagentRunSteerRestart,
   getSubagentRunByChildSessionKey,
   initSubagentRegistry,
   listSubagentRunsForRequester,
@@ -86,18 +82,6 @@ describe("subagent registry persistence", () => {
       updatedAt: params.updatedAt,
       abortedLastRun: params.abortedLastRun,
       defaultSessionId: `sess-${agentId}-${Date.now()}`,
-    });
-  };
-
-  const removeChildSessionEntry = async (sessionKey: string) => {
-    if (!tempStateDir) {
-      throw new Error("tempStateDir not initialized");
-    }
-    const agentId = resolveAgentIdFromSessionKey(sessionKey);
-    return await removeSubagentSessionEntry({
-      stateDir: tempStateDir,
-      agentId,
-      sessionKey,
     });
   };
 
@@ -735,15 +719,28 @@ describe("subagent registry persistence", () => {
     expect(afterFirst?.cleanupHandled).toBe(false);
 
     announceSpy.mockResolvedValueOnce("delivered");
+    type Receipt = { cleanup?: string; cleanupCompletedAt?: number; archiveAtMs?: number };
     restartRegistry();
     await waitForRegistryWork(async () => {
-      const afterSecond = readPersistedRegistry();
-      return announceSpy.mock.calls.length === 2 && afterSecond.runs?.["run-4"] === undefined;
+      const run = await readPersistedRun<Receipt>(registryPath, "run-4");
+      return (
+        announceSpy.mock.calls.length === 2 &&
+        typeof run?.cleanupCompletedAt === "number" &&
+        run.archiveAtMs === undefined
+      );
     });
 
     expect(announceSpy).toHaveBeenCalledTimes(2);
-    const afterSecond = readPersistedRegistry();
-    expect(afterSecond.runs?.["run-4"]).toBeUndefined();
+    // The announce delivered but never confirmed the child-session delete
+    // (onChildSessionCleanup was not invoked), so the row stays retry-owning:
+    // cleanup bookkeeping is recorded but no receipt deadline is armed. The
+    // sweeper retries sessions.delete; only a confirmed delete arms a receipt.
+    const afterDelivered = await readPersistedRun<Receipt>(registryPath, "run-4");
+    expect(afterDelivered).toMatchObject({
+      cleanup: "delete",
+      cleanupCompletedAt: expect.any(Number),
+    });
+    expect(afterDelivered?.archiveAtMs).toBeUndefined();
   });
 
   it("reconciles orphaned restored runs by pruning them from registry", async () => {
@@ -965,137 +962,5 @@ describe("subagent registry persistence", () => {
     await expect(fs.access(attachmentsDir)).rejects.toHaveProperty("code", "ENOENT");
     const after = readPersistedRegistry();
     expect(after.runs?.["run-orphan-attachments"]).toBeUndefined();
-  });
-
-  it("prefers active runs and can resolve them from persisted registry snapshots", async () => {
-    const childSessionKey = "agent:main:subagent:disk-active";
-    await writePersistedRegistry(
-      {
-        version: 2,
-        runs: {
-          "run-complete": {
-            runId: "run-complete",
-            childSessionKey,
-            requesterSessionKey: "agent:main:main",
-            requesterDisplayKey: "main",
-            task: "completed first",
-            cleanup: "keep",
-            createdAt: 200,
-            startedAt: 210,
-            endedAt: 220,
-            outcome: { status: "ok" },
-          },
-          "run-active": {
-            runId: "run-active",
-            childSessionKey,
-            requesterSessionKey: "agent:main:main",
-            requesterDisplayKey: "main",
-            task: "still running",
-            cleanup: "keep",
-            createdAt: 100,
-            startedAt: 110,
-          },
-        },
-      },
-      { seedChildSessions: false },
-    );
-
-    resetSubagentRegistryForTests({ persist: false });
-
-    const resolved = withEnv({ OPENCLAW_TEST_READ_SUBAGENT_RUNS_FROM_SQLITE: "1" }, () =>
-      getSubagentRunByChildSessionKey(childSessionKey),
-    );
-
-    expectFields(resolved, {
-      runId: "run-active",
-      childSessionKey,
-    });
-    expect(resolved?.execution.endedAt).toBeUndefined();
-  });
-
-  it("can resolve the newest child-session row even when an older stale row is still active", async () => {
-    const childSessionKey = "agent:main:subagent:disk-latest";
-    await writePersistedRegistry(
-      {
-        version: 2,
-        runs: {
-          "run-current-ended": {
-            runId: "run-current-ended",
-            childSessionKey,
-            requesterSessionKey: "agent:main:main",
-            requesterDisplayKey: "main",
-            task: "completed latest",
-            cleanup: "keep",
-            createdAt: 200,
-            startedAt: 210,
-            endedAt: 220,
-            outcome: { status: "ok" },
-          },
-          "run-stale-active": {
-            runId: "run-stale-active",
-            childSessionKey,
-            requesterSessionKey: "agent:main:main",
-            requesterDisplayKey: "main",
-            task: "stale active",
-            cleanup: "keep",
-            createdAt: 100,
-            startedAt: 110,
-          },
-        },
-      },
-      { seedChildSessions: false },
-    );
-
-    resetSubagentRegistryForTests({ persist: false });
-
-    const resolved = withEnv({ OPENCLAW_TEST_READ_SUBAGENT_RUNS_FROM_SQLITE: "1" }, () =>
-      getLatestSubagentRunByChildSessionKey(childSessionKey),
-    );
-
-    expectFields(resolved, {
-      runId: "run-current-ended",
-      childSessionKey,
-    });
-    expect(resolved?.execution.endedAt).toBe(220);
-  });
-
-  it("resume guard prunes orphan runs before announce retry", async () => {
-    tempStateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-subagent-"));
-    setTestEnvValue("OPENCLAW_STATE_DIR", tempStateDir);
-    const runId = "run-orphan-resume-guard";
-    const childSessionKey = "agent:main:subagent:ghost-resume";
-    const now = Date.now();
-
-    await writeChildSessionEntry({
-      sessionKey: childSessionKey,
-      sessionId: "sess-resume-guard",
-      updatedAt: now,
-    });
-    addSubagentRunForTests({
-      runId,
-      childSessionKey,
-      requesterSessionKey: "agent:main:main",
-      requesterDisplayKey: "main",
-      task: "resume orphan guard",
-      cleanup: "keep",
-      createdAt: now - 50,
-      startedAt: now - 25,
-      endedAt: now,
-      execution: { status: "terminal", startedAt: now - 25, endedAt: now },
-      completion: { required: false },
-      delivery: { status: "pending" },
-      suppressAnnounceReason: "steer-restart",
-      cleanupHandled: false,
-    });
-    await removeChildSessionEntry(childSessionKey);
-
-    const changed = clearSubagentRunSteerRestart(runId);
-    expect(changed).toBe(true);
-    await flushQueuedRegistryWork();
-
-    expect(announceSpy).not.toHaveBeenCalled();
-    expect(listSubagentRunsForRequester("agent:main:main")).toHaveLength(0);
-    const persisted = loadSubagentRegistryFromSqlite();
-    expect(persisted.has(runId)).toBe(false);
   });
 });

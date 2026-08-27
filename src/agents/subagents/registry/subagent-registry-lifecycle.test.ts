@@ -187,6 +187,29 @@ vi.mock("./subagent-registry-helpers.js", () => ({
   persistSubagentSessionTiming: helperMocks.persistSubagentSessionTiming,
   resolveAnnounceRetryDelayMs: (retryCount: number) =>
     Math.min(1_000 * 2 ** Math.max(0, retryCount - 1), 8_000),
+  retireOrRetainSubagentRun: (params: {
+    runs: Map<string, SubagentRunRecord>;
+    runId: string;
+    entry: SubagentRunRecord;
+    now?: number;
+  }) => {
+    if (params.entry.cleanup === "delete") {
+      params.entry.requesterSettleWake = undefined;
+      params.entry.retireAfterRequesterTurn = undefined;
+      if (typeof params.entry.cleanupCompletedAt !== "number") {
+        params.entry.cleanupCompletedAt = params.now ?? Date.now();
+      }
+      const endedAt =
+        typeof params.entry.execution.endedAt === "number" &&
+        Number.isFinite(params.entry.execution.endedAt)
+          ? params.entry.execution.endedAt
+          : (params.now ?? Date.now());
+      params.entry.archiveAtMs = endedAt + 30 * 60_000;
+      return "retained" as const;
+    }
+    params.runs.delete(params.runId);
+    return "deleted" as const;
+  },
   safeRemoveAttachmentsDir: helperMocks.safeRemoveAttachmentsDir,
   updateSubagentArchiveAtMs: () => false,
 }));
@@ -1028,7 +1051,9 @@ describe("subagent registry lifecycle hardening", () => {
 
     releaseDelete?.();
     await waitForLifecycleState(() => expect(getActiveGatewayRootWorkCount()).toBe(0));
-    expect(runs.has(entry.runId)).toBe(false);
+    expect(runs.has(entry.runId)).toBe(true);
+    expect(entry.cleanupCompletedAt).toBeTypeOf("number");
+    expect(entry.archiveAtMs).toBeTypeOf("number");
   });
 
   it("retries a cleanup handoff rejected by restart drain", async () => {
@@ -1903,7 +1928,11 @@ describe("subagent registry lifecycle hardening", () => {
     expect(entry.endedReason).toBe(SUBAGENT_ENDED_REASON_COMPLETE);
 
     releaseDelete?.();
-    await waitForLifecycleState(() => expect(runs.has(entry.runId)).toBe(false));
+    await waitForLifecycleState(() => {
+      expect(runs.has(entry.runId)).toBe(true);
+      expect(entry.cleanupCompletedAt).toBeTypeOf("number");
+      expect(entry.archiveAtMs).toBeTypeOf("number");
+    });
   });
 
   it("rejects a yield after announce cleanup hands off delete dispatch", async () => {
@@ -1930,7 +1959,11 @@ describe("subagent registry lifecycle hardening", () => {
     expect(entry.endedReason).toBe(SUBAGENT_ENDED_REASON_COMPLETE);
 
     releaseAnnounce?.();
-    await waitForLifecycleState(() => expect(runs.has(entry.runId)).toBe(false));
+    await waitForLifecycleState(() => {
+      expect(runs.has(entry.runId)).toBe(true);
+      expect(entry.cleanupCompletedAt).toBeTypeOf("number");
+      expect(entry.archiveAtMs).toBeTypeOf("number");
+    });
   });
 
   it.each([
@@ -3496,7 +3529,11 @@ describe("subagent registry lifecycle hardening", () => {
     );
     expect(runSubagentAnnounceFlow).not.toHaveBeenCalled();
     expect(hasDeliveredTaskStatusUpdate(entry.runId)).toBe(false);
-    await waitForLifecycleState(() => expect(runs.has(entry.runId)).toBe(false));
+    await waitForLifecycleState(() => {
+      expect(runs.has(entry.runId)).toBe(true);
+      expect(entry.cleanupCompletedAt).toBeTypeOf("number");
+      expect(entry.archiveAtMs).toBeTypeOf("number");
+    });
     expect(entry.delivery?.announcedAt).toBeUndefined();
   });
 
@@ -4596,7 +4633,85 @@ describe("requester settle wake trigger", () => {
       runIds: readonly string[],
     ) => void;
     completeBatch([entry.runId]);
-    expect(runs.has(entry.runId)).toBe(false);
+    expect(runs.has(entry.runId)).toBe(true);
+    expect(entry.requesterSettleWake).toBeUndefined();
+    expect(entry.cleanupCompletedAt).toBe(5_000);
+    expect(entry.archiveAtMs).toBe(4_000 + 30 * 60_000);
+  });
+
+  it("rolls back retained delete-cleanup receipt fields when settle-wake batch persistence fails", () => {
+    const entry = createRunEntry({ endedAt: 4_000, cleanup: "delete" });
+    const runs = new Map([[entry.runId, entry]]);
+    const settleWake = vi.fn(async () => false);
+    let persistCalls = 0;
+    const persistOrThrow = vi.fn(() => {
+      persistCalls += 1;
+      // First call persists the pending settle wake; second call is receipt retirement.
+      if (persistCalls >= 2) {
+        throw new Error("sqlite unavailable");
+      }
+    });
+    const controller = createLifecycleController({
+      entry,
+      runs,
+      persistOrThrow,
+      maybeWakeRequesterAfterAllChildrenSettled: settleWake,
+    });
+
+    controller.completeCleanupBookkeeping({
+      runId: entry.runId,
+      entry,
+      cleanup: "delete",
+      completedAt: 5_000,
+    });
+    const completeBatch = firstCallArg(settleWake).completeBatch as (
+      runIds: readonly string[],
+    ) => void;
+    expect(() => completeBatch([entry.runId])).toThrow("sqlite unavailable");
+    expect(runs.has(entry.runId)).toBe(true);
+    expect(entry.requesterSettleWake).toEqual({
+      status: "pending",
+      attemptCount: 0,
+      retireAfterSettle: true,
+    });
+    expect(entry.archiveAtMs).toBeUndefined();
+    // cleanupCompletedAt was set when the settle wake was first persisted.
+    expect(entry.cleanupCompletedAt).toBe(5_000);
+  });
+
+  it("rolls back retained delete-cleanup receipt fields when skipRequesterSettleWake persistence fails", () => {
+    const entry = createRunEntry({
+      endedAt: 4_000,
+      cleanup: "delete",
+      requesterSettleWake: { status: "pending", attemptCount: 0, retireAfterSettle: true },
+    });
+    const runs = new Map([[entry.runId, entry]]);
+    const persistOrThrow = vi.fn(() => {
+      throw new Error("sqlite unavailable");
+    });
+    const controller = createLifecycleController({
+      entry,
+      runs,
+      persistOrThrow,
+    });
+
+    expect(() =>
+      controller.completeCleanupBookkeeping({
+        runId: entry.runId,
+        entry,
+        cleanup: "delete",
+        completedAt: 5_000,
+        skipRequesterSettleWake: true,
+      }),
+    ).toThrow("sqlite unavailable");
+    expect(runs.has(entry.runId)).toBe(true);
+    expect(entry.requesterSettleWake).toEqual({
+      status: "pending",
+      attemptCount: 0,
+      retireAfterSettle: true,
+    });
+    expect(entry.archiveAtMs).toBeUndefined();
+    expect(entry.cleanupCompletedAt).toBeUndefined();
   });
 
   it("emits cleanup effects when settle retirement wins before detached tails start", async () => {
@@ -5078,7 +5193,10 @@ describe("requester settle wake trigger", () => {
     });
 
     expect(persistOrThrow).toHaveBeenCalledOnce();
-    expect(runs.has(entry.runId)).toBe(false);
+    expect(runs.has(entry.runId)).toBe(true);
+    expect(entry.requesterSettleWake).toBeUndefined();
+    expect(entry.cleanupCompletedAt).toBe(5_000);
+    expect(entry.archiveAtMs).toBe(4_000 + 30 * 60_000);
     await waitForLifecycleState(() => {
       expect(
         internalSessionEffectsMocks.removeInternalSessionEffectsSession,
