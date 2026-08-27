@@ -3140,6 +3140,7 @@ EOF`,
     expect(result).toEqual({
       execCommandOverride: undefined,
       allowWithoutEnforcedCommand: true,
+      revalidateBeforeExecution: expect.any(Function),
     });
     expect(createAndRegisterDefaultExecApprovalRequestMock).toHaveBeenCalledTimes(1);
     expect(sendExecApprovalFollowupResultMock).not.toHaveBeenCalled();
