@@ -25,10 +25,16 @@ import {
 import { isSlackApprovalAuthorizedSender } from "../../approval-auth.js";
 import { isSlackExecApprovalAuthorizedSender } from "../../exec-approvals.js";
 import { dispatchSlackPluginInteractiveHandler } from "../../interactive-dispatch.js";
+import {
+  buildSlackPollMessage,
+  createSlackPollStoreState,
+  decodeSlackPollVoteAction,
+} from "../../polls.js";
 import { decodeSlackQuestionAction, resolveSlackQuestionAction } from "../../question-actions.js";
 import {
   isSlackApprovalActionId,
   isSlackCallbackActionId,
+  isSlackPollVoteActionId,
   isSlackQuestionActionId,
   SLACK_REPLY_BUTTON_ACTION_ID,
   SLACK_REPLY_LINK_ACTION_ID,
@@ -1151,6 +1157,49 @@ async function handleSlackBlockAction(params: {
       userId: parsed.userId,
       respond: async (text) => await respondEphemeral(respond, text),
     });
+    return;
+  }
+  if (isSlackPollVoteActionId(parsed.actionId)) {
+    const vote = decodeSlackPollVoteAction(parsed.actionId, parsed.actionSummary.value);
+    if (!vote) {
+      await respondEphemeral(respond, "This poll option is invalid or expired.");
+      return;
+    }
+    const auth = await authorizeSlackBlockAction({
+      ctx: params.ctx,
+      eventScope,
+      parsed,
+      respond,
+    });
+    if (!auth.allowed) {
+      return;
+    }
+    const pollStore = createSlackPollStoreState();
+    const updated = await pollStore.recordVote({
+      pollId: vote.pollId,
+      voterId: parsed.userId,
+      selections: [vote.optionIndex],
+    });
+    if (!updated) {
+      await respondEphemeral(respond, "This poll is no longer active.");
+      return;
+    }
+    const built = buildSlackPollMessage({
+      question: updated.question,
+      options: updated.options,
+      maxSelections: updated.maxSelections,
+      pollId: updated.id,
+      votes: updated.votes,
+    });
+    await updateSlackInteractionMessage({
+      ctx: params.ctx,
+      eventScope,
+      channelId: parsed.channelId,
+      messageTs: parsed.messageTs,
+      text: built.text,
+      blocks: built.blocks,
+    });
+    await respondEphemeral(respond, "Your vote has been recorded.");
     return;
   }
   const pluginInteractionData = buildSlackPluginInteractionData({
