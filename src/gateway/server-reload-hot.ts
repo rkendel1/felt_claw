@@ -175,19 +175,6 @@ export function createGatewayReloadHandlers(params: GatewayReloadHandlerParams) 
       isTruthyEnvValue(candidateEnv.OPENCLAW_SKIP_PROVIDERS);
     const channelReloadTargets = () =>
       new Set<ChannelKind>([...channelsToRestart, ...restartChannelAccounts.keys()]);
-    const getChannelAutostartSuppression = () => params.getChannelAutostartSuppression?.() ?? null;
-    const logSuppressedChannelRestart = (
-      channels: ReadonlySet<ChannelKind>,
-      action: string,
-    ): void => {
-      const suppression = getChannelAutostartSuppression();
-      if (!suppression) {
-        return;
-      }
-      params.logChannels.info(
-        `${action} suppressed by crash-loop breaker for channels: ${[...channels].join(", ")}`,
-      );
-    };
     const commitRuntime = async (onCommit?: () => void) => {
       if (runtimeCommitted) {
         return;
@@ -216,6 +203,7 @@ export function createGatewayReloadHandlers(params: GatewayReloadHandlerParams) 
         }
         applyGatewayLaneConcurrency(laneConcurrency);
         runtimeCommitted = true;
+        publication?.onCommitted?.();
         onCommit?.();
         setGatewaySigusr1RestartPolicy({ allowExternal: isRestartEnabled(nextConfig) });
         if (plan.restartCron) {
@@ -530,6 +518,7 @@ export function createGatewayReloadHandlers(params: GatewayReloadHandlerParams) 
             nextConfig,
             // Without a managed publication, the direct caller's input is itself authored.
             sourceConfig: publication ? publication.sourceConfig : nextConfig,
+            pluginMetadata: publication?.pluginMetadata,
             changedPaths: plan.changedPaths,
             beforeReplace: stopChannelsBeforePluginReplace,
             commitRuntime,
@@ -616,7 +605,7 @@ export function createGatewayReloadHandlers(params: GatewayReloadHandlerParams) 
       await mrReload.refreshModelRuntimeAfterHotReload({
         config: nextConfig,
         agentIds: modelRuntimeAgentIds,
-        pluginMetadataSnapshot: params.getPluginMetadataSnapshot?.(),
+        pluginMetadata: params.getPluginMetadata?.(),
       });
     } catch (err) {
       scheduleRecoveryRestart("prepared model runtime reload", err);
@@ -691,9 +680,7 @@ export function createGatewayReloadHandlers(params: GatewayReloadHandlerParams) 
         "skipping channel reload (OPENCLAW_SKIP_CHANNELS=1 or OPENCLAW_SKIP_PROVIDERS=1)",
       pluginReloadAborted,
       isLifecycleReloadAborted,
-      getChannelAutostartSuppression,
       channelReloadTargets,
-      logSuppressedChannelRestart,
       scheduleRecoveryRestart,
     });
 

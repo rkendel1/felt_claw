@@ -1,4 +1,6 @@
 import { vi } from "vitest";
+import { getInstalledPluginIndexInstallRecordsCacheGeneration } from "../plugins/installed-plugin-index-record-cache.js";
+import { resolvePluginMetadataEnvFingerprint } from "../plugins/plugin-metadata-env.js";
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
 import type { AuthStorageData } from "./sessions/auth-storage.js";
 
@@ -12,6 +14,7 @@ type StaticCatalogResolver = ReturnType<CreateStaticCatalogResolver>;
 
 const preparedModelRuntimeMocks = vi.hoisted(() => ({
   pluginMetadataSnapshot: {
+    discovery: { candidates: [], diagnostics: [] },
     plugins: [],
     pluginIds: [],
     index: { plugins: [] },
@@ -56,7 +59,8 @@ const preparedModelRuntimeMocks = vi.hoisted(() => ({
     agentDir: "/tmp/agent",
     wrote: false,
   })),
-  loadAgentRuntimePluginRegistryHandle: vi.fn(),
+  loadAgentRuntimePluginRegistryHandle:
+    vi.fn<typeof import("./runtime-plugins.js").loadAgentRuntimePluginRegistryHandle>(),
   loadStaticCatalog: vi.fn<LoadStaticCatalog>(async () => []),
   planOpenClawModelsJsonSource: vi.fn(async (...args: unknown[]) => ({
     agentDir: String(args[1]),
@@ -86,6 +90,32 @@ vi.mock("../plugins/plugin-metadata-snapshot.js", () => ({
   isPluginMetadataSnapshotCompatible: () => true,
   loadPluginMetadataSnapshot: () => preparedModelRuntimeMocks.pluginMetadataSnapshot,
   resolvePluginMetadataSnapshot: () => preparedModelRuntimeMocks.pluginMetadataSnapshot,
+  projectPluginMetadataSnapshot: (
+    snapshot: import("../plugins/plugin-metadata-snapshot.types.js").PluginMetadataSnapshot,
+  ) => snapshot,
+}));
+
+vi.mock("../plugins/plugin-metadata-collection.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../plugins/plugin-metadata-collection.js")>()),
+  preparePluginMetadata: ({
+    workspaceDir,
+    env,
+  }: {
+    workspaceDir?: string;
+    env?: NodeJS.ProcessEnv;
+  }) => ({
+    workspaces: new Map([[workspaceDir, preparedModelRuntimeMocks.pluginMetadataSnapshot]]),
+    configWorkspaceDirs: [workspaceDir],
+    agentWorkspaceDirs: new Map(
+      workspaceDir ? [["default", workspaceDir]] : preparedModelRuntimeMocks.configuredWorkspaces,
+    ),
+    installRecordsGeneration: getInstalledPluginIndexInstallRecordsCacheGeneration(),
+    envFingerprint: resolvePluginMetadataEnvFingerprint(env),
+    selectedSnapshot: preparedModelRuntimeMocks.pluginMetadataSnapshot,
+    manifestRegistry: preparedModelRuntimeMocks.pluginMetadataSnapshot.manifestRegistry,
+    plugins: preparedModelRuntimeMocks.pluginMetadataSnapshot.plugins,
+    owners: preparedModelRuntimeMocks.pluginMetadataSnapshot.owners,
+  }),
 }));
 
 vi.mock("./prepared-model-catalog-worker.js", () => ({
@@ -303,8 +333,8 @@ vi.mock("./models-config.providers.implicit.js", () => ({
 }));
 
 vi.mock("./runtime-plugins.js", () => ({
-  loadAgentRuntimePluginRegistryHandle: (...args: unknown[]) =>
-    preparedModelRuntimeMocks.loadAgentRuntimePluginRegistryHandle(...args),
+  loadAgentRuntimePluginRegistryHandle:
+    preparedModelRuntimeMocks.loadAgentRuntimePluginRegistryHandle,
 }));
 
 vi.mock("./embedded-agent-runner/model.static-catalog.js", () => ({
