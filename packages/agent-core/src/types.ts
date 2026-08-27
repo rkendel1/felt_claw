@@ -321,6 +321,16 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
   getFollowUpMessages?: () => Promise<AgentMessage[]>;
 
   /**
+   * Restore messages drained from steering/follow-up queues when the run aborts
+   * before they are injected into the transcript. Called with the drained
+   * messages and their source so each returns to its originating queue,
+   * preserving documented delivery semantics.
+   *
+   * Contract: must not throw. Called only from the abort path.
+   */
+  restoreUndeliveredMessages?: (messages: AgentMessage[], source: "steering" | "follow-up") => void;
+
+  /**
    * Tool execution mode.
    * - "sequential": execute tool calls one by one, checking for steering before each starts
    * - "parallel": preflight tool calls sequentially, then execute allowed tools concurrently;

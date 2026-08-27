@@ -297,9 +297,16 @@ async function runLoop(
   let pendingMessages: AgentMessage[] = Array.isArray(initialSteering)
     ? initialSteering
     : await initialSteering;
+  let pendingMessagesSource: "steering" | "follow-up" | null =
+    pendingMessages.length > 0 ? "steering" : null;
   const stopIfAborted = async (): Promise<boolean> => {
     if (!signal?.aborted) {
       return false;
+    }
+    if (pendingMessages.length > 0 && pendingMessagesSource) {
+      config.restoreUndeliveredMessages?.(pendingMessages, pendingMessagesSource);
+      pendingMessages = [];
+      pendingMessagesSource = null;
     }
     // Persist an aborted assistant outcome so session post-processing does not
     // compact or continue from the preceding toolUse message.
@@ -348,6 +355,7 @@ async function runLoop(
       if (pendingMessages.length > 0) {
         const messagesToInject = pendingMessages;
         pendingMessages = [];
+        pendingMessagesSource = null;
         for (const message of messagesToInject) {
           if (message.role === "user") {
             turnTainted = false;
@@ -404,6 +412,7 @@ async function runLoop(
         turnTainted ||= toolResults.some(toolResultTaintsTurn);
         hasMoreToolCalls = !executedToolBatch.terminate;
         pendingMessages = executedToolBatch.steeringMessages;
+        pendingMessagesSource = "steering";
         if (executedToolBatch.intervention) {
           toolLoopRecoveryState.criticalToolLoopSeen = true;
         }
@@ -488,6 +497,7 @@ async function runLoop(
 
         const steering = getSteeringAtCheckpoint(config);
         pendingMessages = Array.isArray(steering) ? steering : await steering;
+        pendingMessagesSource = "steering";
       }
       if (await stopIfAborted()) {
         return;
@@ -495,10 +505,12 @@ async function runLoop(
     }
 
     pendingMessages = (await config.getFollowUpMessages?.()) || [];
+    pendingMessagesSource = pendingMessages.length > 0 ? "follow-up" : null;
     if (pendingMessages.length === 0) {
       // Recheck after the awaited follow-up drain so agent_end cannot strand an accepted steer.
       const finalSteering = getSteeringAtCheckpoint(config);
       pendingMessages = Array.isArray(finalSteering) ? finalSteering : await finalSteering;
+      pendingMessagesSource = "steering";
     }
     if (pendingMessages.length === 0) {
       break;

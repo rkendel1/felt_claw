@@ -194,6 +194,11 @@ class PendingMessageQueue {
     return [first];
   }
 
+  /** Return previously drained messages to the front of the queue. */
+  restore(messages: AgentMessage[]): void {
+    this.messages = [...messages, ...this.messages];
+  }
+
   clear(): void {
     this.messages = [];
   }
@@ -546,6 +551,13 @@ export class Agent {
       getApiKey: this.getApiKey,
       getSteeringMessages,
       getFollowUpMessages: async () => this.followUpQueue.drain(),
+      restoreUndeliveredMessages: (messages, source) => {
+        if (source === "steering") {
+          this.steeringQueue.restore(messages);
+        } else {
+          this.followUpQueue.restore(messages);
+        }
+      },
     };
   }
 
