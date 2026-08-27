@@ -1,6 +1,7 @@
 import { expectDefined } from "@openclaw/normalization-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createExecTool } from "./bash-tools.exec-run.js";
+import { consumeRepairableCodeModeFailure } from "./code-mode-repair-provenance.js";
 import { applyCodeModeCatalog } from "./code-mode.js";
 import {
   createCodeModeHarness,
@@ -44,6 +45,22 @@ describe("Code Mode preflight repair", () => {
       bridgeDispatchStarted: true,
     });
     expect(details.error).toContain("timeout");
+  });
+
+  it("marks an exec host-policy denial as safe to repair", async () => {
+    const exec = createExecTool({ host: "auto", security: "full", ask: "off", sandbox: {} });
+    const execute = vi.spyOn(exec, "execute");
+
+    const details = await runCode('await exec({ command: "echo hi", host: "gateway" });', [exec]);
+
+    expect(execute).toHaveBeenCalledOnce();
+    expect(details).toMatchObject({
+      status: "failed",
+      failurePhase: "bridge",
+      bridgeDispatchStarted: true,
+    });
+    expect(details.error).toContain("exec host not allowed");
+    expect(consumeRepairableCodeModeFailure(details)).toBe(true);
   });
 
   it("keeps mixed bridge settlements non-retryable", async () => {

@@ -6,6 +6,7 @@ import {
 } from "openclaw/plugin-sdk/llm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setPluginToolMeta } from "../plugins/tools.js";
+import { createExecTool } from "./bash-tools.exec-run.js";
 import { applyCodeModeCatalog } from "./code-mode.js";
 import {
   createCodeModeHarness,
@@ -197,6 +198,25 @@ describe("Code Mode agent-loop error recovery", () => {
 
     expect(providerContexts).toHaveLength(3);
     expect(readOnly.execute).toHaveBeenCalledOnce();
+    expect(recover.execute).toHaveBeenCalledOnce();
+    expect(reconciliationCandidates).toBe(0);
+  });
+
+  it("keeps ordinary recovery after exec host policy rejects before dispatch", async () => {
+    const exec = createExecTool({ host: "auto", security: "full", ask: "off", sandbox: {} });
+    const recover = pluginToolWithExecute("recover_task", "Recover the task", async () =>
+      jsonResult({ recovered: true }),
+    );
+
+    const { providerContexts, reconciliationCandidates } = await runCodeModeAgent({
+      hiddenTools: [exec, recover],
+      programs: [
+        'return await exec({ command: "echo hi", host: "gateway" });',
+        "return await recover_task({});",
+      ],
+    });
+
+    expect(providerContexts).toHaveLength(3);
     expect(recover.execute).toHaveBeenCalledOnce();
     expect(reconciliationCandidates).toBe(0);
   });
