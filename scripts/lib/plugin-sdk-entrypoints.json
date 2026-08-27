@@ -274,6 +274,8 @@
   "memory-host-events",
   "memory-host-markdown",
   "memory-host-search",
+  "matrix-source-finalization-runtime",
+  "matrix-source-finalization-test-fixtures",
   "message-tool-delivery-hints",
   "models-provider-runtime",
   "skill-commands-runtime",

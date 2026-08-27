@@ -115,6 +115,22 @@ const replyDispatcherPreparers = new WeakMap<
     normalize: (kind: ReplyDispatchKind, payload: ReplyPayload) => NormalizeReplyOutcome;
   }
 >();
+const deferredReplyDispatcherFactories = new WeakMap<ReplyDispatcher, () => ReplyDispatcher>();
+
+/**
+ * Capture a source dispatcher's delivery pipeline for later queue-owned work.
+ *
+ * Each factory invocation creates a newly tracked dispatcher. It retains the
+ * source transport, normalization, and current before-delivery stages without
+ * reusing the foreground dispatcher's completed pending lifecycle. Foreground
+ * idle/settled callbacks are deliberately excluded; queued presentation owns
+ * its own explicit admission/settlement lifecycle.
+ */
+export function captureDeferredReplyDispatcherFactory(
+  dispatcher: ReplyDispatcher,
+): (() => ReplyDispatcher) | undefined {
+  return deferredReplyDispatcherFactories.get(dispatcher);
+}
 
 /** Associate this turn's finalized prompt with its exact dispatcher without changing the SDK. */
 export function bindReplyDispatcherConversationContext(
@@ -659,6 +675,15 @@ export function createReplyDispatcher(options: ReplyDispatcherOptions): ReplyDis
     owner: dispatcher,
     normalize: (kind, payload) => normalizeForDispatch(kind, payload, true),
   });
+  deferredReplyDispatcherFactories.set(dispatcher, () =>
+    createReplyDispatcher({
+      ...options,
+      beforeDeliver,
+      // A deferred queued delivery is not another foreground run settlement.
+      // Source-owned queued cleanup is carried explicitly in reply options.
+      onIdle: undefined,
+    }),
+  );
   return dispatcher;
 }
 

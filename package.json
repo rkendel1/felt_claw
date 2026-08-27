@@ -1276,6 +1276,9 @@
     "./plugin-sdk/memory-host-search": {
       "default": "./dist/plugin-sdk/memory-host-search.js"
     },
+    "./plugin-sdk/matrix-source-finalization-runtime": {
+      "default": "./dist/plugin-sdk/matrix-source-finalization-runtime.js"
+    },
     "./plugin-sdk/message-tool-delivery-hints": {
       "default": "./dist/plugin-sdk/message-tool-delivery-hints.js"
     },

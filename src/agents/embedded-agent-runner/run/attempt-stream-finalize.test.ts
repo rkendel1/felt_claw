@@ -44,6 +44,9 @@ type FixtureOverrides = {
   flushPartialAssistantText?: () => void;
   getBeforeAgentFinalizeRevisionEntryId?: () => string | undefined;
   getBeforeAgentFinalizeRevisionReason?: () => string | undefined;
+  getBeforeAgentFinalizeRevisionDisableTools?: () => boolean;
+  getBeforeAgentFinalizeRevisionAccepted?: () => (() => Promise<void> | void) | undefined;
+  getBeforeAgentFinalizeDiscarded?: () => boolean;
   repairedRejectedProviderReplay?: boolean;
   runAbortController?: AbortController;
   sessionManager?: SettledInput["prepared"]["sessionRuntime"]["sessionManager"];
@@ -78,6 +81,12 @@ function createFixture(overrides: FixtureOverrides = {}) {
     overrides.getBeforeAgentFinalizeRevisionReason ?? (() => "revision changed");
   const getBeforeAgentFinalizeRevisionEntryId =
     overrides.getBeforeAgentFinalizeRevisionEntryId ?? (() => undefined);
+  const getBeforeAgentFinalizeRevisionDisableTools =
+    overrides.getBeforeAgentFinalizeRevisionDisableTools ?? (() => false);
+  const getBeforeAgentFinalizeRevisionAccepted =
+    overrides.getBeforeAgentFinalizeRevisionAccepted ?? (() => undefined);
+  const getBeforeAgentFinalizeDiscarded =
+    overrides.getBeforeAgentFinalizeDiscarded ?? (() => false);
   const flushPartialAssistantText = overrides.flushPartialAssistantText ?? vi.fn();
   const unsubscribe = vi.fn();
   const subscription = {
@@ -201,6 +210,9 @@ function createFixture(overrides: FixtureOverrides = {}) {
         stopAcceptingSteerMessages: vi.fn(),
         getBeforeAgentFinalizeRevisionReason,
         getBeforeAgentFinalizeRevisionEntryId,
+        getBeforeAgentFinalizeRevisionDisableTools,
+        getBeforeAgentFinalizeRevisionAccepted,
+        getBeforeAgentFinalizeDiscarded,
       },
       timeout: {
         getRunAbortDeadlineAtMs: () => 123,
@@ -336,11 +348,15 @@ describe("runEmbeddedAttemptSettledPhase stream finalization", () => {
       getActiveToolNames: vi.fn(() => ["read"]),
       sessionId: "active-session",
     };
+    const onAccepted = vi.fn(() => {
+      expect(sessionManager.getLeafId()).toBe(promptId);
+    });
     const fixture = createFixture({
       activeSession: activeSession as never,
       sessionManager: sessionManager as never,
       repairedRejectedProviderReplay: false,
       getBeforeAgentFinalizeRevisionEntryId: () => rejectedId,
+      getBeforeAgentFinalizeRevisionAccepted: () => onAccepted,
     });
     const settledStream = {
       promptError: null,
@@ -368,6 +384,7 @@ describe("runEmbeddedAttemptSettledPhase stream finalization", () => {
     });
 
     await runEmbeddedAttemptSettledPhase(fixture.input);
+    expect(onAccepted).toHaveBeenCalledOnce();
 
     const retryMessages = sessionManager.buildSessionContext().messages;
     const retryTranscript = JSON.stringify(retryMessages);
@@ -393,6 +410,218 @@ describe("runEmbeddedAttemptSettledPhase stream finalization", () => {
         expect.objectContaining({ type: "compaction" }),
       ]),
     );
+  });
+
+  it("preserves completed tool-call evidence while rewinding only the rejected final", async () => {
+    const sessionManager = SessionManager.inMemory();
+    sessionManager.appendMessage({ role: "user", content: "Send the update", timestamp: 1 });
+    sessionManager.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: "call-send", name: "message", input: { text: "sent" } }],
+      stopReason: "toolUse",
+      timestamp: 2,
+    } as never);
+    const toolResultId = sessionManager.appendMessage({
+      role: "toolResult",
+      toolCallId: "call-send",
+      toolName: "message",
+      content: [{ type: "text", text: "message delivered" }],
+      isError: false,
+      timestamp: 3,
+    } as never);
+    const rejectedId = sessionManager.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "Stale final after delivery" }],
+      stopReason: "stop",
+      timestamp: 4,
+    } as never);
+    const originalMessages = sessionManager.buildSessionContext().messages;
+    const activeSession = {
+      agent: { state: { messages: originalMessages } },
+      getActiveToolNames: vi.fn(() => ["message"]),
+      sessionId: "active-session",
+    };
+    const onAccepted = vi.fn(() => {
+      expect(sessionManager.getLeafId()).toBe(toolResultId);
+    });
+    const fixture = createFixture({
+      activeSession: activeSession as never,
+      sessionManager: sessionManager as never,
+      repairedRejectedProviderReplay: false,
+      getBeforeAgentFinalizeRevisionEntryId: () => rejectedId,
+      getBeforeAgentFinalizeRevisionDisableTools: () => true,
+      getBeforeAgentFinalizeRevisionAccepted: () => onAccepted,
+    });
+    mocks.settleStream.mockResolvedValue({
+      promptError: null,
+      promptErrorSource: null,
+      timedOutDuringCompaction: false,
+      compactionOccurredThisAttempt: false,
+      messagesSnapshot: originalMessages,
+      sessionIdUsed: "session-1",
+      lastAssistant: undefined,
+      currentAttemptAssistant: undefined,
+      currentAttemptCompletedAssistant: undefined,
+      attemptUsage: undefined,
+      cacheBreak: null,
+      lastCallUsage: undefined,
+      promptCache: undefined,
+    });
+    mocks.completeAfterTurn.mockResolvedValue({ sessionIdUsed: "session-1" });
+
+    await runEmbeddedAttemptSettledPhase(fixture.input);
+
+    expect(onAccepted).toHaveBeenCalledOnce();
+    expect(sessionManager.getLeafId()).toBe(toolResultId);
+    const retryTranscript = JSON.stringify(sessionManager.buildSessionContext().messages);
+    expect(retryTranscript).toContain("call-send");
+    expect(retryTranscript).toContain("message delivered");
+    expect(retryTranscript).not.toContain("Stale final after delivery");
+    expect(mocks.completeResult).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: expect.objectContaining({ beforeAgentFinalizeRevisionDisableTools: true }),
+      }),
+    );
+  });
+
+  it("rewinds and deterministically discards a rejected final before source cleanup", async () => {
+    const sessionManager = SessionManager.inMemory();
+    const promptId = sessionManager.appendMessage({
+      role: "user",
+      content: "Original request",
+      timestamp: 1,
+    });
+    const rejectedId = sessionManager.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "Withdrawn answer" }],
+      stopReason: "stop",
+      timestamp: 2,
+    } as never);
+    const originalMessages = sessionManager.buildSessionContext().messages;
+    const activeSession = {
+      agent: { state: { messages: originalMessages } },
+      getActiveToolNames: vi.fn(() => ["read"]),
+      sessionId: "active-session",
+    };
+    const onAccepted = vi.fn(() => {
+      expect(sessionManager.getLeafId()).toBe(promptId);
+    });
+    const fixture = createFixture({
+      activeSession: activeSession as never,
+      sessionManager: sessionManager as never,
+      repairedRejectedProviderReplay: false,
+      getBeforeAgentFinalizeRevisionReason: () => undefined,
+      getBeforeAgentFinalizeRevisionEntryId: () => rejectedId,
+      getBeforeAgentFinalizeRevisionAccepted: () => onAccepted,
+      getBeforeAgentFinalizeDiscarded: () => true,
+    });
+    mocks.settleStream.mockResolvedValue({
+      promptError: null,
+      promptErrorSource: null,
+      timedOutDuringCompaction: false,
+      compactionOccurredThisAttempt: false,
+      messagesSnapshot: originalMessages,
+      sessionIdUsed: "session-1",
+      lastAssistant: { role: "assistant", content: "Withdrawn answer" },
+      currentAttemptAssistant: { role: "assistant", content: "Withdrawn answer" },
+      currentAttemptCompletedAssistant: { role: "assistant", content: "Withdrawn answer" },
+      attemptUsage: undefined,
+      cacheBreak: null,
+      lastCallUsage: undefined,
+      promptCache: undefined,
+    } as never);
+    mocks.completeAfterTurn.mockResolvedValue({ sessionIdUsed: "session-1" });
+
+    await runEmbeddedAttemptSettledPhase(fixture.input);
+
+    expect(onAccepted).toHaveBeenCalledOnce();
+    expect(sessionManager.getLeafId()).toBe(promptId);
+    expect(JSON.stringify(activeSession.agent.state.messages)).not.toContain("Withdrawn answer");
+    expect(mocks.settleStream).toHaveBeenCalledWith(
+      expect.objectContaining({ shouldFlushForContextEngine: false }),
+    );
+    expect(mocks.completeAfterTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: expect.objectContaining({
+          beforeAgentFinalizeDiscarded: true,
+          messagesSnapshot: expect.not.arrayContaining([
+            expect.objectContaining({ content: expect.stringContaining("Withdrawn answer") }),
+          ]),
+        }),
+      }),
+    );
+    expect(mocks.completeResult).toHaveBeenCalledWith(
+      expect.objectContaining({
+        state: expect.objectContaining({ beforeAgentFinalizeDiscarded: true }),
+      }),
+    );
+  });
+
+  it("does not run source cleanup when the rejected transcript entry cannot be rewound", async () => {
+    const onAccepted = vi.fn();
+    const fixture = createFixture({
+      getBeforeAgentFinalizeRevisionEntryId: () => "missing-entry",
+      getBeforeAgentFinalizeRevisionAccepted: () => onAccepted,
+    });
+    mocks.settleStream.mockResolvedValue({
+      promptError: null,
+      promptErrorSource: null,
+      timedOutDuringCompaction: false,
+      compactionOccurredThisAttempt: false,
+      messagesSnapshot: [],
+      sessionIdUsed: "session-1",
+      lastAssistant: undefined,
+      currentAttemptAssistant: undefined,
+      currentAttemptCompletedAssistant: undefined,
+      attemptUsage: undefined,
+      cacheBreak: null,
+      lastCallUsage: undefined,
+      promptCache: undefined,
+    });
+
+    await expect(runEmbeddedAttemptSettledPhase(fixture.input)).rejects.toThrow(
+      "before_agent_finalize persisted assistant entry is missing or invalid",
+    );
+    expect(onAccepted).not.toHaveBeenCalled();
+  });
+
+  it("continues a validated hidden revision when source cleanup throws", async () => {
+    const sessionManager = SessionManager.inMemory();
+    sessionManager.appendMessage({ role: "user", content: "request", timestamp: 1 });
+    const rejectedId = sessionManager.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "draft" }],
+      stopReason: "stop",
+      timestamp: 2,
+    } as never);
+    const onAccepted = vi.fn(() => {
+      throw new Error("redaction unavailable");
+    });
+    const fixture = createFixture({
+      sessionManager: sessionManager as never,
+      getBeforeAgentFinalizeRevisionEntryId: () => rejectedId,
+      getBeforeAgentFinalizeRevisionAccepted: () => onAccepted,
+      repairedRejectedProviderReplay: false,
+    });
+    mocks.settleStream.mockResolvedValue({
+      promptError: null,
+      promptErrorSource: null,
+      timedOutDuringCompaction: false,
+      compactionOccurredThisAttempt: false,
+      messagesSnapshot: sessionManager.buildSessionContext().messages,
+      sessionIdUsed: "session-1",
+      lastAssistant: undefined,
+      currentAttemptAssistant: undefined,
+      currentAttemptCompletedAssistant: undefined,
+      attemptUsage: undefined,
+      cacheBreak: null,
+      lastCallUsage: undefined,
+      promptCache: undefined,
+    });
+    mocks.completeAfterTurn.mockResolvedValue({ sessionIdUsed: "session-1" });
+
+    await expect(runEmbeddedAttemptSettledPhase(fixture.input)).resolves.toBeDefined();
+    expect(onAccepted).toHaveBeenCalledOnce();
   });
 
   it("settles the stream before publishing state and running after-turn work", async () => {

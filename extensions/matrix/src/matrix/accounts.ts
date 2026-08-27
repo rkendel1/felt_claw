@@ -72,7 +72,7 @@ function resolveMatrixAccountAuthView(params: {
   };
 }
 
-function resolveMatrixAccountUserId(params: {
+export function resolveMatrixAccountUserId(params: {
   cfg: CoreConfig;
   accountId: string;
   env?: NodeJS.ProcessEnv;

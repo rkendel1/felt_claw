@@ -2,15 +2,23 @@ import { resolveHumanDelayConfig } from "openclaw/plugin-sdk/agent-runtime";
 import {
   createChannelInboundEnvelopeBuilder,
   hasFinalInboundReplyDispatch,
+  type InboundEventKind,
   resolveInboundReplyDispatchCounts,
 } from "openclaw/plugin-sdk/channel-inbound";
 import { resolveChannelContextVisibilityMode } from "openclaw/plugin-sdk/context-visibility-runtime";
 import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
+import { bindMatrixSourceFinalizationReplyOptions } from "openclaw/plugin-sdk/matrix-source-finalization-runtime";
 import { getGlobalHookRunner } from "openclaw/plugin-sdk/plugin-runtime";
+import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
 import { resolveInboundLastRouteSessionKey } from "openclaw/plugin-sdk/routing";
 import { resolvePinnedMainDmOwnerFromAllowlist } from "openclaw/plugin-sdk/security-runtime";
 import { resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
 import { isPollEventType } from "../poll-types.js";
+import {
+  hasMatrixOpenClawPreviewMarker,
+  parseMatrixOpenClawPreviewEvent,
+  type MatrixOpenClawPreviewMarker,
+} from "../preview-protocol.js";
 import type { LocationMessageEventContent } from "../sdk.js";
 import { normalizeMatrixUserId } from "./allowlist.js";
 import { resolveMatrixMonitorLiveUserAllowlist } from "./config.js";
@@ -30,6 +38,7 @@ import type { MatrixHandlerRuntimeConfig, MatrixMonitorHandlerParams } from "./h
 import type { MatrixLocationPayload } from "./location.js";
 import { createMatrixReplyContextResolver } from "./reply-context.js";
 import { createRoomHistoryTracker, type ReservedHistorySlot } from "./room-history.js";
+import { resolveMatrixRoomConfig } from "./rooms.js";
 import {
   createReplyPrefixOptions,
   createTypingCallbacks,
@@ -37,6 +46,10 @@ import {
   logTypingFailure,
 } from "./runtime-api.js";
 import { createMatrixThreadContextResolver } from "./thread-context.js";
+import {
+  MATRIX_ACTIVE_PREVIEW_TTL_MS,
+  MATRIX_TERMINAL_REPLAY_TTL_MS,
+} from "./turn-taking-coordinator.js";
 import type { MatrixRawEvent, RoomMessageEventContent } from "./types.js";
 import { EventType } from "./types.js";
 
@@ -67,6 +80,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
     directTracker,
     getRoomInfo,
     getMemberDisplayName,
+    needsRoomAliasesForTurnTakingConfig,
     resolveLiveUserAllowlist = resolveMatrixMonitorLiveUserAllowlist,
     resolveStorePath: resolveStorePathImpl = resolveStorePath,
     createChannelInboundEnvelopeBuilder:
@@ -109,24 +123,266 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
   });
   const roomHistoryTracker = createRoomHistoryTracker();
   const roomIngressQueue = new KeyedAsyncQueue();
+  const turnTakingProtocolPreflightQueue = new KeyedAsyncQueue();
   const sharedDmContextNoticeRooms = new Set<string>();
+  const turnTakingWireEventTypeCache =
+    params.turnTakingWireEventTypeCache ?? new Map<string, "m.room.message" | "m.room.encrypted">();
 
   const runRoomIngress = async <T>(roomId: string, task: () => Promise<T>): Promise<T> => {
     return await roomIngressQueue.enqueue(roomId, task);
   };
 
-  return async (roomId: string, event: MatrixRawEvent) => {
-    const eventId = typeof event.event_id === "string" ? event.event_id.trim() : "";
+  // Matrix event callbacks run concurrently. Hold only protocol preflight in
+  // callback order so a redaction cannot stall on room metadata while a later
+  // preview overtakes it. Full message/agent work remains concurrent.
+  const acquireTurnTakingProtocolPreflight = async (
+    roomId: string,
+  ): Promise<() => Promise<void>> => {
+    let markAcquired!: () => void;
+    let releaseHold!: () => void;
+    const acquired = new Promise<void>((resolve) => {
+      markAcquired = resolve;
+    });
+    const hold = new Promise<void>((resolve) => {
+      releaseHold = resolve;
+    });
+    const queued = turnTakingProtocolPreflightQueue.enqueue(roomId, async () => {
+      markAcquired();
+      await hold;
+    });
+    await acquired;
+    let released = false;
+    return async () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      releaseHold();
+      await queued;
+    };
+  };
+
+  const isTurnTakingDisabledForRoom = async (roomId: string): Promise<boolean> => {
+    const roomInfo = needsRoomAliasesForTurnTakingConfig
+      ? await getRoomInfo(roomId, { includeAliases: true })
+      : undefined;
+    const aliases = roomInfo
+      ? [roomInfo.canonicalAlias ?? "", ...roomInfo.altAliases].filter(Boolean)
+      : [];
+    return (
+      resolveMatrixRoomConfig({
+        rooms: params.turnTakingRoomsConfig,
+        roomId,
+        aliases,
+      }).config?.turnTaking === false
+    );
+  };
+
+  return async (roomId: string, incomingEvent: MatrixRawEvent) => {
+    let event = incomingEvent;
+    let inboundEventKind: InboundEventKind = "user_request";
     let inboundReplayClaim:
       | import("openclaw/plugin-sdk/persistent-dedupe").ChannelReplayClaimHandle
       | undefined;
     let draftControllerRef: Awaited<ReturnType<typeof createMatrixDraftController>> | undefined;
+    let settleForegroundDraftPresentation: (() => Promise<void>) | undefined;
+    let enhancedTurnTakingActive = false;
+    let releaseTurnTakingIngress: (() => void) | undefined;
+    let releaseTurnTakingProtocolPreflight: (() => Promise<void>) | undefined;
+    let previewObservationId: string | undefined;
+    let previewObservationOnly = false;
     try {
-      const eventType = event.type;
-      if (eventType === EventType.RoomMessageEncrypted) {
+      if (event.type === EventType.RoomMessageEncrypted) {
+        turnTakingWireEventTypeCache.set(roomId, EventType.RoomMessageEncrypted);
         // Encrypted payloads are emitted separately after decryption.
         return;
       }
+      if (event.type === EventType.RoomEncryption) {
+        turnTakingWireEventTypeCache.set(roomId, EventType.RoomMessageEncrypted);
+        return;
+      }
+      if (event.unsigned?.redacted_because) {
+        return;
+      }
+      const turnTakingConfig = params.turnTaking;
+      const turnTakingRequested = turnTakingConfig?.enabled === true;
+      const hasReservedPreviewMarker = hasMatrixOpenClawPreviewMarker(event);
+      const registerTurnTakingIngress = (candidate: MatrixRawEvent) => {
+        if (
+          releaseTurnTakingIngress ||
+          !turnTakingRequested ||
+          !params.turnTakingCoordinator ||
+          candidate.type !== EventType.RoomMessage
+        ) {
+          return;
+        }
+        const eventId = candidate.event_id?.trim();
+        const senderId = candidate.sender?.trim();
+        if (!eventId || !senderId) {
+          return;
+        }
+        releaseTurnTakingIngress = params.turnTakingCoordinator.beginIngressObservation?.({
+          roomId,
+          eventId,
+          senderId,
+          accountId,
+        });
+      };
+      // Ordinary room messages can enter the shared metadata barrier as soon as
+      // their event type is known. Reserved preview frames register only after
+      // interception promotes a trusted final, so edits and protocol noise can
+      // never delay an unrelated final reply.
+      if (!hasReservedPreviewMarker) {
+        registerTurnTakingIngress(event);
+      }
+      // The wire marker is reserved even when this installation has the feature
+      // disabled. Never let another gateway's protocol frame become ordinary
+      // bot text, history, a command, or a new agent turn.
+      if (hasReservedPreviewMarker && (!turnTakingRequested || !params.turnTakingCoordinator)) {
+        logVerboseMessage(
+          `matrix: consume enhanced preview protocol while turn-taking is inactive room=${roomId}`,
+        );
+        return;
+      }
+      if (
+        turnTakingRequested &&
+        params.turnTakingCoordinator &&
+        (hasReservedPreviewMarker || event.type === EventType.RoomRedaction)
+      ) {
+        releaseTurnTakingProtocolPreflight = await acquireTurnTakingProtocolPreflight(roomId);
+      }
+      if (
+        event.type === EventType.RoomRedaction &&
+        turnTakingRequested &&
+        params.turnTakingCoordinator
+      ) {
+        const contentRedacts =
+          typeof event.content.redacts === "string" ? event.content.redacts.trim() : "";
+        const targetEventId = event.redacts?.trim() || contentRedacts;
+        if (targetEventId) {
+          // Record exact-id tombstones before fallible room alias/encryption
+          // lookups. A transient preflight failure must not let a later preview
+          // resurrect an event that Matrix already redacted.
+          await params.turnTakingCoordinator.observePreviewRedaction({ roomId, targetEventId });
+        }
+        return;
+      }
+      const turnTakingDisabledForRoom = turnTakingRequested
+        ? await isTurnTakingDisabledForRoom(roomId)
+        : false;
+      if (hasReservedPreviewMarker && turnTakingDisabledForRoom) {
+        logVerboseMessage(`matrix: consume enhanced preview protocol in opted-out room=${roomId}`);
+        return;
+      }
+      let turnTakingTransportSupported = false;
+      if (turnTakingRequested && !turnTakingDisabledForRoom) {
+        let wireEventType = turnTakingWireEventTypeCache.get(roomId);
+        if (!wireEventType) {
+          wireEventType = await client.getMessageWireEventType(roomId).catch((error) => {
+            logVerboseMessage(
+              `matrix: unable to prove unencrypted room for enhanced turn-taking room=${roomId}: ${String(error)}`,
+            );
+            return undefined;
+          });
+          if (wireEventType) {
+            turnTakingWireEventTypeCache.set(roomId, wireEventType);
+          }
+        }
+        turnTakingTransportSupported = wireEventType === EventType.RoomMessage;
+      }
+      const turnTakingEnabled =
+        turnTakingRequested && !turnTakingDisabledForRoom && turnTakingTransportSupported;
+      if (hasReservedPreviewMarker && !turnTakingEnabled) {
+        logVerboseMessage(
+          `matrix: consume enhanced preview protocol in unsupported encrypted room=${roomId}`,
+        );
+        return;
+      }
+      if (turnTakingEnabled && params.turnTakingCoordinator && hasReservedPreviewMarker) {
+        const senderId = event.sender?.trim();
+        if (!senderId || senderId === (await client.getUserId())) {
+          return;
+        }
+        const parsedPreview = parseMatrixOpenClawPreviewEvent(event);
+        const eventTs =
+          parsedPreview.kind === "preview"
+            ? parsedPreview.envelope.sourceEvent.origin_server_ts
+            : event.origin_server_ts;
+        const eventAge =
+          parsedPreview.kind === "preview"
+            ? (parsedPreview.envelope.sourceEvent.unsigned?.age ?? event.unsigned?.age)
+            : event.unsigned?.age;
+        const staleInProgressPreview =
+          parsedPreview.kind === "preview" &&
+          parsedPreview.envelope.marker.state === "in-progress" &&
+          ((typeof eventTs === "number" && Date.now() - eventTs > MATRIX_ACTIVE_PREVIEW_TTL_MS) ||
+            (typeof eventTs !== "number" &&
+              typeof eventAge === "number" &&
+              eventAge > MATRIX_ACTIVE_PREVIEW_TTL_MS));
+        if (staleInProgressPreview) {
+          logVerboseMessage(
+            `matrix: drop stale in-progress sibling preview room=${roomId} id=${event.event_id ?? "unknown"}`,
+          );
+          return;
+        }
+        const staleTerminalPreview =
+          parsedPreview.kind === "preview" &&
+          (parsedPreview.envelope.marker.state === "final" ||
+            parsedPreview.envelope.marker.state === "abandoned") &&
+          ((typeof eventTs === "number" && Date.now() - eventTs > MATRIX_TERMINAL_REPLAY_TTL_MS) ||
+            (typeof eventTs !== "number" &&
+              typeof eventAge === "number" &&
+              eventAge > MATRIX_TERMINAL_REPLAY_TTL_MS));
+        if (staleTerminalPreview) {
+          logVerboseMessage(
+            `matrix: drop stale sibling preview terminal room=${roomId} id=${event.event_id ?? "unknown"}`,
+          );
+          return;
+        }
+        if (
+          dropPreStartupMessages &&
+          ((typeof eventTs === "number" && eventTs < startupMs - startupGraceMs) ||
+            (typeof eventTs !== "number" &&
+              typeof eventAge === "number" &&
+              eventAge > startupGraceMs))
+        ) {
+          return;
+        }
+        const previewIngress = await params.turnTakingCoordinator.interceptPreviewEvent({
+          cfg,
+          roomId,
+          accountId,
+          event,
+        });
+        if (previewIngress.kind === "consume") {
+          logVerboseMessage(
+            `matrix: ${previewIngress.reason} room=${roomId} id=${event.event_id ?? "unknown"}`,
+          );
+          return;
+        }
+        if (previewIngress.kind === "authorize") {
+          event = previewIngress.event;
+          previewObservationId = previewIngress.observationId;
+          previewObservationOnly = true;
+        } else if (previewIngress.kind === "promote") {
+          event = previewIngress.event;
+          previewObservationId = previewIngress.observationId;
+          // This branch is local proof that the coordinator authenticated and
+          // promoted the sibling final. Do not derive ambient authority from a
+          // field on an event supplied directly to the handler.
+          inboundEventKind = "room_event";
+          registerTurnTakingIngress(event);
+        } else {
+          logVerboseMessage(
+            `matrix: consume unpromoted enhanced preview protocol room=${roomId} id=${event.event_id ?? "unknown"}`,
+          );
+          return;
+        }
+      }
+      await releaseTurnTakingProtocolPreflight?.();
+      releaseTurnTakingProtocolPreflight = undefined;
+      const eventId = typeof event.event_id === "string" ? event.event_id.trim() : "";
+      const eventType = event.type;
 
       const isPollEvent = isPollEventType(eventType);
       const isReactionEvent = eventType === EventType.Reaction;
@@ -145,9 +401,6 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       logVerboseMessage(
         `matrix: inbound event room=${roomId} type=${eventType} id=${event.event_id ?? "unknown"}`,
       );
-      if (event.unsigned?.redacted_because) {
-        return;
-      }
       const senderId = event.sender;
       if (!senderId) {
         return;
@@ -183,6 +436,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
           claimInboundReplay: (handle) => {
             inboundReplayClaim = handle;
           },
+          skipInboundReplayClaim: previewObservationOnly,
         });
       const continueIngress = async (paramsLocal: {
         audioPreflightMode?: "defer" | "run";
@@ -209,6 +463,24 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         if (!access) {
           return undefined;
         }
+        if (previewObservationId && params.turnTakingCoordinator) {
+          const authorized = await params.turnTakingCoordinator.authorizePreviewObservation({
+            roomId,
+            accountId,
+            observationId: previewObservationId,
+          });
+          if (!authorized) {
+            logVerboseMessage(
+              `matrix: enhanced preview observation was no longer current room=${roomId} id=${previewObservationId}`,
+            );
+            await access.commitInboundEventIfClaimedAndDiscardReserved();
+            return undefined;
+          }
+          if (previewObservationOnly) {
+            await access.commitInboundEventIfClaimedAndDiscardReserved();
+            return undefined;
+          }
+        }
         return await resolveMatrixIngressContent({
           handler: handlerConfig,
           params: paramsLocal,
@@ -221,6 +493,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
           senderId,
           roomHistoryTracker,
           commitInboundEventIfClaimed,
+          turnTakingTransportSupported,
         });
       };
       const ingressResult =
@@ -290,10 +563,19 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         threadRootId,
         thread,
         botLoopProtection,
+        enhancedTurnTakingEligible,
+        turnTakingBaselineSequence,
+        turnTakingInitialActivePreviewResponseIds,
         effectiveGroupAllowFrom,
         effectiveRoomUsers,
         resolveMessageIngress,
+        selfUserId,
       } = resolvedIngressResult;
+      enhancedTurnTakingActive = enhancedTurnTakingEligible;
+      const enhancedFreshnessGateEnabled =
+        enhancedTurnTakingEligible &&
+        turnTakingBaselineSequence !== undefined &&
+        (params.turnTaking?.redraftDepth ?? 1) > 0;
 
       // Keep the per-room ingress gate focused on ordering-sensitive state updates.
       // Prompt/session enrichment below can run concurrently after the history snapshot is fixed.
@@ -333,6 +615,7 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         canDetectMention,
         shouldRequireMention,
         commandAuthorized,
+        inboundEventKind,
         locationPayload,
         media,
         preflightAudioTranscript,
@@ -400,7 +683,8 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       const hookRunner = getGlobalHookRunner();
       const allowProviderPreview = !(
         (hookRunner?.hasHooks("reply_payload_sending") ?? false) ||
-        (hookRunner?.hasHooks("message_sending") ?? false)
+        (hookRunner?.hasHooks("message_sending") ?? false) ||
+        (hookRunner?.hasHooks("before_agent_finalize") ?? false)
       );
       const draftController = await createMatrixDraftController({
         streaming: allowProviderPreview ? streaming : "off",
@@ -414,9 +698,56 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         roomId,
         client,
         logVerboseMessage,
+        ...(enhancedTurnTakingEligible && params.turnTakingCoordinator
+          ? {
+              previewProtocol: {
+                onUpdate: async (update) => {
+                  await params.turnTakingCoordinator?.observeOutboundPreview({
+                    roomId,
+                    senderId: selfUserId,
+                    ...update,
+                  });
+                },
+              },
+            }
+          : {}),
       });
       const { draftStream } = draftController;
       draftControllerRef = draftController;
+      let draftCleanupInFlight: Promise<void> | undefined;
+      const settleCurrentDraftPresentation = () => {
+        if (draftCleanupInFlight) {
+          return draftCleanupInFlight;
+        }
+        draftCleanupInFlight = (async () => {
+          draftController.cancelProgressDraft();
+          if (!draftStream) {
+            return;
+          }
+          const draftEventId = await draftStream.stop().catch(() => undefined);
+          if (draftController.draftDisposition() !== "active") {
+            return;
+          }
+          if (draftEventId) {
+            await draftStream.abandon().catch(() => undefined);
+            if (!(await redactMatrixDraftEvent(client, roomId, draftEventId))) {
+              return;
+            }
+          }
+          // A successful cleanup is idempotent. Failed redaction leaves the
+          // controller active instead of falsely recording remote deletion.
+          draftController.markDraftConsumed();
+        })().finally(() => {
+          draftCleanupInFlight = undefined;
+        });
+        return draftCleanupInFlight;
+      };
+      // Permanently memoize the foreground generation's cleanup. A queued
+      // admission can race handler-finally, but both must await this same
+      // one-shot before the queued generation resets and reopens the stream.
+      let foregroundDraftCleanup: Promise<void> | undefined;
+      settleForegroundDraftPresentation = () =>
+        (foregroundDraftCleanup ??= settleCurrentDraftPresentation());
       const replyDispatcher = createMatrixReplyDispatcher({
         cfg,
         prefixOptions,
@@ -436,6 +767,35 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
         mediaLocalRoots,
         tableMode,
         logVerboseMessage,
+        enhancedTurnTakingEligible,
+        ...(enhancedTurnTakingEligible && params.turnTakingCoordinator
+          ? {
+              enhancedFinalProtocol: {
+                triggerEventId: messageId,
+                onAcceptedPart: async (update: {
+                  sourceEventId: string;
+                  marker: MatrixOpenClawPreviewMarker;
+                  body: string;
+                }) => {
+                  await params.turnTakingCoordinator?.observeOutboundStandaloneFinalPart({
+                    roomId,
+                    senderId: selfUserId,
+                    ...update,
+                  });
+                },
+                onAbandoned: async (update: {
+                  responseId: string;
+                  sourceEventIds: readonly string[];
+                }) => {
+                  await params.turnTakingCoordinator?.abandonOutboundStandaloneFinal({
+                    roomId,
+                    senderId: selfUserId,
+                    ...update,
+                  });
+                },
+              },
+            }
+          : {}),
       });
       const { deliverReply, onReplyError, turnDispatcherOptions } = replyDispatcher;
       const pinnedMainDmOwner = isDirectMessage
@@ -562,39 +922,94 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
               ...turnDispatcherOptions,
               onSettled: () => draftController.cancelProgressDraft(),
             },
-            replyOptions: {
-              skillFilter: roomConfig?.skills,
-              // Preserve explicit block streaming with draft previews: drafts update the live
-              // block, while block deliveries finalize completed blocks as separate events.
-              disableBlockStreaming: !blockStreamingEnabled,
-              onPartialReply: draftStream
-                ? (payload) => draftController.onPartialReply(payload.text ?? "")
-                : undefined,
-              onBlockReplyQueued: draftStream
-                ? (payload, context) => {
-                    if (payload.isCompactionNotice === true) {
+            replyOptions: (() => {
+              const replyOptions: GetReplyOptions = {
+                skillFilter: roomConfig?.skills,
+                ...(enhancedTurnTakingEligible
+                  ? {
+                      // Enhanced finals are host-owned so every completed reply carries the
+                      // authenticated protocol, including turns that later drain from the
+                      // follow-up queue. Fence message-tool sends to this exact source
+                      // room/account/thread at every redraft depth so an ordinary unmarked tool
+                      // send cannot become the turn's only visible output.
+                      sourceReplyDeliveryMode: "automatic" as const,
+                    }
+                  : {}),
+                // Enhanced multi-agent rooms use one correlated preview lineage;
+                // block streaming is therefore disabled for this turn only.
+                disableBlockStreaming: enhancedTurnTakingEligible || !blockStreamingEnabled,
+                onPartialReply: draftStream
+                  ? (payload) => draftController.onPartialReply(payload.text ?? "")
+                  : undefined,
+                onBlockReplyQueued: draftStream
+                  ? (payload, context) => {
+                      if (payload.isCompactionNotice === true) {
+                        return false;
+                      }
+                      draftController.queueDraftBlockBoundary(payload, context);
                       return false;
                     }
-                    draftController.queueDraftBlockBoundary(payload, context);
-                    return false;
-                  }
-                : undefined,
-              // Reset draft boundary bookkeeping on assistant message
-              // boundaries so post-tool blocks stream from a fresh
-              // cumulative payload (payload.text resets upstream).
-              onAssistantMessageStart: draftStream
-                ? () => {
-                    draftController.resetDraftBlockOffsets();
-                    draftController.resetPreviewToolProgress();
-                    return false;
-                  }
-                : undefined,
-              onQueuedFollowupAdmitted: draftStream
-                ? draftController.resetDraftDeliveryState
-                : undefined,
-              ...draftController.buildPreviewToolProgressReplyOptions(),
-              onModelSelected,
-            },
+                  : undefined,
+                // Reset draft boundary bookkeeping on assistant message
+                // boundaries so post-tool blocks stream from a fresh
+                // cumulative payload (payload.text resets upstream).
+                onAssistantMessageStart: draftStream
+                  ? () => {
+                      draftController.resetDraftBlockOffsets();
+                      draftController.resetPreviewToolProgress();
+                      return false;
+                    }
+                  : undefined,
+                onQueuedFollowupAdmitted: draftStream
+                  ? enhancedTurnTakingEligible
+                    ? async () => {
+                        await settleForegroundDraftPresentation?.();
+                        await draftController.resetDraftDeliveryState();
+                      }
+                    : draftController.resetDraftDeliveryState
+                  : undefined,
+                onQueuedFollowupSettled:
+                  enhancedTurnTakingEligible && draftStream
+                    ? settleCurrentDraftPresentation
+                    : undefined,
+                ...draftController.buildPreviewToolProgressReplyOptions(),
+                onModelSelected,
+              };
+              if (!enhancedTurnTakingEligible) {
+                return replyOptions;
+              }
+              return bindMatrixSourceFinalizationReplyOptions({
+                replyOptions,
+                onBeforeAgentFinalize:
+                  enhancedFreshnessGateEnabled && params.turnTaking
+                    ? params.turnTakingCoordinator?.createFreshnessGate({
+                        cfg,
+                        agentId: _route.agentId,
+                        roomId,
+                        threadId: thread.threadId,
+                        selfUserId,
+                        baselineSequence: turnTakingBaselineSequence,
+                        triggerEventId: messageId,
+                        initialActivePreviewResponseIds: turnTakingInitialActivePreviewResponseIds,
+                        onDiscardAccepted: async () => {
+                          const draftEventId = draftStream?.eventId();
+                          await draftStream?.abandon();
+                          // Keep a failed redaction retryable. Handler-finally owns the
+                          // foreground generation and queued settlement owns a reopened
+                          // generation; both skip drafts already marked consumed.
+                          if (
+                            !draftEventId ||
+                            (await redactMatrixDraftEvent(client, roomId, draftEventId))
+                          ) {
+                            draftController.markDraftConsumed();
+                          }
+                        },
+                        config: params.turnTaking,
+                        log: logVerboseMessage,
+                      })
+                    : undefined,
+              });
+            })(),
           }),
         },
       });
@@ -648,22 +1063,19 @@ export function createMatrixRoomMessageHandler(params: MatrixMonitorHandlerParam
       const draftController = draftControllerRef;
       if (
         draftController?.draftStream?.eventId() &&
-        draftController.draftDisposition() === "active"
+        draftController.draftDisposition() === "active" &&
+        !enhancedTurnTakingActive
       ) {
         // A Matrix-accepted preview is the only visible reply after an abort.
         draftController.markDraftRetained();
       }
       runtime.error?.(`matrix handler failed: ${String(err)}`);
     } finally {
+      await releaseTurnTakingProtocolPreflight?.();
+      releaseTurnTakingIngress?.();
       // Stop the draft stream timer so partial drafts don't leak if the
       // model run throws or times out mid-stream.
-      const draftStream = draftControllerRef?.draftStream;
-      if (draftStream) {
-        const draftEventId = await draftStream.stop().catch(() => undefined);
-        if (draftEventId && draftControllerRef?.draftDisposition() === "active") {
-          await redactMatrixDraftEvent(client, roomId, draftEventId);
-        }
-      }
+      await settleForegroundDraftPresentation?.();
       inboundReplayClaim?.release();
     }
   };

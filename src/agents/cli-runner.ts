@@ -73,6 +73,7 @@ import {
 } from "./cli-runner/session-history.js";
 import type { PreparedCliRunContext, RunCliAgentParams } from "./cli-runner/types.js";
 import { claudeCliSessionTranscriptHasContent as claudeCliSessionTranscriptHasContentImpl } from "./command/attempt-execution.helpers.js";
+import { resolveHostFinalDeferredDraftCandidate } from "./embedded-agent-messaging-extraction.js";
 import type { EmbeddedAgentRunResult } from "./embedded-agent-runner.js";
 import { waitForDeferredTurnMaintenanceForSession } from "./embedded-agent-runner/context-engine-maintenance.js";
 import { bootstrapHarnessContextEngine } from "./harness/context-engine-lifecycle.js";
@@ -350,33 +351,38 @@ export async function runPreparedCliAgent(
 
   let deliveredMessagingSideEffect = false;
   let userTurnHandled = false;
-  const executeCliAttempt = async (cliSessionIdToUse?: string, options?: CliRecoveryOptions) => {
-    const timeoutMs = options?.timeoutMs ?? params.timeoutMs;
+  const executeCliAttemptForContext = async (
+    attemptContext: PreparedCliRunContext,
+    cliSessionIdToUse?: string,
+    options?: CliRecoveryOptions,
+  ) => {
+    const attemptParams = attemptContext.params;
+    const timeoutMs = options?.timeoutMs ?? attemptParams.timeoutMs;
     const forkCliSessionOnResume =
-      options?.forkCliSessionOnResume ?? context.params.forkCliSessionOnResume;
+      options?.forkCliSessionOnResume ?? attemptParams.forkCliSessionOnResume;
     const cliSessionResumeAt =
       cliSessionIdToUse && forkCliSessionOnResume
         ? (options?.resumeAt ??
-          context.params.cliSessionResumeAt ??
-          context.params.cliSessionBinding?.resumeCheckpointId)
+          attemptParams.cliSessionResumeAt ??
+          attemptParams.cliSessionBinding?.resumeCheckpointId)
         : undefined;
     const persistCliSessionForkSuccessor =
-      options?.onForkSuccessorPersisted && context.params.persistCliSessionForkSuccessor
+      options?.onForkSuccessorPersisted && attemptParams.persistCliSessionForkSuccessor
         ? async (sessionId: string) => {
-            await context.params.persistCliSessionForkSuccessor?.(sessionId);
+            await attemptParams.persistCliSessionForkSuccessor?.(sessionId);
             options.onForkSuccessorPersisted?.(sessionId);
           }
-        : context.params.persistCliSessionForkSuccessor;
-    const attemptContext =
-      timeoutMs === params.timeoutMs &&
-      forkCliSessionOnResume === context.params.forkCliSessionOnResume &&
-      cliSessionResumeAt === context.params.cliSessionResumeAt &&
-      persistCliSessionForkSuccessor === context.params.persistCliSessionForkSuccessor
-        ? context
+        : attemptParams.persistCliSessionForkSuccessor;
+    const effectiveAttemptContext =
+      timeoutMs === attemptParams.timeoutMs &&
+      forkCliSessionOnResume === attemptParams.forkCliSessionOnResume &&
+      cliSessionResumeAt === attemptParams.cliSessionResumeAt &&
+      persistCliSessionForkSuccessor === attemptParams.persistCliSessionForkSuccessor
+        ? attemptContext
         : {
-            ...context,
+            ...attemptContext,
             params: {
-              ...context.params,
+              ...attemptParams,
               timeoutMs,
               forkCliSessionOnResume,
               cliSessionResumeAt,
@@ -385,7 +391,7 @@ export async function runPreparedCliAgent(
           };
     diagnosticLifecycle?.setPhase("send");
     const output = await executePreparedCliRun(
-      attemptContext,
+      effectiveAttemptContext,
       cliSessionIdToUse,
       diagnosticLifecycle ? { onPhase: diagnosticLifecycle.setPhase } : undefined,
     );
@@ -393,16 +399,20 @@ export async function runPreparedCliAgent(
     diagnosticLifecycle?.setPhase("resolve");
     const sourceReplyMirror = resolveCliSourceReplyMirror({
       evidence: output,
-      runParams: params,
-      modelId: context.modelId,
+      runParams: attemptParams,
+      modelId: attemptContext.modelId,
     });
     const assistantText = sourceReplyMirror.delivered
       ? (sourceReplyMirror.visibleText ?? "")
       : output.text.trim();
+    const hostFinalDeferredCandidate = resolveHostFinalDeferredDraftCandidate(
+      output.messagingToolSourceReplyPayloads,
+    );
+    const finalCandidateText = hostFinalDeferredCandidate ?? assistantText;
     if (
-      !assistantText &&
+      !finalCandidateText &&
       !output.didSendViaMessagingTool &&
-      params.allowEmptyAssistantReplyAsSilent !== true
+      attemptParams.allowEmptyAssistantReplyAsSilent !== true
     ) {
       const process = output.diagnostics?.process;
       if (process) {
@@ -431,49 +441,29 @@ export async function runPreparedCliAgent(
     }
     const assistantTexts = assistantText ? [assistantText] : [];
     const lastAssistant =
-      assistantText.length > 0
+      finalCandidateText.length > 0
         ? buildCliHookAssistantMessage({
-            text: assistantText,
-            provider: params.provider,
-            model: context.modelId,
+            text: finalCandidateText,
+            provider: attemptParams.provider,
+            model: attemptContext.modelId,
             usage: output.usage,
             stopReason: resolveCliAssistantStopReason(output),
           })
         : undefined;
-    if (assistantText.length > 0 && hasLlmOutputHooks) {
-      runAgentHarnessLlmOutputHook({
-        event: {
-          runId: params.runId,
-          sessionId: params.sessionId,
-          provider: params.provider,
-          model: context.modelId,
-          ...(context.contextWindowInfo?.tokens
-            ? { contextTokenBudget: context.contextWindowInfo.tokens }
-            : {}),
-          ...(context.contextWindowInfo?.source
-            ? { contextWindowSource: context.contextWindowInfo.source }
-            : {}),
-          ...(context.contextWindowInfo?.referenceTokens
-            ? { contextWindowReferenceTokens: context.contextWindowInfo.referenceTokens }
-            : {}),
-          resolvedRef: `${params.provider}/${context.modelId}`,
-          assistantTexts,
-          ...(lastAssistant ? { lastAssistant } : {}),
-          ...(output.usage ? { usage: output.usage } : {}),
-        },
-        ctx: hookContext,
-        hookRunner,
-      });
-    }
     return {
       output,
       assistantText,
+      assistantTexts,
+      finalCandidateText,
+      hostFinalDeferredCandidate,
       lastAssistant,
       sourceReplyWasDelivered: sourceReplyMirror.delivered,
       usedHistoryPrompt:
-        cliSessionIdToUse === undefined && context.openClawHistoryPrompt !== undefined,
+        cliSessionIdToUse === undefined && attemptContext.openClawHistoryPrompt !== undefined,
     };
   };
+  const executeCliAttempt = async (cliSessionIdToUse?: string, options?: CliRecoveryOptions) =>
+    await executeCliAttemptForContext(context, cliSessionIdToUse, options);
 
   const executeRun = async (): Promise<EmbeddedAgentRunResult> => {
     if (isolatedCompletion) {
@@ -532,23 +522,238 @@ export async function runPreparedCliAgent(
           config: params.config,
         })
       : [];
+
+    type CliAttemptResult = Awaited<ReturnType<typeof executeCliAttempt>>;
+    const emitAcceptedCliLlmOutput = (result: CliAttemptResult): void => {
+      if (result.assistantText.length === 0 || !hasLlmOutputHooks) {
+        return;
+      }
+      runAgentHarnessLlmOutputHook({
+        event: {
+          runId: params.runId,
+          sessionId: params.sessionId,
+          provider: params.provider,
+          model: context.modelId,
+          ...(context.contextWindowInfo?.tokens
+            ? { contextTokenBudget: context.contextWindowInfo.tokens }
+            : {}),
+          ...(context.contextWindowInfo?.source
+            ? { contextWindowSource: context.contextWindowInfo.source }
+            : {}),
+          ...(context.contextWindowInfo?.referenceTokens
+            ? { contextWindowReferenceTokens: context.contextWindowInfo.referenceTokens }
+            : {}),
+          resolvedRef: `${params.provider}/${context.modelId}`,
+          assistantTexts: result.assistantTexts,
+          ...(result.lastAssistant ? { lastAssistant: result.lastAssistant } : {}),
+          ...(result.output.usage ? { usage: result.output.usage } : {}),
+        },
+        ctx: hookContext,
+        hookRunner,
+      });
+    };
+
+    const assertMatchingCliRevisionRuntime = (revisionContext: PreparedCliRunContext): void => {
+      const mismatches = [
+        ["provider", context.params.provider, revisionContext.params.provider],
+        ["model", context.modelId, revisionContext.modelId],
+        ["backend", context.backendResolved.id, revisionContext.backendResolved.id],
+        ["auth profile", context.effectiveAuthProfileId, revisionContext.effectiveAuthProfileId],
+        ["auth binding", context.authBindingFingerprint, revisionContext.authBindingFingerprint],
+        ["runtime owner", context.runtimeOwnerFingerprint, revisionContext.runtimeOwnerFingerprint],
+        [
+          "runtime artifact",
+          context.runtimeArtifactFingerprint,
+          revisionContext.runtimeArtifactFingerprint,
+        ],
+      ].filter(([, expected, actual]) => expected !== actual);
+      if (mismatches.length > 0) {
+        throw new Error(
+          `CLI final-candidate revision changed the selected runtime (${mismatches
+            .map(([field]) => field)
+            .join(", ")})`,
+        );
+      }
+      if (revisionContext.params.disableTools !== true) {
+        throw new Error("CLI final-candidate revision did not preserve the required zero-tool cap");
+      }
+      if (revisionContext.backendResolved.nativeToolMode === "selectable") {
+        const availability = revisionContext.params.cliToolAvailability;
+        if (
+          !availability ||
+          availability.native.length !== 0 ||
+          availability.openClaw.length !== 0
+        ) {
+          throw new Error(
+            "CLI final-candidate revision did not enforce an exact empty native/OpenClaw tool surface",
+          );
+        }
+      }
+    };
+
+    const prepareCliRevisionContext = async (input: {
+      instruction: string;
+      successorSessionId?: string;
+    }): Promise<PreparedCliRunContext> => {
+      const { prepareCliRunContext } = await import("./cli-runner/prepare.runtime.js");
+      const revisionContext = await prepareCliRunContext({
+        ...context.params,
+        prompt: input.instruction,
+        transcriptPrompt: input.instruction,
+        disableTools: true,
+        toolsAllow: undefined,
+        cliToolAvailability: undefined,
+        cliSessionBinding: undefined,
+        cliSessionId: input.successorSessionId,
+        forkCliSessionOnResume: false,
+        cliSessionResumeAt: undefined,
+        claimCliSessionFork: undefined,
+        restoreCliSessionFork: undefined,
+        persistCliSessionForkSuccessor: undefined,
+        onBeforeForkedCliSessionRetry: undefined,
+        onBeforeFreshCliSessionRetry: undefined,
+        suppressNextUserMessagePersistence: true,
+      });
+      assertMatchingCliRevisionRuntime(revisionContext);
+      return revisionContext;
+    };
+
+    const acceptSourceLocalCleanup = async (
+      callback: (() => void | Promise<void>) | undefined,
+    ): Promise<void> => {
+      if (!callback) {
+        return;
+      }
+      try {
+        await callback();
+      } catch (error) {
+        cliBackendLog.warn(
+          `CLI turn-local final-candidate cleanup failed; continuing accepted action: ${formatErrorMessage(error)}`,
+        );
+      }
+    };
+
+    const cleanupCliRevisionContext = async (
+      revisionContext: PreparedCliRunContext | undefined,
+    ): Promise<void> => {
+      if (!revisionContext) {
+        return;
+      }
+      try {
+        await revisionContext.preparedBackend.cleanup?.();
+      } catch (error) {
+        cliBackendLog.warn(
+          `CLI final-candidate revision cleanup failed after execution: ${formatErrorMessage(error)}`,
+        );
+      }
+    };
+
     const finishCliAttempt = async (
       result: Awaited<ReturnType<typeof executeCliAttempt>>,
       fallbackCliSessionId?: string,
     ) => {
-      const { output, assistantText, lastAssistant, sourceReplyWasDelivered, usedHistoryPrompt } =
-        result;
+      let acceptedResult = result;
+      let acceptedContext = context;
+      let acceptedFallbackCliSessionId = fallbackCliSessionId;
+      let revisionAttempt = 0;
+      let discarded = false;
       try {
-        const terminalInterruption = output.terminalInterruption;
-        if (!terminalInterruption) {
-          await assertCliRuntimeBinding(context);
+        while (true) {
+          const { output, finalCandidateText, sourceReplyWasDelivered } = acceptedResult;
+          const terminalInterruption = output.terminalInterruption;
+          if (!terminalInterruption) {
+            await assertCliRuntimeBinding(acceptedContext);
+          }
+          if (
+            !params.onBeforeAgentFinalize ||
+            terminalInterruption ||
+            finalCandidateText.length === 0
+          ) {
+            break;
+          }
+          if (sourceReplyWasDelivered) {
+            throw new Error(
+              "CLI source reply was delivered before its required final-candidate gate",
+            );
+          }
+
+          let decision: Awaited<ReturnType<NonNullable<typeof params.onBeforeAgentFinalize>>>;
+          try {
+            decision = await params.onBeforeAgentFinalize({
+              runId: params.runId,
+              sessionId: params.sessionId,
+              sessionKey: params.sessionKey,
+              provider: acceptedContext.params.provider,
+              model: acceptedContext.modelId,
+              lastAssistantMessage: finalCandidateText,
+              revisionAttempt,
+            });
+          } catch (error) {
+            cliBackendLog.warn(
+              `CLI turn-local final-candidate gate failed; sending the current draft: ${formatErrorMessage(error)}`,
+            );
+            break;
+          }
+          if (decision.action === "continue") {
+            break;
+          }
+          if (decision.action === "discard") {
+            await acceptSourceLocalCleanup(decision.onAccepted);
+            discarded = true;
+            break;
+          }
+          if (revisionAttempt >= 2) {
+            cliBackendLog.warn(
+              "CLI turn-local final-candidate gate exceeded two revisions; sending the current draft",
+            );
+            break;
+          }
+
+          let revisionContext: PreparedCliRunContext | undefined;
+          try {
+            const successorSessionId = output.sessionId ?? acceptedFallbackCliSessionId;
+            revisionContext = await prepareCliRevisionContext({
+              instruction: decision.instruction,
+              successorSessionId,
+            });
+            await acceptSourceLocalCleanup(decision.onAccepted);
+            const revisedResult = await executeCliAttemptForContext(
+              revisionContext,
+              resolveCliSessionId(revisionContext.reusableCliSession),
+            );
+            await assertCliRuntimeBinding(revisionContext);
+            acceptedResult = revisedResult;
+            acceptedContext = revisionContext;
+            acceptedFallbackCliSessionId = successorSessionId;
+            revisionAttempt += 1;
+          } catch (error) {
+            // The current candidate has not been persisted or terminally emitted.
+            // Preserve it as the safe fallback if the same-runtime rewrite cannot run.
+            cliBackendLog.warn(
+              `CLI final-candidate revision failed; sending the pre-rewrite draft: ${formatErrorMessage(error)}`,
+            );
+            break;
+          } finally {
+            await cleanupCliRevisionContext(revisionContext);
+          }
         }
-        const effectiveCliSessionId = output.sessionId ?? fallbackCliSessionId;
+
+        const {
+          output,
+          assistantText,
+          hostFinalDeferredCandidate,
+          lastAssistant,
+          sourceReplyWasDelivered,
+          usedHistoryPrompt,
+        } = acceptedResult;
+        const terminalInterruption = output.terminalInterruption;
+        const effectiveCliSessionId = output.sessionId ?? acceptedFallbackCliSessionId;
         const assistantTranscript = await persistCliAssistantTranscript({
           runParams: params,
           // Dispatch owns source-reply transcript mirrors and their idempotency keys.
           // Persisting them here would duplicate the same visible assistant reply.
-          text: sourceReplyWasDelivered ? "" : assistantText,
+          text:
+            discarded || sourceReplyWasDelivered || hostFinalDeferredCandidate ? "" : assistantText,
           modelId: context.modelId,
           usage: output.usage,
           stopReason: resolveCliAssistantStopReason(output),
@@ -556,7 +761,7 @@ export async function runPreparedCliAgent(
         await finalizeCliContextEngineTurn({
           context,
           historyMessages: context.contextEngine ? contextEngineHistoryMessages : historyMessages,
-          assistantText,
+          assistantText: discarded ? "" : assistantText,
           terminalAnchor: assistantTranscript.terminalAnchor,
           output,
         });
@@ -573,19 +778,33 @@ export async function runPreparedCliAgent(
         const interruptionError = terminalInterruption
           ? formatCliTerminalInterruption(terminalInterruption)
           : undefined;
-        await runCliAgentEndHook(params, {
-          event: {
-            messages: buildAgentEndMessages(lastAssistant),
-            success: interruptionError === undefined,
-            ...(interruptionError ? { error: interruptionError } : {}),
-            durationMs: Date.now() - context.started,
-          },
-          ctx: hookContext,
-          hookRunner,
-        });
-        return buildCliRunResult({
+        if (!discarded) {
+          emitAcceptedCliLlmOutput(acceptedResult);
+          await runCliAgentEndHook(params, {
+            event: {
+              messages: buildAgentEndMessages(lastAssistant),
+              success: interruptionError === undefined,
+              ...(interruptionError ? { error: interruptionError } : {}),
+              durationMs: Date.now() - context.started,
+            },
+            ctx: hookContext,
+            hookRunner,
+          });
+        }
+        const runResult = buildCliRunResult({
           context,
-          output,
+          output: discarded
+            ? {
+                ...output,
+                text: "",
+                rawText: "",
+                didDeliverSourceReplyViaMessageTool: false,
+                messagingToolSourceReplyPayloads: undefined,
+                toolMediaUrls: undefined,
+                toolAudioAsVoice: undefined,
+                toolTrustedLocalMedia: undefined,
+              }
+            : output,
           effectiveCliSessionId,
           bindingFlushOk,
           assistantTranscriptOwned: assistantTranscript.owned,
@@ -595,8 +814,20 @@ export async function runPreparedCliAgent(
           sessionBindingDisabled,
           preparedContextAgentMeta,
         });
+        return discarded
+          ? {
+              ...runResult,
+              payloads: undefined,
+              meta: {
+                ...runResult.meta,
+                finalAssistantVisibleText: undefined,
+                finalAssistantRawText: undefined,
+                stopReason: undefined,
+              },
+            }
+          : runResult;
       } catch (error) {
-        throw attachCliMessagingDeliveryEvidence(error, output);
+        throw attachCliMessagingDeliveryEvidence(error, acceptedResult.output);
       }
     };
 

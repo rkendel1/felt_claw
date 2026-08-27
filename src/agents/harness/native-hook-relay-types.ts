@@ -67,6 +67,21 @@ export type NativeHookRelayProcessResponse = {
   failureDisposition?: Exclude<BeforeToolCallFailureDisposition, "blocked">;
 };
 
+export type NativeHookRelayTurnLocalFinalizeOutcome =
+  | { action: "continue" }
+  | { action: "revise"; instruction: string }
+  | { action: "discard" };
+
+/** Private bundled-runtime controller for an admitted turn's source-local final gate. */
+export type NativeHookRelayTurnLocalFinalizer = Readonly<{
+  /** Keeps an explicitly disabled global relay disabled while forcing this local safety gate. */
+  skipGlobalBeforeAgentFinalize?: boolean;
+  evaluate: (event: {
+    turnId: string;
+    lastAssistantMessage: string;
+  }) => Promise<NativeHookRelayTurnLocalFinalizeOutcome>;
+}>;
+
 export type NativeHookRelayRegistration = {
   relayId: string;
   provider: NativeHookRelayProvider;
@@ -87,6 +102,8 @@ export type NativeHookRelayRegistration = {
   runBeforeToolCall?: AgentHarnessHostCapabilities["runBeforeToolCall"];
   /** Revalidates the exact admitted owner after authority-bearing awaits. */
   assertActive?: AgentHarnessHostCapabilities["assertActive"];
+  /** Bundled-runtime-only final gate; public relay registration cannot supply it. */
+  turnLocalBeforeAgentFinalize?: NativeHookRelayTurnLocalFinalizer;
   onPreToolUseFailure?: (failure: {
     toolName: string;
     toolCallId: string;
@@ -140,6 +157,8 @@ type NativeHookRelayCommandOptions = {
 
 type NativeHookRelayCommandForEventOptions = {
   timeoutMs?: number;
+  /** Authoritative event work may not be undercut by a shorter generic relay timeout. */
+  minimumTimeoutMs?: number;
 };
 
 export type InvokeNativeHookRelayParams = {

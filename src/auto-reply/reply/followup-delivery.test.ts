@@ -1,5 +1,6 @@
 // Tests follow-up reply delivery and route preservation.
 import { describe, expect, it, vi } from "vitest";
+import { createAdmittedRoomEventSource } from "../../../test/helpers/admitted-room-event-source.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import { getReplyPayloadMetadata, setReplyPayloadMetadata } from "../reply-payload.js";
 import type { ReplyPayload } from "../types.js";
@@ -524,6 +525,56 @@ describe("resolveFollowupDeliveryDecision", () => {
     ).toEqual({ kind: "suppress", reason: "room-event" });
   });
 
+  it.each([
+    {
+      label: "without authority",
+      sourceReplyDeliveryMode: undefined,
+      queuedSourceReplyDelivery: undefined,
+      opts: undefined,
+    },
+    {
+      label: "with automatic mode alone",
+      sourceReplyDeliveryMode: "automatic" as const,
+      queuedSourceReplyDelivery: {
+        deliver: vi.fn(async () => "delivered" as const),
+        presentationOptions: {},
+      },
+      opts: undefined,
+    },
+    {
+      label: "with a retained structural lookalike alone",
+      sourceReplyDeliveryMode: "message_tool_only" as const,
+      queuedSourceReplyDelivery: {
+        deliver: vi.fn(async () => "delivered" as const),
+        presentationOptions: {},
+      },
+      opts: undefined,
+    },
+    {
+      label: "with automatic mode and no retained source owner",
+      sourceReplyDeliveryMode: "automatic" as const,
+      queuedSourceReplyDelivery: undefined,
+      opts: undefined,
+    },
+  ])(
+    "keeps queued room-event finals silent $label",
+    ({ sourceReplyDeliveryMode, queuedSourceReplyDelivery, opts }) => {
+      const turn = createTurn();
+      turn.queued.currentInboundEventKind = "room_event";
+      turn.queued.run.sourceReplyDeliveryMode = sourceReplyDeliveryMode;
+      turn.queued.queuedSourceReplyDelivery = queuedSourceReplyDelivery;
+
+      expect(
+        resolveFollowupDeliveryDecision({
+          turn,
+          execution: createSettledExecution("private room final"),
+          accounting: createAccounting([{ text: "private room final" }]),
+          opts,
+        }),
+      ).toEqual({ kind: "suppress", reason: "room-event" });
+    },
+  );
+
   it("honors the admission-time send policy before any final projection", () => {
     expect(
       resolveFollowupDeliveryDecision({
@@ -531,6 +582,28 @@ describe("resolveFollowupDeliveryDecision", () => {
         execution: createSettledExecution("blocked"),
       }),
     ).toEqual({ kind: "suppress", reason: "send-policy" });
+  });
+
+  it("keeps send-policy denial ahead of authorized queued room-event delivery", async () => {
+    const source = await createAdmittedRoomEventSource();
+    const turn = createTurn({ sendPolicy: "deny" });
+    turn.queued.currentInboundEventKind = "room_event";
+    turn.queued.run.sourceReplyDeliveryMode = "automatic";
+    turn.queued.queuedSourceReplyDelivery = source.createQueuedSourceReplyDelivery({
+      deliver: vi.fn(async () => "delivered" as const),
+    });
+
+    try {
+      expect(
+        resolveFollowupDeliveryDecision({
+          turn,
+          execution: createSettledExecution("blocked authorized final"),
+          accounting: createAccounting([{ text: "blocked authorized final" }]),
+        }),
+      ).toEqual({ kind: "suppress", reason: "send-policy" });
+    } finally {
+      source.retire();
+    }
   });
 
   it("suppresses a settled result whose accepted abort still requires accounting", () => {
@@ -935,6 +1008,46 @@ describe("deliverFollowupDecision", () => {
       cleanup: vi.fn(),
     },
     opts: { onBlockReply },
+  });
+
+  it("resolves and delivers an authorized queued room-event final through its retained owner", async () => {
+    const source = await createAdmittedRoomEventSource();
+    const retainedDeliver = vi.fn(async () => "delivered" as const);
+    const latestOnBlockReply = vi.fn(async (_payload: ReplyPayload) => {});
+    const turn = createTurn();
+    turn.queued.currentInboundEventKind = "room_event";
+    turn.queued.run.sourceReplyDeliveryMode = "automatic";
+    turn.queued.queuedSourceReplyDelivery = source.createQueuedSourceReplyDelivery({
+      deliver: retainedDeliver,
+    });
+    try {
+      const decision = resolveFollowupDeliveryDecision({
+        turn,
+        execution: createSettledExecution("authorized queued final"),
+        accounting: createAccounting([{ text: "authorized queued final" }]),
+      });
+
+      expect(decision).toMatchObject({
+        kind: "deliver",
+        payloads: [{ text: "authorized queued final" }],
+      });
+      await deliverFollowupDecision({
+        decision,
+        turn,
+        defaults: createDefaults(latestOnBlockReply),
+        runId: "authorized-queued-run",
+        runFollowup: vi.fn(async () => {}),
+      });
+
+      expect(retainedDeliver).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "authorized queued final" }),
+        { kind: "final", runId: "authorized-queued-run" },
+      );
+    } finally {
+      source.retire();
+    }
+    expect(latestOnBlockReply).not.toHaveBeenCalled();
+    expect(deliveryState.routeReply).not.toHaveBeenCalled();
   });
 
   it("keeps dispatcher-only delivery out of a routable origin", async () => {

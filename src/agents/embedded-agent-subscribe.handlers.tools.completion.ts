@@ -343,6 +343,9 @@ export async function handleToolExecutionEnd(
   const sourceReplyFinal = deliveredMessageToolSourceReply
     ? resolveMessageToolSourceReplyFinal(startArgs)
     : undefined;
+  const sourceReplyPayload = isMessagingSend
+    ? extractMessagingToolSourceReplyPayload(result)
+    : undefined;
   ctx.state.pendingMessagingTexts.delete(toolCallId);
   ctx.state.pendingMessagingTargets.delete(toolCallId);
   ctx.state.pendingMessagingMediaUrls.delete(toolCallId);
@@ -381,14 +384,16 @@ export async function handleToolExecutionEnd(
       ctx.state.messagingToolSentMediaUrls.push(...committedMediaUrls);
       ctx.trimMessagingToolSent();
     }
-    const sourceReplyPayload = extractMessagingToolSourceReplyPayload(result);
-    if (sourceReplyPayload) {
-      ctx.state.messagingToolSourceReplyPayloads.push({
-        ...sourceReplyPayload,
-        ...(sourceReplyFinal !== undefined ? { sourceReplyFinal } : {}),
-      });
-      ctx.trimMessagingToolSent();
-    }
+  }
+  if (
+    sourceReplyPayload &&
+    (didDeliverMessagingResult || sourceReplyPayload.hostFinalDeferred === true)
+  ) {
+    ctx.state.messagingToolSourceReplyPayloads.push({
+      ...sourceReplyPayload,
+      ...(sourceReplyFinal !== undefined ? { sourceReplyFinal } : {}),
+    });
+    ctx.trimMessagingToolSent();
   }
   // Track committed reminders only when cron.add completed successfully.
   if (

@@ -118,6 +118,97 @@ async function resolveTerminalText(overrides: TerminalInputOverrides): Promise<s
 }
 
 describe("terminal resolution", () => {
+  it("deterministically discards a rejected final without payloads, text, or pending client tools", async () => {
+    const assistant = buildEmbeddedRunnerAssistant({
+      content: [{ type: "text", text: "obsolete draft" }],
+      stopReason: "tool_calls",
+    });
+    const attempt = makeEmbeddedRunnerAttempt({
+      assistantTexts: ["obsolete draft"],
+      beforeAgentFinalizeDiscarded: true,
+      clientToolCalls: [{ name: "computer_use", params: { task: "stale" } }],
+      lastAssistant: assistant,
+      currentAttemptAssistant: assistant,
+      currentAttemptCompletedAssistant: assistant,
+    });
+
+    const resolved = await resolveEmbeddedRunTerminal(
+      makeTerminalInput({
+        attempt,
+        attemptAssistant: assistant,
+        finalAssistantVisibleText: "obsolete draft",
+        finalAssistantRawText: "obsolete draft",
+      }),
+    );
+
+    expect(resolved.action).toBe("complete");
+    if (resolved.action !== "complete") {
+      return;
+    }
+    expect(resolved.result.payloads).toBeUndefined();
+    expect(resolved.result.meta.finalAssistantVisibleText).toBeUndefined();
+    expect(resolved.result.meta.finalAssistantRawText).toBeUndefined();
+    expect(resolved.result.meta.pendingToolCalls).toBeUndefined();
+    expect(resolved.result.meta.stopReason).toBeUndefined();
+  });
+
+  it("retries a completed client-tool candidate only for a tools-disabled source-local revision", async () => {
+    const assistant = buildEmbeddedRunnerAssistant({
+      content: [{ type: "text", text: "obsolete client action" }],
+      stopReason: "tool_calls",
+    });
+    const activateInternalPrompt = vi.fn();
+    const attempt = makeEmbeddedRunnerAttempt({
+      assistantTexts: ["obsolete client action"],
+      beforeAgentFinalizeRevisionReason: "answer using the fresh room state",
+      beforeAgentFinalizeRevisionDisableTools: true,
+      clientToolCalls: [{ name: "computer_use", params: { task: "stale" } }],
+      lastAssistant: assistant,
+      currentAttemptAssistant: assistant,
+      currentAttemptCompletedAssistant: assistant,
+    });
+    const input = makeTerminalInput({
+      attempt,
+      attemptAssistant: assistant,
+      activateInternalPrompt,
+    });
+
+    await expect(resolveEmbeddedRunTerminal(input)).resolves.toEqual({ action: "retry" });
+    expect(input.retryState.disableToolsForBeforeFinalizeRevision).toBe(true);
+    expect(activateInternalPrompt).toHaveBeenCalledWith(
+      expect.stringContaining("answer using the fresh room state"),
+    );
+  });
+
+  it("routes a visible source-local revision before generic empty-response recovery", async () => {
+    const assistant = buildEmbeddedRunnerAssistant({
+      content: [{ type: "text", text: "obsolete draft" }],
+      stopReason: "stop",
+    });
+    const activateInternalPrompt = vi.fn();
+    const attempt = makeEmbeddedRunnerAttempt({
+      assistantTexts: ["obsolete draft"],
+      beforeAgentFinalizeRevisionReason: "answer using the fresh room state",
+      beforeAgentFinalizeRevisionDisableTools: true,
+      lastAssistant: assistant,
+      currentAttemptAssistant: assistant,
+      currentAttemptCompletedAssistant: assistant,
+    });
+    const input = makeTerminalInput({
+      attempt,
+      attemptAssistant: assistant,
+      activateInternalPrompt,
+    });
+
+    await expect(resolveEmbeddedRunTerminal(input)).resolves.toEqual({ action: "retry" });
+    expect(input.retryState.beforeFinalizeRevisionAttempts).toBe(1);
+    expect(input.retryState.emptyResponseAttempts).toBe(0);
+    expect(input.retryState.disableToolsForBeforeFinalizeRevision).toBe(true);
+    expect(activateInternalPrompt).toHaveBeenCalledWith(
+      expect.stringContaining("answer using the fresh room state"),
+    );
+  });
+
   it.each([
     {
       reason: "auth" as const,
