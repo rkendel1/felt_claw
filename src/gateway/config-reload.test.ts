@@ -2001,6 +2001,29 @@ describe("startGatewayConfigReloader", () => {
     await harness.reloader.stop();
   });
 
+  it("does not re-request a restart when a deferred config reverts to the runtime baseline", async () => {
+    const initialConfig = makeGatewayPortConfig(18789);
+    const restartConfig = makeGatewayPortConfig(18790);
+    let activeConfig = restartConfig;
+    let activeHash = "restart-config";
+    const harness = createReloaderHarness(
+      vi.fn(async () => makeSnapshot({ config: activeConfig, hash: activeHash })),
+      { initialConfig },
+    );
+
+    await flushWatcherChange(harness);
+    expect(harness.onRestart).toHaveBeenCalledOnce();
+
+    activeConfig = initialConfig;
+    activeHash = "runtime-baseline-revert";
+    await flushWatcherChange(harness);
+
+    expect(harness.onRestart).toHaveBeenCalledOnce();
+    expect(harness.onHotReload).not.toHaveBeenCalled();
+    expect(harness.onNoopConfigCommit).not.toHaveBeenCalled();
+    await harness.reloader.stop();
+  });
+
   it("reaccepts a same-hash watcher echo after synchronously pausing lifecycle work", async () => {
     const initialConfig = {
       gateway: { reload: {} },

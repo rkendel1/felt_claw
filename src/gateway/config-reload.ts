@@ -251,6 +251,9 @@ export function startGatewayConfigReloader(opts: {
   });
   let currentConfig = initialCandidate?.runtimeConfig ?? opts.initialConfig;
   let currentCompareConfig = initialCandidate?.compareConfig ?? initialSourceConfig;
+  // Restart-requested candidates do not change this process's runtime. Keep
+  // their source baseline separate so an exact revert cancels restart debt.
+  let currentRuntimeCompareConfig = initialCandidate?.compareConfig ?? initialSourceConfig;
   let currentSourceConfig = initialSourceConfig;
   let currentRawHash = opts.initialSnapshotRawHash;
   let lastObservedRawHash = opts.initialSnapshotRawHash;
@@ -531,6 +534,7 @@ export function startGatewayConfigReloader(opts: {
         committedRuntimeConfig = runtimeConfig;
         currentConfig = runtimeConfig;
         currentCompareConfig = nextCompareConfig;
+        currentRuntimeCompareConfig = nextCompareConfig;
         currentSourceConfig = nextSourceConfig;
         currentRuntimeEnvSourceConfig = nextSourceConfig;
         currentReapplyRuntimeOverlays = ownership.reapplyRuntimeOverlays;
@@ -587,6 +591,10 @@ export function startGatewayConfigReloader(opts: {
       options: {
         runtimeApplied?: boolean;
         publishSource?: () => Promise<() => Promise<void>>;
+        // Restart-deferred candidates do not apply to this process's runtime,
+        // so they must not move the runtime diff baseline. Otherwise an exact
+        // revert would plan reverse work against a config we never ran.
+        advanceRuntimeBaseline?: boolean;
       } = {},
     ) => {
       assertCurrent();
@@ -656,6 +664,10 @@ export function startGatewayConfigReloader(opts: {
         }
         currentConfig = committedRuntimeConfig ?? nextConfig;
         currentCompareConfig = nextCompareConfig;
+        if (options.advanceRuntimeBaseline !== false) {
+          // Runtime adopted this snapshot; later candidates diff against it.
+          currentRuntimeCompareConfig = nextCompareConfig;
+        }
         currentReapplyRuntimeOverlays = ownership.reapplyRuntimeOverlays;
         currentRuntimeRefresh = ownership.runtimeRefresh;
         currentPluginInstallRecords = nextPluginInstallRecords;
@@ -754,7 +766,24 @@ export function startGatewayConfigReloader(opts: {
       application?.settle("applied");
       return;
     }
+    // A restart-class candidate that settles back to what this process
+    // already runs must cancel the pending restart instead of re-arming it;
+    // otherwise probing a setting and undoing it bounces the Gateway anyway.
+    // Only genuine config reverts qualify: identical-byte candidates whose
+    // changedPaths come solely from plugin install records or metadata
+    // signals are not reverts and keep their restart.
+    const cancelsAsRuntimeRevert =
+      configChangedPaths.length > 0 &&
+      !plan.reloadPlugins &&
+      !plan.disposeMcpRuntimes &&
+      diffGatewayReloadPaths(currentRuntimeCompareConfig, nextCompareConfig).length === 0;
     if (followUp.requiresRestart) {
+      if (cancelsAsRuntimeRevert) {
+        opts.log.info("config identical to running gateway; cancelling deferred restart");
+        await commitReloadBaseline();
+        markPluginMetadataRefreshApplied();
+        return;
+      }
       const restartPlan = {
         ...plan,
         restartGateway: true,
@@ -762,16 +791,21 @@ export function startGatewayConfigReloader(opts: {
       };
       await opts.onConfigChange?.(restartPlan, nextConfig);
       await prepareRestart(restartPlan, nextConfig, ownership, nextSourceConfig);
-      await commitReloadBaseline();
+      await commitReloadBaseline({ advanceRuntimeBaseline: false });
       // The accepted restart owns snapshot republication at next startup.
       markPluginMetadataRefreshApplied();
       application?.settle("failed");
       return;
     }
     if (plan.restartGateway) {
+      if (cancelsAsRuntimeRevert) {
+        opts.log.info("config identical to running gateway; cancelling deferred restart");
+        await commitReloadBaseline();
+        return;
+      }
       await opts.onConfigChange?.(plan, nextConfig);
       await prepareRestart(plan, nextConfig, ownership, nextSourceConfig);
-      await commitReloadBaseline();
+      await commitReloadBaseline({ advanceRuntimeBaseline: false });
       markPluginMetadataRefreshApplied();
       application?.settle("failed");
       return;

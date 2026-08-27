@@ -4994,6 +4994,31 @@ describe("gateway Gmail hot reload handlers", () => {
     }
   });
 
+  it("cancels a deferred restart when config returns to the running baseline", async () => {
+    vi.useFakeTimers();
+    const harness = createManagedRestartSequenceHarness();
+    hoisted.activeTaskBlockers.push(makeActiveTaskBlocker({ taskId: "restart-sequence-blocker" }));
+
+    try {
+      const deferredPromotion = harness.nextPromotion();
+      harness.writeConfig(harness.deferredConfig, "deferred-a", 1);
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(deferredPromotion).resolves.toBe("deferred-a");
+
+      const revertPromotion = harness.nextPromotion();
+      harness.writeConfig(harness.initialConfig, "running-baseline-revert", 2);
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(revertPromotion).resolves.toBe("running-baseline-revert");
+
+      hoisted.activeTaskBlockers.length = 0;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(harness.requestRecoveryRestart).not.toHaveBeenCalled();
+    } finally {
+      hoisted.activeTaskBlockers.length = 0;
+      await harness.reloader.stop();
+    }
+  });
+
   it("retries managed hot reload when secrets change before publication", async () => {
     vi.useFakeTimers();
     const writeListenerRef = createConfigWriteListenerRef();
