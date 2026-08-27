@@ -1014,6 +1014,110 @@ describe("appendAssistantMessageToSessionTranscript", () => {
     ]);
   });
 
+  it("admits only marked cron direct-delivery context when explicitly requested", async () => {
+    await writeTranscriptStore();
+    await persistSessionTranscriptTurn(createFixtureTranscriptScope(), {
+      updateMode: "none",
+      messages: [
+        {
+          eventId: "recent-user",
+          message: { role: "user", content: "ordinary user", timestamp: 1_000 },
+        },
+        {
+          eventId: "marked-cron-delivery",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "marked cron delivery" }],
+            provider: OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER,
+            model: OPENCLAW_DELIVERY_MIRROR_MODEL,
+            openclawDeliveryMirror: { kind: "cron-direct-delivery-context" },
+            timestamp: 2_000,
+          } as never,
+        },
+        {
+          eventId: "channel-final-delivery",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "channel final delivery" }],
+            provider: OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER,
+            model: OPENCLAW_DELIVERY_MIRROR_MODEL,
+            openclawDeliveryMirror: { kind: "channel-final" },
+            timestamp: 3_000,
+          } as never,
+        },
+        {
+          eventId: "unmarked-delivery",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "unmarked delivery mirror" }],
+            provider: OPENCLAW_TRANSCRIPT_ARTIFACT_PROVIDER,
+            model: OPENCLAW_DELIVERY_MIRROR_MODEL,
+            timestamp: 4_000,
+          } as never,
+        },
+        {
+          eventId: "stripped-marked-cron-delivery",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "stripped marked cron delivery" }],
+            openclawDeliveryMirror: { kind: "cron-direct-delivery-context" },
+            timestamp: 5_000,
+          } as never,
+        },
+        {
+          eventId: "ordinary-assistant",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "ordinary assistant" }],
+            timestamp: 6_000,
+          },
+        },
+      ],
+    });
+
+    const baseParams = {
+      agentId: "main",
+      sessionKey,
+      storePath: fixture.storePath(),
+      limit: 10,
+    };
+    await expect(readRecentUserAssistantTextForSession(baseParams)).resolves.toEqual([
+      { id: "recent-user", role: "user", text: "ordinary user", timestamp: 1_000 },
+      {
+        id: "ordinary-assistant",
+        role: "assistant",
+        text: "ordinary assistant",
+        timestamp: 6_000,
+      },
+    ]);
+    await expect(
+      readRecentUserAssistantTextForSession({
+        ...baseParams,
+        includeCronDirectDeliveryContext: true,
+      } as Parameters<typeof readRecentUserAssistantTextForSession>[0]),
+    ).resolves.toEqual([
+      { id: "recent-user", role: "user", text: "ordinary user", timestamp: 1_000 },
+      {
+        id: "marked-cron-delivery",
+        role: "assistant",
+        text: "marked cron delivery",
+        timestamp: 2_000,
+      },
+      {
+        id: "stripped-marked-cron-delivery",
+        role: "assistant",
+        text: "stripped marked cron delivery",
+        timestamp: 5_000,
+      },
+      {
+        id: "ordinary-assistant",
+        role: "assistant",
+        text: "ordinary assistant",
+        timestamp: 6_000,
+      },
+    ]);
+  });
+
   it("reads recent context only from the active transcript branch", async () => {
     await writeTranscriptStore();
     await persistSessionTranscriptTurn(

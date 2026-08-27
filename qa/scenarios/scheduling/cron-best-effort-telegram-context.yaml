@@ -1,0 +1,538 @@
+title: Best-effort Telegram cron delivery survives as selective context
+
+scenario:
+  id: cron-best-effort-telegram-context
+  surface: cron
+  category: automation.chat-announce-delivery
+  coverage:
+    primary:
+      - automation.isolated-cron-execution
+      - telegram.conversation-routing-and-delivery
+      - session-memory.transcript-persistence
+  objective: Verify a best-effort isolated cron delivery reaches exactly one target-session provider prompt after restart without leaking to another Telegram DM or duplicating strict delivery awareness.
+  successCriteria:
+    - A best-effort isolated cron delivers one marker to a Crabline-backed Telegram DM.
+    - A different Telegram DM does not receive the marker in its provider request.
+    - After a Gateway restart, a terse target-DM follow-up whose text omits the marker carries exactly one marker copy into the mock provider request.
+    - The target session id survives the Gateway restart.
+    - A strict-delivery control carries its distinct marker exactly once through ephemeral awareness rather than durable-mirror replay.
+    - An explicit Telegram Reply carries its distinct marker exactly once without admitting the durable fallback too.
+  docsRefs:
+    - docs/automation/cron-jobs.md
+    - docs/channels/telegram.md
+    - docs/reference/session-management-compaction.md
+  codeRefs:
+    - src/cron/isolated-agent/delivery-dispatch.ts
+    - src/cron/isolated-agent/delivery-dispatch-awareness.ts
+    - src/config/sessions/transcript.ts
+    - src/channels/inbound-event/session-transcript-context.runtime.ts
+    - extensions/telegram/src/bot-message-context.session.ts
+  gatewayConfigPatch:
+    session:
+      dmScope: per-channel-peer
+  execution:
+    kind: flow
+    channel: telegram
+    suiteIsolation: isolated
+    retryCount: 0
+    timeoutMs: 240000
+    summary: Deliver best-effort and strict isolated cron markers through local Telegram, restart between best-effort delivery and reply, and inspect exact provider input.
+    config:
+      requiredProviderMode: mock-openai
+      requiredChannelDriver: crabline
+      targetConversationId: "123456789"
+      targetSenderId: "123456789"
+      controlConversationId: "123456790"
+      controlSenderId: "123456790"
+      cronDelayMs: 5000
+      seedMarkerPrefix: QA-TELEGRAM-CRON-SEED
+      controlSeedMarkerPrefix: QA-TELEGRAM-CRON-CONTROL-SEED
+      bestEffortMarkerPrefix: QA-TELEGRAM-BEST-EFFORT-CRON
+      targetFollowupPrefix: QA-TELEGRAM-BEST-EFFORT-FOLLOWUP
+      controlFollowupPrefix: QA-TELEGRAM-ISOLATION-CONTROL
+      strictMarkerPrefix: QA-TELEGRAM-STRICT-CRON
+      strictFollowupPrefix: QA-TELEGRAM-STRICT-FOLLOWUP
+      explicitReplyMarkerPrefix: QA-TELEGRAM-EXPLICIT-REPLY-CRON
+      explicitReplyFollowupPrefix: QA-TELEGRAM-EXPLICIT-REPLY-FOLLOWUP
+
+flow:
+  steps:
+    - name: preserves best-effort cron context exactly once across restart
+      actions:
+        - assert:
+            expr: env.providerMode === config.requiredProviderMode
+            message: this provider-input proof requires mock-openai
+        - assert:
+            expr: transport.id === config.requiredChannelDriver
+            message: this Telegram boundary proof requires the Crabline channel driver
+        - call: waitForGatewayHealthy
+          args:
+            - ref: env
+            - 60000
+        - call: waitForTransportReady
+          args:
+            - ref: env
+            - 60000
+        - resetTransport: true
+        - set: nonce
+          value:
+            expr: randomUUID().slice(0, 8).toUpperCase()
+        - set: seedMarker
+          value:
+            expr: "`${config.seedMarkerPrefix}-${nonce}`"
+        - set: controlSeedMarker
+          value:
+            expr: "`${config.controlSeedMarkerPrefix}-${nonce}`"
+        - set: bestEffortMarker
+          value:
+            expr: "`${config.bestEffortMarkerPrefix}-${nonce}`"
+        - set: targetFollowupMarker
+          value:
+            expr: "`${config.targetFollowupPrefix}-${nonce}`"
+        - set: controlFollowupMarker
+          value:
+            expr: "`${config.controlFollowupPrefix}-${nonce}`"
+        - sendInbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            senderId:
+              ref: config.targetSenderId
+            senderName: QA Telegram Target
+            text:
+              expr: "`Reply exactly: ${seedMarker}`"
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            textIncludes:
+              ref: seedMarker
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 60000)
+        - sendInbound:
+            conversation:
+              id:
+                ref: config.controlConversationId
+              kind: direct
+            senderId:
+              ref: config.controlSenderId
+            senderName: QA Telegram Control
+            text:
+              expr: "`Reply exactly: ${controlSeedMarker}`"
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: config.controlConversationId
+              kind: direct
+            textIncludes:
+              ref: controlSeedMarker
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 60000)
+        - set: targetSessionKey
+          value:
+            expr: "buildAgentSessionKey({ agentId: 'qa', channel: 'telegram', accountId: transport.accountId, peer: { kind: 'direct', id: config.targetConversationId }, dmScope: env.cfg.session?.dmScope, identityLinks: env.cfg.session?.identityLinks })"
+        - call: readRawQaSessionStore
+          saveAs: storeBeforeCron
+          args:
+            - ref: env
+        - set: targetSessionBeforeCron
+          value:
+            expr: storeBeforeCron[targetSessionKey]
+        - assert:
+            expr: Boolean(targetSessionBeforeCron?.sessionId)
+            message:
+              expr: "`target Telegram DM session was not persisted: ${JSON.stringify({ targetSessionKey, keys: Object.keys(storeBeforeCron) })}`"
+        - set: runStartedAt
+          value:
+            expr: Date.now()
+        - set: scheduledFor
+          value:
+            expr: "new Date(runStartedAt + config.cronDelayMs).toISOString()"
+        - call: env.gateway.call
+          saveAs: addedBestEffortJob
+          args:
+            - cron.add
+            - agentId: qa
+              name:
+                expr: "`qa-telegram-best-effort-context-${nonce}`"
+              enabled: true
+              deleteAfterRun: true
+              schedule:
+                kind: at
+                at:
+                  ref: scheduledFor
+              sessionTarget: isolated
+              wakeMode: now
+              payload:
+                kind: agentTurn
+                timeoutSeconds: 90
+                message:
+                  expr: "`Reply exactly: ${bestEffortMarker}`"
+              delivery:
+                mode: announce
+                channel: telegram
+                accountId:
+                  ref: transport.accountId
+                to:
+                  ref: config.targetConversationId
+                bestEffort: true
+            - timeoutMs: 30000
+        - set: bestEffortJobId
+          value:
+            expr: addedBestEffortJob.id
+        - call: waitForCronRunCompletion
+          saveAs: bestEffortRun
+          args:
+            - callGateway:
+                expr: env.gateway.call.bind(env.gateway)
+              jobId:
+                ref: bestEffortJobId
+              afterTs:
+                ref: runStartedAt
+              timeoutMs:
+                expr: liveTurnTimeoutMs(env, 120000)
+        - assert:
+            expr: "bestEffortRun?.status === 'ok' && bestEffortRun?.delivered === true && bestEffortRun?.deliveryStatus === 'delivered'"
+            message:
+              expr: "`best-effort Telegram cron delivery failed: ${JSON.stringify(bestEffortRun)}`"
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            textIncludes:
+              ref: bestEffortMarker
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 60000)
+          saveAs: bestEffortOutbound
+        - assert:
+            expr: "typeof env.gateway.restart === 'function'"
+            message: qa gateway child does not expose restart
+        - call: env.gateway.restart
+        - call: waitForGatewayHealthy
+          args:
+            - ref: env
+            - 60000
+        - call: waitForTransportReady
+          args:
+            - ref: env
+            - 60000
+        - set: controlRequestCursor
+          value:
+            expr: "(await fetchJson(`${env.mock.baseUrl}/debug/request-cursor`)).cursor"
+        - sendInbound:
+            conversation:
+              id:
+                ref: config.controlConversationId
+              kind: direct
+            senderId:
+              ref: config.controlSenderId
+            senderName: QA Telegram Control
+            text:
+              expr: "`Reply exactly: ${controlFollowupMarker}`"
+        - call: waitForCondition
+          saveAs: controlRequest
+          args:
+            - lambda:
+                async: true
+                expr: "(await fetchJson(`${env.mock.baseUrl}/debug/requests?after=${controlRequestCursor}`)).find((request) => String(request.allInputText ?? '').includes(controlFollowupMarker))"
+            - expr: liveTurnTimeoutMs(env, 60000)
+            - 100
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: config.controlConversationId
+              kind: direct
+            textIncludes:
+              ref: controlFollowupMarker
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 60000)
+        - assert:
+            expr: "String(controlRequest.allInputText ?? '').split(bestEffortMarker).length - 1 === 0"
+            message:
+              expr: "`best-effort cron marker leaked into the control DM provider request: ${String(controlRequest.allInputText ?? '')}`"
+        - set: targetRequestCursor
+          value:
+            expr: "(await fetchJson(`${env.mock.baseUrl}/debug/request-cursor`)).cursor"
+        - sendInbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            senderId:
+              ref: config.targetSenderId
+            senderName: QA Telegram Target
+            text:
+              expr: "`Reply exactly: ${targetFollowupMarker}`"
+        - call: waitForCondition
+          saveAs: targetRequest
+          args:
+            - lambda:
+                async: true
+                expr: "(await fetchJson(`${env.mock.baseUrl}/debug/requests?after=${targetRequestCursor}`)).find((request) => String(request.allInputText ?? '').includes(targetFollowupMarker))"
+            - expr: liveTurnTimeoutMs(env, 60000)
+            - 100
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            textIncludes:
+              ref: targetFollowupMarker
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 60000)
+        - set: bestEffortCopiesInTargetRequest
+          value:
+            expr: "String(targetRequest.allInputText ?? '').split(bestEffortMarker).length - 1"
+        - assert:
+            expr: bestEffortCopiesInTargetRequest === 1
+            message:
+              expr: "`expected exactly one durable best-effort cron marker in target provider input, got ${bestEffortCopiesInTargetRequest}: ${String(targetRequest.allInputText ?? '')}`"
+        - call: readRawQaSessionStore
+          saveAs: storeAfterRestartReply
+          args:
+            - ref: env
+        - set: targetSessionAfterRestartReply
+          value:
+            expr: storeAfterRestartReply[targetSessionKey]
+        - assert:
+            expr: targetSessionAfterRestartReply?.sessionId === targetSessionBeforeCron.sessionId
+            message:
+              expr: "`target Telegram session changed across restart: ${JSON.stringify({ before: targetSessionBeforeCron?.sessionId, after: targetSessionAfterRestartReply?.sessionId })}`"
+        - set: bestEffortOutboundMatches
+          value:
+            expr: "state.getSnapshot().messages.filter((message) => message.direction === 'outbound' && message.conversation.id === config.targetConversationId && String(message.text ?? '').includes(bestEffortMarker))"
+        - assert:
+            expr: bestEffortOutboundMatches.length === 1
+            message:
+              expr: "`expected one visible best-effort cron delivery, saw ${bestEffortOutboundMatches.length}`"
+      detailsExpr: "JSON.stringify({ verdict: 'PASS', case: 'best-effort-restart', marker: bestEffortMarker, providerCopies: bestEffortCopiesInTargetRequest, targetSessionId: targetSessionAfterRestartReply.sessionId, controlLeakCopies: String(controlRequest.allInputText ?? '').split(bestEffortMarker).length - 1, visibleDeliveries: bestEffortOutboundMatches.length })"
+
+    - name: keeps strict delivery awareness exact-once without durable replay duplication
+      actions:
+        - set: strictNonce
+          value:
+            expr: randomUUID().slice(0, 8).toUpperCase()
+        - set: strictMarker
+          value:
+            expr: "`${config.strictMarkerPrefix}-${strictNonce}`"
+        - set: strictFollowupMarker
+          value:
+            expr: "`${config.strictFollowupPrefix}-${strictNonce}`"
+        - set: strictRunStartedAt
+          value:
+            expr: Date.now()
+        - set: strictScheduledFor
+          value:
+            expr: "new Date(strictRunStartedAt + config.cronDelayMs).toISOString()"
+        - call: env.gateway.call
+          saveAs: addedStrictJob
+          args:
+            - cron.add
+            - agentId: qa
+              name:
+                expr: "`qa-telegram-strict-context-${strictNonce}`"
+              enabled: true
+              deleteAfterRun: true
+              schedule:
+                kind: at
+                at:
+                  ref: strictScheduledFor
+              sessionTarget: isolated
+              wakeMode: now
+              payload:
+                kind: agentTurn
+                timeoutSeconds: 90
+                message:
+                  expr: "`Reply exactly: ${strictMarker}`"
+              delivery:
+                mode: announce
+                channel: telegram
+                accountId:
+                  ref: transport.accountId
+                to:
+                  ref: config.targetConversationId
+                bestEffort: false
+            - timeoutMs: 30000
+        - set: strictJobId
+          value:
+            expr: addedStrictJob.id
+        - call: waitForCronRunCompletion
+          saveAs: strictRun
+          args:
+            - callGateway:
+                expr: env.gateway.call.bind(env.gateway)
+              jobId:
+                ref: strictJobId
+              afterTs:
+                ref: strictRunStartedAt
+              timeoutMs:
+                expr: liveTurnTimeoutMs(env, 120000)
+        - assert:
+            expr: "strictRun?.status === 'ok' && strictRun?.delivered === true && strictRun?.deliveryStatus === 'delivered'"
+            message:
+              expr: "`strict Telegram cron delivery failed: ${JSON.stringify(strictRun)}`"
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            textIncludes:
+              ref: strictMarker
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 60000)
+        - set: strictRequestCursor
+          value:
+            expr: "(await fetchJson(`${env.mock.baseUrl}/debug/request-cursor`)).cursor"
+        - sendInbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            senderId:
+              ref: config.targetSenderId
+            senderName: QA Telegram Target
+            text:
+              expr: "`Reply exactly: ${strictFollowupMarker}`"
+        - call: waitForCondition
+          saveAs: strictRequest
+          args:
+            - lambda:
+                async: true
+                expr: "(await fetchJson(`${env.mock.baseUrl}/debug/requests?after=${strictRequestCursor}`)).find((request) => String(request.allInputText ?? '').includes(strictFollowupMarker))"
+            - expr: liveTurnTimeoutMs(env, 60000)
+            - 100
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            textIncludes:
+              ref: strictFollowupMarker
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 60000)
+        - set: strictCopiesInTargetRequest
+          value:
+            expr: "String(strictRequest.allInputText ?? '').split(strictMarker).length - 1"
+        - assert:
+            expr: strictCopiesInTargetRequest === 1
+            message:
+              expr: "`expected exactly one strict cron marker from target awareness, got ${strictCopiesInTargetRequest}: ${String(strictRequest.allInputText ?? '')}`"
+      detailsExpr: "JSON.stringify({ verdict: 'PASS', case: 'strict-awareness-control', marker: strictMarker, providerCopies: strictCopiesInTargetRequest })"
+
+    - name: avoids adding another copy when Telegram Reply already carries the delivery
+      actions:
+        - set: explicitReplyNonce
+          value:
+            expr: randomUUID().slice(0, 8).toUpperCase()
+        - set: explicitReplyMarker
+          value:
+            expr: "`${config.explicitReplyMarkerPrefix}-${explicitReplyNonce}`"
+        - set: explicitReplyFollowupMarker
+          value:
+            expr: "`${config.explicitReplyFollowupPrefix}-${explicitReplyNonce}`"
+        - set: explicitReplyRunStartedAt
+          value:
+            expr: Date.now()
+        - set: explicitReplyScheduledFor
+          value:
+            expr: "new Date(explicitReplyRunStartedAt + config.cronDelayMs).toISOString()"
+        - call: env.gateway.call
+          saveAs: addedExplicitReplyJob
+          args:
+            - cron.add
+            - agentId: qa
+              name:
+                expr: "`qa-telegram-explicit-reply-context-${explicitReplyNonce}`"
+              enabled: true
+              deleteAfterRun: true
+              schedule:
+                kind: at
+                at:
+                  ref: explicitReplyScheduledFor
+              sessionTarget: isolated
+              wakeMode: now
+              payload:
+                kind: agentTurn
+                timeoutSeconds: 90
+                message:
+                  expr: "`Reply exactly: ${explicitReplyMarker}`"
+              delivery:
+                mode: announce
+                channel: telegram
+                accountId:
+                  ref: transport.accountId
+                to:
+                  ref: config.targetConversationId
+                bestEffort: true
+            - timeoutMs: 30000
+        - set: explicitReplyJobId
+          value:
+            expr: addedExplicitReplyJob.id
+        - call: waitForCronRunCompletion
+          saveAs: explicitReplyRun
+          args:
+            - callGateway:
+                expr: env.gateway.call.bind(env.gateway)
+              jobId:
+                ref: explicitReplyJobId
+              afterTs:
+                ref: explicitReplyRunStartedAt
+              timeoutMs:
+                expr: liveTurnTimeoutMs(env, 120000)
+        - assert:
+            expr: "explicitReplyRun?.status === 'ok' && explicitReplyRun?.delivered === true && explicitReplyRun?.deliveryStatus === 'delivered'"
+            message:
+              expr: "`explicit-reply Telegram cron delivery failed: ${JSON.stringify(explicitReplyRun)}`"
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            textIncludes:
+              ref: explicitReplyMarker
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 60000)
+          saveAs: explicitReplyOutbound
+        - set: explicitReplyRequestCursor
+          value:
+            expr: "(await fetchJson(`${env.mock.baseUrl}/debug/request-cursor`)).cursor"
+        - sendInbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            senderId:
+              ref: config.targetSenderId
+            senderName: QA Telegram Target
+            replyToId:
+              ref: explicitReplyOutbound.id
+            text:
+              expr: "`Reply exactly: ${explicitReplyFollowupMarker}`"
+        - call: waitForCondition
+          saveAs: explicitReplyRequest
+          args:
+            - lambda:
+                async: true
+                expr: "(await fetchJson(`${env.mock.baseUrl}/debug/requests?after=${explicitReplyRequestCursor}`)).find((request) => String(request.allInputText ?? '').includes(explicitReplyFollowupMarker))"
+            - expr: liveTurnTimeoutMs(env, 60000)
+            - 100
+        - waitForOutbound:
+            conversation:
+              id:
+                ref: config.targetConversationId
+              kind: direct
+            textIncludes:
+              ref: explicitReplyFollowupMarker
+            timeoutMs:
+              expr: liveTurnTimeoutMs(env, 60000)
+        - set: explicitReplyCopiesInTargetRequest
+          value:
+            expr: "String(explicitReplyRequest.allInputText ?? '').split(explicitReplyMarker).length - 1"
+        - assert:
+            expr: explicitReplyCopiesInTargetRequest === 1
+            message:
+              expr: "`expected exactly one Telegram Reply-path copy and no durable-fallback duplicate, got ${explicitReplyCopiesInTargetRequest}: ${String(explicitReplyRequest.allInputText ?? '')}`"
+      detailsExpr: "JSON.stringify({ verdict: 'PASS', case: 'explicit-reply-control', marker: explicitReplyMarker, providerCopies: explicitReplyCopiesInTargetRequest, expectedCopies: 1 })"
