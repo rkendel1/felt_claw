@@ -296,13 +296,6 @@ export type EmbeddedAgentCompactResult = {
     details?: unknown;
     sessionId?: string;
     sessionFile?: string;
-    usage?: {
-      input: number;
-      output: number;
-      cacheRead: number;
-      cacheWrite: number;
-      totalTokens: number;
-    };
   };
 };
 

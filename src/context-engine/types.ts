@@ -132,14 +132,6 @@ export type CompactResult = {
      * the only successor contract.
      */
     sessionFile?: string;
-    /** Provider usage from summarization LLM calls, when those calls ran. */
-    usage?: {
-      input: number;
-      output: number;
-      cacheRead: number;
-      cacheWrite: number;
-      totalTokens: number;
-    };
   };
 };
 

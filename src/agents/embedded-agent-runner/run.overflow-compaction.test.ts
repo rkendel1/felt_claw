@@ -6,11 +6,13 @@ import { buildContextEngineRuntimeSettings } from "../../context-engine/runtime-
 import type { ContextEngine, ContextEngineRuntimeContext } from "../../context-engine/types.js";
 import { createTestAdmittedRunContext } from "../admitted-run-context.test-support.js";
 import type { AgentRuntimeAuthPlan } from "../runtime-plan/types.js";
+import { normalizeUsage } from "../usage.js";
 import {
   compactEmbeddedRunForRecovery,
   createEmbeddedRunCompactionRuntime,
   type EmbeddedRunCompactionRecoveryInput,
 } from "./run/compaction-runtime.js";
+import { readCompactionUsageBridge } from "./run/compaction-usage-bridge.js";
 import { createEmbeddedRunContextRecoveryState } from "./run/context-recovery-state.js";
 import type { PreparedEmbeddedRunInput } from "./run/execution-context.js";
 import type { EmbeddedRunAttemptResult } from "./run/types.js";
@@ -246,21 +248,25 @@ describe("compactEmbeddedRunForRecovery", () => {
   });
 
   it("merges compaction result usage into the run-level accumulator", async () => {
-    const compact = vi.fn(async () => ({
-      ok: true as const,
-      compacted: true as const,
-      result: {
-        summary: "compacted",
-        tokensAfter: 80_000,
-        usage: {
+    const compact = vi.fn(async (params: { runtimeContext?: Record<string, unknown> }) => {
+      // Real compaction records its summarization usage on the internal bridge
+      // attached to the run's runtime context; the test simulates that.
+      const bridge = readCompactionUsageBridge(params.runtimeContext);
+      bridge?.record(
+        normalizeUsage({
           input: 13_023,
           output: 0,
           cacheRead: 0,
           cacheWrite: 0,
           totalTokens: 13_023,
-        },
-      },
-    }));
+        }),
+      );
+      return {
+        ok: true as const,
+        compacted: true as const,
+        result: { summary: "compacted", tokensAfter: 80_000 },
+      };
+    });
     const usageAccumulator = createUsageAccumulator();
 
     await compactEmbeddedRunForRecovery(
@@ -312,11 +318,7 @@ describe("compactEmbeddedRunForRecovery", () => {
     const compact = vi.fn(async () => ({
       ok: true as const,
       compacted: false as const,
-      result: {
-        summary: "no-op",
-        tokensAfter: 80_000,
-        usage: { input: 9_999, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 9_999 },
-      },
+      result: { summary: "no-op", tokensAfter: 80_000 },
     }));
     const usageAccumulator = createUsageAccumulator();
 

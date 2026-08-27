@@ -6,7 +6,6 @@ import {
 } from "../../../context-engine/types.js";
 import { listActiveProcessSessionReferences } from "../../bash-process-references.js";
 import { resolveProcessToolScopeKey } from "../../bash-process-scope.js";
-import { normalizeUsage } from "../../usage.js";
 import { buildEmbeddedCompactionRuntimeContext } from "../compaction-runtime-context.js";
 import {
   compactContextEngineWithSafetyTimeout,
@@ -15,6 +14,10 @@ import {
 import { resolveContextEngineCapabilities } from "../context-engine-capabilities.js";
 import { log } from "../logger.js";
 import { mergeUsageIntoAccumulator, type UsageAccumulator } from "../usage-accumulator.js";
+import {
+  attachCompactionUsageBridge,
+  createCompactionUsageBridge,
+} from "./compaction-usage-bridge.js";
 import type { EmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
 import type { PreparedEmbeddedRunInput } from "./execution-context.js";
 import type { RunEmbeddedAgentParams } from "./params.js";
@@ -150,6 +153,8 @@ export async function compactEmbeddedRunForRecovery(
     attempt: recovery.attempt,
     maxAttempts: recovery.maxAttempts,
   };
+  const usageBridge = createCompactionUsageBridge();
+  attachCompactionUsageBridge(runtimeContext, usageBridge);
   const runtimeSettings = input.buildRuntimeSettings({
     tokenBudget: recovery.tokenBudget,
     ...(recovery.trigger === "overflow" ? { degradedReason: "context_overflow" } : {}),
@@ -180,8 +185,10 @@ export async function compactEmbeddedRunForRecovery(
     resolveCompactionTimeoutMs(runParams.config),
     runParams.abortSignal,
   );
-  if (input.usageAccumulator && result.ok && result.compacted && result.result?.usage) {
-    mergeUsageIntoAccumulator(input.usageAccumulator, normalizeUsage(result.result.usage));
+  // Usage travels through the internal owner-bound bridge attached to the
+  // runtime context, not through the public compact result contract.
+  if (input.usageAccumulator && usageBridge.usage) {
+    mergeUsageIntoAccumulator(input.usageAccumulator, usageBridge.usage);
   }
   return { result, runtimeContext, runtimeSettings };
 }

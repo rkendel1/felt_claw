@@ -21,6 +21,8 @@ export function normalizeBranchSummaryResult(
   summary?: string;
   readFiles?: string[];
   modifiedFiles?: string[];
+  /** Provider usage from the branch-summary LLM call, carried to the session boundary. */
+  usage?: CoreBranchSummaryResult["usage"];
   aborted?: boolean;
   error?: string;
 } {
